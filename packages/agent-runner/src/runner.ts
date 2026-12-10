@@ -11,7 +11,7 @@ import {
   type TurnEnded,
   type TurnOutcome,
   type TurnStart,
-} from "../../protocol/src/index.ts";
+} from "@holographic-donkey/protocol";
 import { TurnLog } from "./turn-log.ts";
 
 /** Claude Code's flags for one turn, without `--settings` and `--resume`. */

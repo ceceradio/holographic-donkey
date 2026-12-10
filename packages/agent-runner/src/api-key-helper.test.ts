@@ -2,7 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { generateTurnToken } from "../../protocol/src/index.ts";
+import { generateTurnToken } from "@holographic-donkey/protocol";
 
 // husk/api-key-helper.sh against a fake token relay (issue #25's interface).
 const helper = join(

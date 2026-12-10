@@ -2,7 +2,7 @@ import type {
   TurnToken,
   TurnTokenClaims,
   Usage,
-} from "../../protocol/src/index.ts";
+} from "@holographic-donkey/protocol";
 
 /** A user's Anthropic credential: an API key, or a Claude subscription OAuth token. */
 export type AnthropicCredential =

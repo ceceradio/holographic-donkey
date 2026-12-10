@@ -19,7 +19,7 @@ import {
   LineDecoder,
   RUNNER_RESTARTED_REASON,
   type TurnEnded,
-} from "../../protocol/src/index.ts";
+} from "@holographic-donkey/protocol";
 import { AgentRunner, type AgentRunnerOptions } from "./runner.ts";
 import { listenAgentRunner } from "./server.ts";
 

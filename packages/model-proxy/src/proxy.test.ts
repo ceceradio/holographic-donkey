@@ -2,7 +2,7 @@ import { beforeEach, expect, test } from "bun:test";
 import {
   generateTurnToken,
   type TurnTokenClaims,
-} from "../../protocol/src/index.ts";
+} from "@holographic-donkey/protocol";
 import { createModelProxy, type ProxyLogEntry, UsageReader } from "./proxy.ts";
 import { type CredentialRejection, MemoryModelProxyStore } from "./store.ts";
 

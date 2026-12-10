@@ -14,14 +14,6 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  createModelProxy,
-  type ProxyLogEntry,
-} from "../../model-proxy/src/proxy.ts";
-import {
-  type CredentialRejection,
-  MemoryModelProxyStore,
-} from "../../model-proxy/src/store.ts";
-import {
   type AgentEvent,
   AgentEventSchema,
   type AgentRunnerInput,
@@ -30,7 +22,15 @@ import {
   LineDecoder,
   type TurnEnded,
   type Usage,
-} from "../../protocol/src/index.ts";
+} from "@holographic-donkey/protocol";
+import {
+  createModelProxy,
+  type ProxyLogEntry,
+} from "../../model-proxy/src/proxy.ts";
+import {
+  type CredentialRejection,
+  MemoryModelProxyStore,
+} from "../../model-proxy/src/store.ts";
 import { AgentRunner } from "./runner.ts";
 import { listenAgentRunner } from "./server.ts";
 

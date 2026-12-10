@@ -2,7 +2,7 @@ import {
   type TurnTokenClaims,
   TurnTokenSchema,
   type Usage,
-} from "../../protocol/src/index.ts";
+} from "@holographic-donkey/protocol";
 import type {
   AnthropicCredential,
   CredentialRejection,

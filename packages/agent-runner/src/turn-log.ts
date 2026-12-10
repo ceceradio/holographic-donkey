@@ -7,7 +7,7 @@ import {
   writeSync,
 } from "node:fs";
 import { join } from "node:path";
-import { type TurnEnded, TurnEndedSchema } from "../../protocol/src/index.ts";
+import { type TurnEnded, TurnEndedSchema } from "@holographic-donkey/protocol";
 
 type Record =
   | { op: "started"; turnId: string }
