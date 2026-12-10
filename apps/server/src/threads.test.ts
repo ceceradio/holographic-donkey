@@ -929,3 +929,94 @@ describe("job timeout", () => {
     expect((await turns(alice, threadId))[0].reason).toBe(HOST_TIMEOUT_REASON);
   });
 });
+
+describe("model proxy", () => {
+  /** One model call from the husk, as Claude Code makes it with the turn token. */
+  const call = (token: string) =>
+    fetch(`${h.huskBase}/model-proxy/v1/messages`, {
+      method: "POST",
+      headers: { "x-api-key": token, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "claude-test",
+        stream: true,
+        messages: [],
+      }),
+    });
+
+  test("a call uses the sender's credential and is billed to the sender", async () => {
+    const { alice, bob, threadId } = await sharedThread();
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    const turnId = crypto.randomUUID();
+    await bob.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId,
+      text: "Hi",
+    });
+    await until(
+      async () => (await turns(bob, threadId))[0]?.status === "running",
+    );
+    const [huskId] = [...host.agent.husks.keys()] as string[];
+    const reply = await host.agent.requestTurnToken(huskId as string);
+    if (!reply.ok || reply.kind !== "turn") throw new Error("no token");
+    const response = await call(reply.token);
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(h.anthropic.calls.at(-1)?.apiKey).toBe(
+      "sk-ant-api03-bobsecret00002",
+    );
+    await until(
+      async () => (await turns(bob, threadId))[0]?.usage.outputTokens === 11,
+    );
+    const [turn] = await turns(bob, threadId);
+    expect(turn.usage).toEqual({
+      inputTokens: 7,
+      outputTokens: 11,
+      cacheCreationInputTokens: 3,
+      cacheReadInputTokens: 2,
+    });
+    expect(
+      (await bob.client.req("GET", "/api/me/usage")).body.total.outputTokens,
+    ).toBe(11);
+    expect(
+      (await alice.client.req("GET", "/api/me/usage")).body.total.outputTokens,
+    ).toBe(0);
+    // The web listener does not serve the proxy.
+    const onWeb = await fetch(`${h.base}/model-proxy/v1/messages`, {
+      method: "POST",
+      headers: { "x-api-key": reply.token },
+    });
+    expect(onWeb.status).toBe(404);
+    // After the turn ends, the token is refused.
+    host.runnerFor(huskId as string).finishTurns();
+    await until(
+      async () => (await turns(bob, threadId))[0]?.status === "completed",
+    );
+    expect((await call(reply.token)).status).toBe(401);
+  });
+
+  test("a credential that Anthropic rejects fails the turn", async () => {
+    const { alice, threadId } = await sharedThread();
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: crypto.randomUUID(),
+      text: "Hi",
+    });
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "running",
+    );
+    const [huskId] = [...host.agent.husks.keys()] as string[];
+    const reply = await host.agent.requestTurnToken(huskId as string);
+    if (!reply.ok || reply.kind !== "turn") throw new Error("no token");
+    h.anthropic.answer = "reject";
+    expect((await call(reply.token)).status).toBe(401);
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "failed",
+    );
+    expect((await turns(alice, threadId))[0].reason).toContain(
+      "Anthropic rejected the sender's credential",
+    );
+  });
+});

@@ -96,6 +96,61 @@ export class FakeGithub implements GithubApp {
   }
 }
 
+/** A stub of Anthropic's Messages API for the model proxy. */
+export class FakeAnthropic {
+  /** Each call's credential header, as the proxy forwarded it. */
+  readonly calls: { apiKey: string | null; authorization: string | null }[] =
+    [];
+  /** The next answers: `ok` streams one message with usage; `reject` is a 401. */
+  answer: "ok" | "reject" = "ok";
+
+  readonly fetch = (async (
+    _url: string | URL | Request,
+    init?: RequestInit,
+  ) => {
+    const headers = new Headers(init?.headers);
+    this.calls.push({
+      apiKey: headers.get("x-api-key"),
+      authorization: headers.get("authorization"),
+    });
+    if (this.answer === "reject") {
+      return Response.json(
+        {
+          type: "error",
+          error: { type: "authentication_error", message: "invalid x-api-key" },
+        },
+        { status: 401 },
+      );
+    }
+    const events = [
+      {
+        type: "message_start",
+        message: {
+          model: "claude-test",
+          usage: {
+            input_tokens: 7,
+            output_tokens: 1,
+            cache_creation_input_tokens: 3,
+            cache_read_input_tokens: 2,
+          },
+        },
+      },
+      {
+        type: "message_delta",
+        delta: { stop_reason: "end_turn" },
+        usage: { output_tokens: 11 },
+      },
+      { type: "message_stop" },
+    ];
+    const body = events
+      .map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`)
+      .join("");
+    return new Response(body, {
+      headers: { "content-type": "text/event-stream" },
+    });
+  }) as typeof fetch;
+}
+
 export interface Harness {
   app: App;
   db: Db;
@@ -103,6 +158,7 @@ export interface Harness {
   /** Every log line the server wrote. */
   lines: string[];
   github: FakeGithub;
+  anthropic: FakeAnthropic;
   base: string;
   huskBase: string;
   advance(ms: number): void;
@@ -127,6 +183,7 @@ export async function startServer(
     huskTemplate: "husk-template",
   };
   const github = new FakeGithub();
+  const anthropic = new FakeAnthropic();
   const app = createApp({
     config,
     db,
@@ -137,6 +194,7 @@ export async function startServer(
     now,
     heartbeatIntervalMs: 3_600_000,
     jobTimeoutMs: options.jobTimeoutMs,
+    anthropic: { upstream: "https://anthropic.test", fetch: anthropic.fetch },
   });
   const web = Bun.serve({ hostname: "127.0.0.1", port: 0, ...app.web });
   const husk = Bun.serve({ hostname: "127.0.0.1", port: 0, ...app.husk });
@@ -146,6 +204,7 @@ export async function startServer(
     clock,
     lines,
     github,
+    anthropic,
     base: `http://127.0.0.1:${web.port}`,
     huskBase: `http://127.0.0.1:${husk.port}`,
     advance: (ms) => {

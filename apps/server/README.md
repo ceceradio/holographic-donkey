@@ -13,6 +13,8 @@ Owned by the **control plane** track (`track:control-plane`). See [PLAN.md](../.
 
 Husks run code that agents write. Let husks reach only the husk port with a firewall, never the web port.
 
+The model proxy from `packages/model-proxy` is mounted at `/model-proxy` on the husk listener. Set `ANTHROPIC_BASE_URL` in husks to `https://<control plane>:<husk port>/model-proxy`.
+
 ## Settings
 
 | Variable | Meaning |
@@ -67,4 +69,4 @@ Host agents connect to the husk port. Put it behind Caddy with `tls internal` as
 
 ## Tests
 
-`bun test apps/server` runs every test with PGlite (Postgres in WebAssembly) and an in-memory Redis, so no services are needed. The opt-in test in `github.live.test.ts` runs against a real test GitHub App on a scratch repo when its `HD_TEST_GITHUB_*` variables are set.
+`bun test apps/server` runs every test with PGlite (Postgres in WebAssembly) and an in-memory Redis, so no services are needed. Set `HD_TEST_DATABASE_URL` to a Postgres server URL, such as `postgres://postgres:pw@127.0.0.1:5432/postgres`, to run them against real Postgres instead; each test makes and drops its own database. The opt-in test in `github.live.test.ts` runs against a real test GitHub App on a scratch repo when its `HD_TEST_GITHUB_*` variables are set.

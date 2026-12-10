@@ -19,6 +19,7 @@
     "apps/server": {
       "name": "@holographic-donkey/server",
       "dependencies": {
+        "@holographic-donkey/model-proxy": "workspace:*",
         "@holographic-donkey/protocol": "workspace:*",
         "@simplewebauthn/server": "^14.2.0",
         "otplib": "^13.6.0",

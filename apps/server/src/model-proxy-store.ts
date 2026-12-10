@@ -1,30 +1,18 @@
-import type { TurnTokenClaims, Usage } from "@holographic-donkey/protocol";
+import type {
+  AnthropicCredential,
+  CallUsage,
+  ModelProxyStore,
+  TurnTokenRecord,
+} from "@holographic-donkey/model-proxy";
 import { type SecretBox, sha256 } from "./crypto.ts";
 import { type Db, one } from "./db.ts";
 
-// The control plane's side of the model proxy (packages/model-proxy, #26):
-// the storage it reads turn tokens and credentials from, and writes usage to.
-// The shapes follow its `ModelProxyStore` interface.
-
-export type AnthropicCredential =
-  | { kind: "api-key"; apiKey: string }
-  | { kind: "oauth"; accessToken: string };
-
-export interface TurnTokenRecord {
-  claims: TurnTokenClaims;
-  revoked: boolean;
-}
-
-export interface CallUsage {
-  turnId: string;
-  threadId: string;
-  senderUserId: string;
-  model: string | null;
-  usage: Usage;
-  at: string;
-}
-
-export class ModelProxyStore {
+/**
+ * The control plane's storage for the model proxy (packages/model-proxy):
+ * turn tokens and credentials come from Postgres, and usage goes there,
+ * billed to each turn's sender.
+ */
+export class PgModelProxyStore implements ModelProxyStore {
   constructor(
     private readonly db: Db,
     private readonly box: SecretBox,

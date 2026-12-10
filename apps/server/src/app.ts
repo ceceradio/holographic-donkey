@@ -1,4 +1,5 @@
 import { join, normalize, sep } from "node:path";
+import { createModelProxy } from "@holographic-donkey/model-proxy";
 import type { Frame, Transport } from "@holographic-donkey/protocol";
 import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
 import { AuditLog } from "./audit.ts";
@@ -23,7 +24,7 @@ import {
 import { HostHub } from "./hub.ts";
 import type { Kv } from "./kv.ts";
 import type { Logger } from "./log.ts";
-import { ModelProxyStore } from "./model-proxy-store.ts";
+import { PgModelProxyStore } from "./model-proxy-store.ts";
 import { adminRoutes } from "./routes/admin.ts";
 import { authRoutes } from "./routes/auth.ts";
 import { githubConnections, githubRoutes } from "./routes/github.ts";
@@ -48,8 +49,8 @@ export interface AppDeps {
   log: Logger;
   box: SecretBox;
   github?: GithubApp;
-  /** The model proxy handler from packages/model-proxy, mounted at /model-proxy. */
-  modelProxy?: (request: Request) => Promise<Response>;
+  /** Where the model proxy sends calls, and how. Tests stub Anthropic here. */
+  anthropic?: { upstream?: string; fetch?: typeof fetch };
   now?: () => Date;
   heartbeatIntervalMs?: number;
   /** How long a turn waits for a host's job result. */
@@ -93,7 +94,7 @@ class WsTransport implements Transport {
 
 export interface App {
   services: Services;
-  modelProxyStore: ModelProxyStore;
+  modelProxyStore: PgModelProxyStore;
   /** The web UI and browser API. */
   web: {
     fetch(
@@ -170,6 +171,22 @@ export function createApp(deps: AppDeps): App {
       if (thread) events.publish(threadId, { type: "thread", thread });
     });
   };
+
+  // The model proxy, on the husk listener only. A rejected credential fails
+  // the turn, so Claude Code does not retry it forever.
+  const modelProxyStore = new PgModelProxyStore(db, deps.box, now, (turnId) =>
+    turns.usageRecorded(turnId),
+  );
+  const modelProxy = createModelProxy({
+    store: modelProxyStore,
+    basePath: "/model-proxy",
+    onCredentialRejected: (rejection) =>
+      turns.failForCredential(rejection.turnId, rejection.reason),
+    log: (entry) => log.info("model proxy", { ...entry }),
+    upstream: deps.anthropic?.upstream,
+    fetch: deps.anthropic?.fetch,
+    now,
+  });
 
   const router = new Router();
   router.add(
@@ -469,17 +486,7 @@ export function createApp(deps: AppDeps): App {
         url.pathname.startsWith("/model-proxy/")
       ) {
         route = "/model-proxy/*";
-        response = deps.modelProxy
-          ? await deps.modelProxy(req)
-          : Response.json(
-              {
-                error: {
-                  code: "unavailable",
-                  message: "The model proxy is not mounted.",
-                },
-              },
-              { status: 503 },
-            );
+        response = await modelProxy(req);
       } else {
         response = new Response("Not found", { status: 404 });
       }
@@ -533,9 +540,7 @@ export function createApp(deps: AppDeps): App {
 
   return {
     services,
-    modelProxyStore: new ModelProxyStore(db, deps.box, now, (turnId) =>
-      turns.usageRecorded(turnId),
-    ),
+    modelProxyStore,
     web,
     husk,
     close() {
