@@ -168,14 +168,17 @@ The Claude Code and tooling tracks need no Incus host. The two spike tracks answ
 
 All three live in one shared package, with types and a fake of each side. After this phase, only the orchestrator changes them, and every track updates in the same change.
 
-The same thread writes a spec for each phase 2 track in `docs/specs/`. A spec says what the track owns, which contract it implements, what it must not touch, and the tests that show it is done. Each phase 2 thread starts from its spec, so the orchestrator hands out a link instead of re-explaining the plan.
+The same thread writes the issues for the phase 2 tracks. Specs live in GitHub issues: each says what the track owns, which contract it implements, what it must not touch, and the tests that show it is done. Each phase 2 thread starts from its issue, so the orchestrator hands out a link instead of re-explaining the plan.
 
 ### Rules for every track
 
-- Each track works in its own directory and opens pull requests to `main`. CI must pass before merging.
+[CONTRIBUTING.md](CONTRIBUTING.md) has the full workflow.
+
+- Every piece of work starts from a GitHub issue whose spec is complete. Agent threads may open follow-up issues themselves.
+- Each track works in its own directory and opens pull requests to `main`. The orchestrator merges once CI passes and the code review skill has approved.
 - Each pull request adds or updates tests for the behavior it changes. Tests that need a real Incus host run in a separate CI job on a self-hosted runner on the LAN, so the main checks stay fast.
 - A change that needs a contract change goes to the orchestrator; a track never edits the shared package on its own.
-- Phase 3 specs are written at the end of phase 2, once the core has settled.
+- Phase 3 issues are written at the end of phase 2, once the core has settled.
 
 ### Phase 2: Core, four tracks
 
