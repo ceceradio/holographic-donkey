@@ -36,3 +36,13 @@ The two fakes talk only through encoded frames, so connect them with `createTran
 - Turn outcomes work like job results: the runner resends `turn.ended` on every new `agent-events` channel until `turn.ack`. When the channel closes, the runner stops any running turn's Claude Code process and ends the turn as failed. A resent `turn.start` for an ended turn gets its `turn.ended` again; for a running turn it starts nothing. The runner keeps turn IDs and unacked outcomes on the husk's disk, so they survive a husk stop. It saves a turn's ID before starting Claude Code, and its outcome before sending `turn.ended`. A turn running when its process ended fails with `RUNNER_RESTARTED_REASON` on restart; a pause is not a stop. The control plane fails turns on a deleted husk with `HUSK_DELETED_REASON`. The control plane forwards only the first `turn.ended` per turn ID to browsers.
 - The host agent fills in `huskId` on token requests itself, so a husk cannot ask for another husk's tokens.
 - Turn tokens are opaque random strings (`hdt_` and 43 base64url characters) that the control plane looks up. They are not JWTs.
+
+## Importing this package
+
+Import it by name, not by relative path:
+
+```ts
+import { AgentEventSchema } from "@holographic-donkey/protocol";
+```
+
+Add `"@holographic-donkey/protocol": "workspace:*"` to the `dependencies` in your package's `package.json`, and run `bun install`. Bun links the package only into packages that list it.
