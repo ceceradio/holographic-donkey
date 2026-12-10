@@ -1,3 +1,13 @@
+import {
+  AGENT_EVENTS_CLOSED_REASON,
+  type AgentEvent,
+  type AgentRunnerInput,
+  AgentRunnerInputSchema,
+  type ClaudeCodeEvent,
+  type TurnEnded,
+  type TurnOutcome,
+  type TurnStart,
+} from "./agent-events.ts";
 import type {
   Capacity,
   ControlPlaneMessage,
@@ -21,7 +31,9 @@ import {
   decodeHostMessage,
   decodeStreamFrame,
   encodeControl,
+  encodeLine,
   type Frame,
+  LineDecoder,
   StreamChannel,
   type Transport,
 } from "./wire.ts";
@@ -35,19 +47,37 @@ const now = () => new Date().toISOString();
 /** Routes binary frames and stream control messages to open channels. */
 class Channels {
   private readonly open = new Map<number, StreamChannel>();
+  /** Every channel ID used on the current connection, open or closed. */
+  private readonly used = new Set<number>();
 
   constructor(private readonly transport: () => Transport | undefined) {}
 
+  private send(frame: Frame): void {
+    const transport = this.transport();
+    if (transport && !transport.closed) transport.send(frame);
+  }
+
+  isUsed(channelId: number): boolean {
+    return this.used.has(channelId);
+  }
+
   add(channelId: number): StreamChannel {
-    const send = (frame: Frame) => {
-      const transport = this.transport();
-      if (transport && !transport.closed) transport.send(frame);
-    };
-    const channel = new StreamChannel(channelId, send, (message) =>
-      send(encodeControl(message)),
+    const channel = new StreamChannel(
+      channelId,
+      (frame) => this.send(frame),
+      (message) => this.send(encodeControl(message)),
     );
     this.open.set(channelId, channel);
+    this.used.add(channelId);
     return channel;
+  }
+
+  /** Refuses an open for a used ID: closes that ID, and any channel open on it. */
+  reject(channelId: number, reason: string): void {
+    const channel = this.open.get(channelId);
+    this.open.delete(channelId);
+    channel?.ended(reason);
+    this.send(encodeControl({ type: "stream.close", channelId, reason }));
   }
 
   /** Handles a binary frame or a stream message. Returns false for other messages. */
@@ -71,10 +101,11 @@ class Channels {
     return false;
   }
 
-  /** A dropped connection closes every channel. */
+  /** A dropped connection closes every channel; the next connection may reuse IDs. */
   dropAll(): void {
     const channels = [...this.open.values()];
     this.open.clear();
+    this.used.clear();
     for (const channel of channels) channel.ended("connection dropped");
   }
 }
@@ -319,6 +350,13 @@ export class FakeHostAgent {
   }
 
   private openStream(open: StreamOpen): void {
+    if (this.channels.isUsed(open.channelId)) {
+      this.channels.reject(
+        open.channelId,
+        `channel ID ${open.channelId} was already used on this connection`,
+      );
+      return;
+    }
     const channel = this.channels.add(open.channelId);
     const state = this.husks.get(open.huskId);
     if (state !== "running") {
@@ -535,4 +573,103 @@ function defaultTokens(request: TokenRequest): TokenResponse["response"] {
     expiresAt,
     identity: { kind: "creator", login: "fake-creator" },
   };
+}
+
+export interface FakeAgentRunnerOptions {
+  /** The Claude Code events a turn prints before it ends. Default: none. */
+  events?: (start: TurnStart) => ClaudeCodeEvent[];
+  /** When false, turns keep running until `finishTurns()`. Default true. */
+  autoComplete?: boolean;
+}
+
+/**
+ * An agent runner that follows the turn rules in agent-events.ts without
+ * Claude Code. Attach it to a husk's `agent-events` channel, for example from
+ * `FakeHostAgent`'s `onStream`.
+ */
+export class FakeAgentRunner {
+  /** How many times each turn ID started a Claude Code process. */
+  readonly starts = new Map<string, number>();
+  /** Turns whose Claude Code process is running. */
+  readonly running = new Set<string>();
+  /** `turn.ended` messages not yet acked, oldest first. */
+  private readonly unacked = new Map<string, TurnEnded>();
+  private channel?: StreamChannel;
+
+  constructor(private readonly options: FakeAgentRunnerOptions = {}) {}
+
+  /** Serves a new `agent-events` channel, first resending unacked outcomes. */
+  attach(channel: StreamChannel): void {
+    this.channel = channel;
+    const lines = new LineDecoder();
+    channel.onData = (data) => {
+      for (const line of lines.push(data)) {
+        this.receive(AgentRunnerInputSchema.parse(JSON.parse(line)));
+      }
+    };
+    channel.onClose = () => {
+      if (this.channel !== channel) return;
+      this.channel = undefined;
+      for (const turnId of [...this.running]) {
+        this.end(turnId, {
+          status: "failed",
+          reason: AGENT_EVENTS_CLOSED_REASON,
+        });
+      }
+    };
+    for (const ended of this.unacked.values()) this.send(ended);
+  }
+
+  /** Completes every running turn. Only needed with `autoComplete: false`. */
+  finishTurns(): void {
+    for (const turnId of [...this.running]) {
+      this.end(turnId, { status: "completed" });
+    }
+  }
+
+  private receive(message: AgentRunnerInput): void {
+    switch (message.type) {
+      case "turn.start": {
+        const ended = this.unacked.get(message.turnId);
+        if (ended) this.send(ended);
+        if (this.starts.has(message.turnId)) return;
+        this.starts.set(message.turnId, 1);
+        this.running.add(message.turnId);
+        this.send({
+          type: "turn.started",
+          turnId: message.turnId,
+          threadId: message.threadId,
+          senderUserId: message.senderUserId,
+        });
+        for (const event of this.options.events?.(message) ?? []) {
+          this.send({ type: "turn.event", turnId: message.turnId, event });
+        }
+        if (this.options.autoComplete ?? true) {
+          this.end(message.turnId, { status: "completed" });
+        }
+        return;
+      }
+      case "turn.stop":
+        if (this.running.has(message.turnId)) {
+          this.end(message.turnId, message.outcome);
+        }
+        return;
+      case "turn.ack":
+        this.unacked.delete(message.turnId);
+        return;
+    }
+  }
+
+  private end(turnId: string, outcome: TurnOutcome): void {
+    this.running.delete(turnId);
+    const ended: TurnEnded = { type: "turn.ended", turnId, outcome };
+    this.unacked.set(turnId, ended);
+    this.send(ended);
+  }
+
+  private send(message: AgentEvent): void {
+    if (this.channel && !this.channel.closed) {
+      this.channel.write(encodeLine(message));
+    }
+  }
 }

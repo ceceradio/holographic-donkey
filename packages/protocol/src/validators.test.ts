@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { z } from "zod";
 import {
   AgentRunnerInputSchema,
+  TurnAckSchema,
   TurnEndedSchema,
   TurnEventSchema,
   TurnStartedSchema,
@@ -36,6 +37,13 @@ import {
   TurnTokenResponseSchema,
   TurnTokenSchema,
 } from "./projects.ts";
+import {
+  decodeControlPlaneMessage,
+  decodeHostMessage,
+  decodeStreamFrame,
+  encodeStreamFrame,
+  ProtocolError,
+} from "./wire.ts";
 
 const at = "2026-12-10T02:15:54.498Z";
 const token = generateTurnToken();
@@ -375,6 +383,12 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
     { type: "turn.stop", turnId: "turn-1", outcome: { status: "completed" } },
   ],
   [
+    "turn.ack",
+    TurnAckSchema,
+    { type: "turn.ack", turnId: "turn-1" },
+    { type: "turn.ack" },
+  ],
+  [
     "turn.started",
     TurnStartedSchema,
     {
@@ -479,4 +493,31 @@ test("turn tokens are random and opaque", () => {
   expect(tokens.size).toBe(100);
   for (const t of tokens)
     expect(TurnTokenSchema.safeParse(t).success).toBe(true);
+});
+
+describe("wire framing rejects malformed input", () => {
+  test("a stream frame shorter than its header", () => {
+    expect(() => decodeStreamFrame(new Uint8Array([0, 0, 1]))).toThrow(
+      ProtocolError,
+    );
+  });
+  test("a stream frame for channel 0", () => {
+    expect(() =>
+      decodeStreamFrame(encodeStreamFrame(0, new Uint8Array([1]))),
+    ).toThrow(ProtocolError);
+  });
+  test("a control frame that is not JSON", () => {
+    expect(() => decodeHostMessage("{not json")).toThrow(ProtocolError);
+    expect(() => decodeControlPlaneMessage("register")).toThrow(ProtocolError);
+  });
+  test("a control frame that is JSON but no known message", () => {
+    expect(() => decodeHostMessage('{"type":"job.ack","jobId":"j"}')).toThrow(
+      ProtocolError,
+    );
+  });
+  test("a stream frame round-trips its channel ID and payload", () => {
+    const frame = encodeStreamFrame(0xfffffffe, new Uint8Array([7, 8]));
+    expect(decodeStreamFrame(frame).channelId).toBe(0xfffffffe);
+    expect([...decodeStreamFrame(frame).payload]).toEqual([7, 8]);
+  });
 });

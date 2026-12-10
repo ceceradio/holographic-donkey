@@ -5,6 +5,7 @@ import type { AgentEvent } from "./agent-events.ts";
 // copied field for field, including the comment's trimming: long strings are
 // cut with "…", and some objects stand in "…" for fields it left out.
 
+const TURN_2_TOTAL_COST_USD = 0.0550342;
 const SESSION = "db1cc7b5-fd1d-411d-b29e-dc7583d76e71";
 
 export const streamJsonExamples = {
@@ -307,6 +308,8 @@ const resultAuthError = {
   stop_reason: null,
   terminal_reason: "api_error",
   num_turns: 1,
+  // The cost so far keeps adding up across turns; this turn added nothing.
+  total_cost_usd: TURN_2_TOTAL_COST_USD,
   usage: {
     input_tokens: 0,
     cache_creation_input_tokens: 0,
@@ -384,7 +387,7 @@ export const recordedAgentEvents: AgentEvent[] = [
     {
       ...streamJsonExamples.resultSuccess,
       result: "Your codeword is periwinkle.",
-      total_cost_usd: 0.0550342,
+      total_cost_usd: TURN_2_TOTAL_COST_USD,
     },
   ]),
   { type: "turn.ended", turnId: "turn-2", outcome: { status: "completed" } },

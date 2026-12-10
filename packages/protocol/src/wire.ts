@@ -131,6 +131,8 @@ export class StreamChannel {
   closed = false;
   onData?: (data: Uint8Array) => void;
   onClose?: (reason?: string) => void;
+  /** Called when every written byte has been sent. */
+  onDrain?: () => void;
 
   constructor(
     readonly channelId: number,
@@ -150,6 +152,11 @@ export class StreamChannel {
     this.flush();
   }
 
+  /**
+   * Closes the channel at once. Data still waiting for credit is discarded,
+   * so to deliver everything, close from `onDrain` or once `bufferedBytes`
+   * is 0.
+   */
   close(reason?: string): void {
     if (this.closed) return;
     this.closed = true;
@@ -200,6 +207,7 @@ export class StreamChannel {
   }
 
   private flush(): void {
+    if (this.queue.length === 0) return;
     while (this.queue.length > 0 && this.sendWindow > 0) {
       const chunk = this.queue[0] as Uint8Array;
       const part =
@@ -211,5 +219,28 @@ export class StreamChannel {
       this.sendWindow -= part.length;
       this.sendFrame(encodeStreamFrame(this.channelId, part));
     }
+    if (this.queue.length === 0) this.onDrain?.();
   }
+}
+
+/**
+ * Splits a channel's bytes into lines, for newline-delimited JSON such as the
+ * turn messages on an `agent-events` channel. A line may span several frames.
+ */
+export class LineDecoder {
+  private readonly decoder = new TextDecoder();
+  private buffered = "";
+
+  /** Returns every line completed by `data`, without its newline. */
+  push(data: Uint8Array): string[] {
+    this.buffered += this.decoder.decode(data, { stream: true });
+    const lines = this.buffered.split("\n");
+    this.buffered = lines.pop() ?? "";
+    return lines.filter((line) => line.length > 0);
+  }
+}
+
+/** Encodes one newline-delimited JSON message. */
+export function encodeLine(message: unknown): Uint8Array {
+  return new TextEncoder().encode(`${JSON.stringify(message)}\n`);
 }

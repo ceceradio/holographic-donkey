@@ -20,6 +20,7 @@ Owned by the **contracts** track (`track:contracts`). **Only `track:contracts` i
 | --- | --- | --- |
 | `FakeHostAgent` | Control plane track | Registers, reports capacity, runs each job ID once, keeps husk state in memory, serves stream channels (echo by default), and sends token requests. |
 | `FakeControlPlane` | Host track | Accepts host agents, rejects incompatible versions, sends jobs and resends unfinished ones after a reconnect, records results and state reports, opens stream channels, and answers token requests. |
+| `FakeAgentRunner` | Control plane and agent tracks | Follows the turn rules on an `agent-events` channel without Claude Code: starts each turn ID once, fails running turns when the channel closes, and resends `turn.ended` until `turn.ack`. |
 | `recordedAgentEvents` | Web UI track | One thread, two users, three turns: a tool call, a resumed turn, and a turn that fails on a rejected credential. Every Claude Code event comes from the [spike #3 results](https://github.com/ceceradio/holographic-donkey/issues/3#issuecomment-7572670134). |
 | `streamJsonExamples` | Agent and web UI tracks | Each stream-json example from the #3 results, as printed there. |
 
@@ -28,8 +29,10 @@ The two fakes talk only through encoded frames, so connect them with `createTran
 ## Rules both sides follow
 
 - A host agent's first message on every connection, including reconnects, is `register`, listing every husk it has.
-- A host agent runs each job ID at most once. A repeated job ID gets the stored result, or the result once the running job finishes. It resends results until the control plane sends `job.ack`.
+- A host agent runs each job ID at most once. A repeated job ID gets the stored result, or the result once the running job finishes. It resends results until the control plane sends `job.ack`, and keeps each job ID for `JOB_ID_RETENTION_MS` (24 hours) after the ack, across host agent restarts, so it persists them.
 - After `register.accepted`, the control plane resends every job it has no result for.
-- Stream channels do not survive a dropped connection. Only the control plane opens them. Each direction starts with a 256 KiB window and a receiver grants more with `stream.credit`.
+- Stream channels do not survive a dropped connection. Only the control plane opens them, and it never reuses a channel ID on a connection; a host agent closes an open for a used ID. Each direction starts with a 256 KiB window and a receiver grants more with `stream.credit`.
+- `StreamChannel.close()` discards data still waiting for credit. Close from `onDrain` to deliver everything first.
+- Turn outcomes work like job results: the runner resends `turn.ended` on every new `agent-events` channel until `turn.ack`. When the channel closes, the runner stops any running turn's Claude Code process and ends the turn as failed. A resent `turn.start` for an ended turn gets its `turn.ended` again; for a running turn it starts nothing.
 - The host agent fills in `huskId` on token requests itself, so a husk cannot ask for another husk's tokens.
 - Turn tokens are opaque random strings (`hdt_` and 43 base64url characters) that the control plane looks up. They are not JWTs.

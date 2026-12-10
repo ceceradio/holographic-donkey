@@ -149,10 +149,17 @@ export const JobSchema = z.discriminatedUnion("kind", [
 export type Job = z.infer<typeof JobSchema>;
 export type JobKind = Job["kind"];
 
+/** How long a host agent keeps a job ID after `job.ack`. */
+export const JOB_ID_RETENTION_MS = 24 * 60 * 60 * 1000;
+
 /**
  * Asks the host agent to run a job. The job ID makes it idempotent: a host
  * agent that already ran or is running a job ID does not run it again, and
- * answers with the result it has, or with the result once it has one.
+ * answers with the result it has, or with the result once it has one. It
+ * keeps each job ID and its result until `job.ack`, then for
+ * `JOB_ID_RETENTION_MS` more. Both survive a host agent restart, so the host
+ * agent persists them. The control plane never sends a job ID again after
+ * that window.
  */
 export const JobMessageSchema = z.strictObject({
   type: z.literal("job"),
@@ -245,6 +252,12 @@ export const STREAM_INITIAL_WINDOW = 256 * 1024;
  * picks the channel ID. Either side may send data straight away. Channels do
  * not survive a dropped connection: both sides treat them as closed, and the
  * control plane opens new ones after `register`.
+ *
+ * A channel ID is never reused on a connection, even after its channel
+ * closes, because `stream.close` is not acknowledged and data frames for the
+ * old channel may still be in flight. IDs may start again from 1 on a new
+ * connection. A host agent that receives an open for an ID already used on
+ * the connection closes that ID with `stream.close` and keeps the connection.
  */
 export const StreamOpenSchema = z.discriminatedUnion("kind", [
   z.strictObject({

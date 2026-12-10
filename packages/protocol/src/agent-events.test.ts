@@ -79,3 +79,15 @@ test("the recorded stream parses and covers several turns, a tool call, and a fa
       (failedResult.event as { is_error: boolean }).is_error,
   ).toBe(true);
 });
+
+test("the recorded stream's running cost never goes down", () => {
+  const costs = recordedAgentEvents.flatMap((e) =>
+    e.type === "turn.event" && e.event.type === "result"
+      ? [e.event.total_cost_usd as number]
+      : [],
+  );
+  expect(costs).toHaveLength(3);
+  for (let i = 1; i < costs.length; i++) {
+    expect(costs[i] as number).toBeGreaterThanOrEqual(costs[i - 1] as number);
+  }
+});

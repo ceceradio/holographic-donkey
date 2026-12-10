@@ -130,12 +130,33 @@ export const ClaudeCodeEventSchema = z.union([
 export type ClaudeCodeEvent = z.infer<typeof ClaudeCodeEventSchema>;
 
 // Turn messages. They travel as newline-delimited JSON, one message per line,
-// on a husk's `agent-events` stream channel: `turn.start` and `turn.stop` from
-// the control plane to the agent runner, and `turn.started`, `turn.event`, and
-// `turn.ended` back. The control plane forwards the last three to the browser
-// unchanged.
+// on a husk's `agent-events` stream channel: `turn.start`, `turn.stop`, and
+// `turn.ack` from the control plane to the agent runner, and `turn.started`,
+// `turn.event`, and `turn.ended` back. The control plane forwards the last
+// three to the browser unchanged.
+//
+// A turn's outcome is delivered the way a job's result is:
+//
+// - The runner keeps each turn's `turn.ended` until the control plane sends
+//   `turn.ack` for it, and remembers every turn ID for the life of the husk.
+// - When the `agent-events` channel closes, for any reason, the host agent
+//   closes its local connection to the runner, and the runner stops the
+//   Claude Code process of any running turn and ends that turn as `failed`
+//   with the reason `AGENT_EVENTS_CLOSED_REASON`. Events not yet sent are
+//   lost; the Claude Code session keeps everything, so the next turn resumes
+//   it.
+// - On every new `agent-events` channel, the runner first sends every
+//   `turn.ended` not yet acked, oldest first.
+// - The control plane may resend `turn.start` for a turn it has no outcome
+//   for. The runner starts a turn ID it has not seen, and answers a turn ID
+//   that has ended with its `turn.ended` again. A running turn ID starts
+//   nothing.
 
-/** Starts a turn. A `turnId` the runner has already seen starts nothing. */
+/** The `failed` reason for a turn whose `agent-events` channel closed. */
+export const AGENT_EVENTS_CLOSED_REASON =
+  "The connection to the husk dropped while the turn was running.";
+
+/** Starts a turn, unless the runner has already seen `turnId`. */
 export const TurnStartSchema = z.strictObject({
   type: z.literal("turn.start"),
   threadId: IdSchema,
@@ -147,11 +168,17 @@ export const TurnStartSchema = z.strictObject({
 });
 export type TurnStart = z.infer<typeof TurnStartSchema>;
 
+const FailedSchema = z.strictObject({
+  status: z.literal("failed"),
+  reason: z.string().min(1),
+});
+const CancelledSchema = z.strictObject({ status: z.literal("cancelled") });
+
 /** How a turn ended. */
 export const TurnOutcomeSchema = z.discriminatedUnion("status", [
   z.strictObject({ status: z.literal("completed") }),
-  z.strictObject({ status: z.literal("failed"), reason: z.string().min(1) }),
-  z.strictObject({ status: z.literal("cancelled") }),
+  FailedSchema,
+  CancelledSchema,
 ]);
 export type TurnOutcome = z.infer<typeof TurnOutcomeSchema>;
 
@@ -163,12 +190,16 @@ export type TurnOutcome = z.infer<typeof TurnOutcomeSchema>;
 export const TurnStopSchema = z.strictObject({
   type: z.literal("turn.stop"),
   turnId: IdSchema,
-  outcome: z.discriminatedUnion("status", [
-    z.strictObject({ status: z.literal("failed"), reason: z.string().min(1) }),
-    z.strictObject({ status: z.literal("cancelled") }),
-  ]),
+  outcome: z.discriminatedUnion("status", [FailedSchema, CancelledSchema]),
 });
 export type TurnStop = z.infer<typeof TurnStopSchema>;
+
+/** The control plane stored a turn's outcome; the runner may forget it. */
+export const TurnAckSchema = z.strictObject({
+  type: z.literal("turn.ack"),
+  turnId: IdSchema,
+});
+export type TurnAck = z.infer<typeof TurnAckSchema>;
 
 export const TurnStartedSchema = z.strictObject({
   type: z.literal("turn.started"),
@@ -197,6 +228,7 @@ export type TurnEnded = z.infer<typeof TurnEndedSchema>;
 export const AgentRunnerInputSchema = z.discriminatedUnion("type", [
   TurnStartSchema,
   TurnStopSchema,
+  TurnAckSchema,
 ]);
 export type AgentRunnerInput = z.infer<typeof AgentRunnerInputSchema>;
 

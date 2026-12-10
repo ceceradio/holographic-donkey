@@ -1,9 +1,23 @@
-import { expect, test } from "bun:test";
-import { FakeControlPlane, FakeHostAgent } from "./fakes.ts";
+import { describe, expect, test } from "bun:test";
+import {
+  AGENT_EVENTS_CLOSED_REASON,
+  type AgentEvent,
+  AgentEventSchema,
+  type TurnStart,
+} from "./agent-events.ts";
+import { FakeAgentRunner, FakeControlPlane, FakeHostAgent } from "./fakes.ts";
 import type { Job } from "./host-protocol.ts";
 import { STREAM_INITIAL_WINDOW } from "./host-protocol.ts";
 import { checkProtocolVersion, PROTOCOL_VERSION } from "./versioning.ts";
-import { createTransportPair, encodeControl, StreamChannel } from "./wire.ts";
+import {
+  createTransportPair,
+  decodeStreamFrame,
+  encodeControl,
+  encodeLine,
+  encodeStreamFrame,
+  LineDecoder,
+  StreamChannel,
+} from "./wire.ts";
 
 /** Lets every queued frame arrive. */
 const settle = async () => {
@@ -262,5 +276,217 @@ test("an older host agent is told to upgrade", () => {
     ok: false,
     message:
       "This control plane needs host protocol version 2, but the host agent speaks version 1. Upgrade the host agent.",
+  });
+});
+
+test("a job still running when the host reconnects runs once", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate", autoComplete: false });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  const result = cp.sendJob("chocolate", spawn, "job-running");
+  await settle();
+  host.disconnect();
+  await settle();
+
+  await connect(host, cp);
+  await settle();
+  expect(host.runningJobIds).toEqual(["job-running"]);
+  host.completeJobs();
+  expect((await result).ok).toBe(true);
+  expect(host.runs.get("job-running")).toBe(1);
+});
+
+test("a lost job.ack leads to one resent result and no rerun", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  // A control plane that answers by hand and never acks.
+  const [hostEnd, rawCp] = createTransportPair();
+  const fromHost: string[] = [];
+  rawCp.onFrame = (frame) => fromHost.push(frame as string);
+  const registered = host.connect(hostEnd);
+  await settle();
+  rawCp.send(
+    encodeControl({ type: "register.accepted", heartbeatIntervalMs: 10000 }),
+  );
+  await registered;
+  rawCp.send(encodeControl({ type: "job", jobId: "job-noack", job: spawn }));
+  await settle();
+  expect(fromHost.filter((f) => f.includes('"job.result"'))).toHaveLength(1);
+  host.disconnect();
+  await settle();
+
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  await settle();
+  expect(cp.results.map((r) => r.jobId)).toEqual(["job-noack"]);
+  expect(host.runs.get("job-noack")).toBe(1);
+
+  // Once acked, the result is not sent again on the next reconnect.
+  host.disconnect();
+  await settle();
+  await connect(host, cp);
+  await settle();
+  expect(cp.results).toHaveLength(1);
+});
+
+test("an open for a channel ID already used on the connection is refused", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  const [hostEnd, rawCp] = createTransportPair();
+  const closes: string[] = [];
+  const echoed: number[] = [];
+  rawCp.onFrame = (frame) => {
+    if (typeof frame === "string") {
+      if (frame.includes('"stream.close"')) closes.push(frame);
+    } else {
+      echoed.push(decodeStreamFrame(frame).channelId);
+    }
+  };
+  const registered = host.connect(hostEnd);
+  await settle();
+  rawCp.send(
+    encodeControl({ type: "register.accepted", heartbeatIntervalMs: 10000 }),
+  );
+  await registered;
+  rawCp.send(encodeControl({ type: "job", jobId: "j", job: spawn }));
+  await settle();
+
+  const open = {
+    type: "stream.open",
+    kind: "portal",
+    channelId: 5,
+    huskId: "husk-1",
+    port: 3000,
+  } as const;
+  rawCp.send(encodeControl(open));
+  rawCp.send(encodeControl({ type: "stream.close", channelId: 5 }));
+  rawCp.send(encodeControl(open));
+  await settle();
+  expect(closes).toHaveLength(1);
+  expect(closes[0]).toContain("already used");
+
+  // Data for channel 5 no longer reaches anything on the host.
+  rawCp.send(encodeStreamFrame(5, new Uint8Array([1, 2, 3])));
+  await settle();
+  expect(echoed).toEqual([]);
+  expect(host.connected).toBe(true);
+});
+
+test("close discards data waiting for credit; onDrain says when it is safe to close", () => {
+  const frames: Uint8Array[] = [];
+  const sent = () => frames.reduce((sum, f) => sum + f.length - 4, 0);
+  const channel = new StreamChannel(
+    1,
+    (frame) => frames.push(frame as Uint8Array),
+    () => {},
+  );
+  let drained = false;
+  channel.onDrain = () => {
+    drained = true;
+  };
+  channel.write(new Uint8Array(STREAM_INITIAL_WINDOW + 100));
+  expect(drained).toBe(false);
+  channel.granted(100);
+  expect(drained).toBe(true);
+  expect(sent()).toBe(STREAM_INITIAL_WINDOW + 100);
+
+  const discarding = new StreamChannel(
+    1,
+    () => {},
+    () => {},
+  );
+  discarding.write(new Uint8Array(STREAM_INITIAL_WINDOW + 100));
+  discarding.close();
+  expect(discarding.bufferedBytes).toBe(0);
+});
+
+describe("turns over an agent-events channel", () => {
+  async function setup() {
+    const runner = new FakeAgentRunner({ autoComplete: false });
+    const host = new FakeHostAgent({
+      hostId: "chocolate",
+      onStream: (open, channel) => {
+        if (open.kind === "agent-events") runner.attach(channel);
+      },
+    });
+    const cp = new FakeControlPlane();
+    await connect(host, cp);
+    await cp.sendJob("chocolate", spawn);
+    return { runner, host, cp };
+  }
+
+  function openEvents(cp: FakeControlPlane) {
+    const channel = cp.openStream("chocolate", {
+      kind: "agent-events",
+      huskId: "husk-1",
+    });
+    const received: AgentEvent[] = [];
+    const lines = new LineDecoder();
+    channel.onData = (data) => {
+      for (const line of lines.push(data)) {
+        received.push(AgentEventSchema.parse(JSON.parse(line)));
+      }
+    };
+    return { channel, received };
+  }
+
+  const start: TurnStart = {
+    type: "turn.start",
+    threadId: "thread-1",
+    turnId: "turn-1",
+    senderUserId: "user-alice",
+    text: "Fix the login bug",
+    resumeSessionId: null,
+  };
+
+  test("a dropped channel stops the turn, and its outcome is resent until acked", async () => {
+    const { runner, host, cp } = await setup();
+    const first = openEvents(cp);
+    first.channel.write(encodeLine(start));
+    await settle();
+    expect(runner.running.has("turn-1")).toBe(true);
+    expect(first.received.map((e) => e.type)).toEqual(["turn.started"]);
+
+    host.disconnect();
+    await settle();
+    // The runner stopped the turn's Claude Code process.
+    expect(runner.running.size).toBe(0);
+
+    await connect(host, cp);
+    const second = openEvents(cp);
+    await settle();
+    const failed: AgentEvent = {
+      type: "turn.ended",
+      turnId: "turn-1",
+      outcome: { status: "failed", reason: AGENT_EVENTS_CLOSED_REASON },
+    };
+    expect(second.received).toEqual([failed]);
+
+    // A resent turn.start for an ended turn answers with its outcome again.
+    second.channel.write(encodeLine(start));
+    await settle();
+    expect(second.received).toEqual([failed, failed]);
+    expect(runner.starts.get("turn-1")).toBe(1);
+
+    // After turn.ack, a new channel gets nothing resent.
+    second.channel.write(encodeLine({ type: "turn.ack", turnId: "turn-1" }));
+    await settle();
+    second.channel.close();
+    const third = openEvents(cp);
+    await settle();
+    expect(third.received).toEqual([]);
+  });
+
+  test("a resent turn.start for a running turn starts nothing", async () => {
+    const { runner, cp } = await setup();
+    const events = openEvents(cp);
+    events.channel.write(encodeLine(start));
+    events.channel.write(encodeLine(start));
+    await settle();
+    expect(runner.starts.get("turn-1")).toBe(1);
+    runner.finishTurns();
+    await settle();
+    expect(events.received.map((e) => e.type)).toEqual([
+      "turn.started",
+      "turn.ended",
+    ]);
   });
 });
