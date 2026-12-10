@@ -1,0 +1,209 @@
+import { z } from "zod";
+import { IdSchema } from "./projects.ts";
+
+// Claude Code stream-json events, as Claude Code 2.1.337 prints them with
+// `--output-format stream-json --verbose`. Only the fields the web UI needs are
+// typed. Every object keeps its other fields, and an event or content block
+// whose `type` is not listed here passes through as it is, so a Claude Code
+// upgrade that adds one cannot break parsing. An event whose `type` is listed
+// must match its schema.
+
+/**
+ * Matches an object whose `field` is a string other than `known`, keeping
+ * every field. Put it last in a union of the known shapes.
+ */
+function unknownBy(field: string, known: readonly string[]) {
+  return z.looseObject({
+    [field]: z
+      .string()
+      .refine((value) => !known.includes(value), `known ${field}`),
+  });
+}
+
+const TextBlockSchema = z.looseObject({
+  type: z.literal("text"),
+  text: z.string(),
+});
+const ThinkingBlockSchema = z.looseObject({
+  type: z.literal("thinking"),
+  thinking: z.string(),
+});
+const ToolUseBlockSchema = z.looseObject({
+  type: z.literal("tool_use"),
+  id: z.string(),
+  name: z.string(),
+  input: z.record(z.string(), z.unknown()),
+});
+const ToolResultBlockSchema = z.looseObject({
+  type: z.literal("tool_result"),
+  tool_use_id: z.string(),
+  content: z.union([z.string(), z.array(z.looseObject({ type: z.string() }))]),
+  is_error: z.boolean().optional(),
+});
+
+/** One block of a message's content. Unknown block types pass through. */
+export const ContentBlockSchema = z.union([
+  TextBlockSchema,
+  ThinkingBlockSchema,
+  ToolUseBlockSchema,
+  ToolResultBlockSchema,
+  unknownBy("type", ["text", "thinking", "tool_use", "tool_result"]),
+]);
+export type ContentBlock = z.infer<typeof ContentBlockSchema>;
+
+/** Token counts for one model call, or for a whole turn in `result`. */
+export const UsageSchema = z.looseObject({
+  input_tokens: z.int().min(0),
+  output_tokens: z.int().min(0),
+  cache_creation_input_tokens: z.int().min(0).optional(),
+  cache_read_input_tokens: z.int().min(0).optional(),
+});
+export type Usage = z.infer<typeof UsageSchema>;
+
+/** `system/init` starts each Claude Code process and names the session to resume. */
+export const SystemInitEventSchema = z.looseObject({
+  type: z.literal("system"),
+  subtype: z.literal("init"),
+  session_id: z.string().min(1),
+  model: z.string(),
+  claude_code_version: z.string().optional(),
+});
+const OtherSystemEventSchema = z.looseObject({
+  type: z.literal("system"),
+  subtype: z.string().refine((value) => value !== "init", "known subtype"),
+});
+
+/** One assistant content block per event: `text`, `tool_use`, or `thinking`. */
+export const AssistantEventSchema = z.looseObject({
+  type: z.literal("assistant"),
+  message: z.looseObject({
+    id: z.string(),
+    model: z.string(),
+    content: z.array(ContentBlockSchema),
+  }),
+  parent_tool_use_id: z.string().nullable(),
+});
+
+/** A user message: the replayed prompt, or a `tool_result`. */
+export const UserEventSchema = z.looseObject({
+  type: z.literal("user"),
+  message: z.looseObject({
+    role: z.literal("user"),
+    content: z.union([z.string(), z.array(ContentBlockSchema)]),
+  }),
+  parent_tool_use_id: z.string().nullable(),
+  isReplay: z.boolean().optional(),
+});
+
+/**
+ * Ends each turn. A turn that failed in Claude Code also has
+ * `subtype: "success"`, so read `is_error`. `usage` covers only this turn;
+ * `total_cost_usd` keeps adding up across turns.
+ */
+export const ResultEventSchema = z.looseObject({
+  type: z.literal("result"),
+  subtype: z.string(),
+  is_error: z.boolean(),
+  session_id: z.string().min(1),
+  result: z.string().optional(),
+  usage: UsageSchema,
+  terminal_reason: z.string().optional(),
+  api_error_status: z.int().nullable().optional(),
+});
+
+/** A raw Messages API SSE event, with `--include-partial-messages`. */
+export const StreamEventSchema = z.looseObject({
+  type: z.literal("stream_event"),
+  event: z.looseObject({ type: z.string() }),
+});
+
+/** One Claude Code stream-json event. Unknown event types pass through. */
+export const ClaudeCodeEventSchema = z.union([
+  SystemInitEventSchema,
+  OtherSystemEventSchema,
+  AssistantEventSchema,
+  UserEventSchema,
+  ResultEventSchema,
+  StreamEventSchema,
+  unknownBy("type", ["system", "assistant", "user", "result", "stream_event"]),
+]);
+export type ClaudeCodeEvent = z.infer<typeof ClaudeCodeEventSchema>;
+
+// Turn messages. They travel as newline-delimited JSON, one message per line,
+// on a husk's `agent-events` stream channel: `turn.start` and `turn.stop` from
+// the control plane to the agent runner, and `turn.started`, `turn.event`, and
+// `turn.ended` back. The control plane forwards the last three to the browser
+// unchanged.
+
+/** Starts a turn. A `turnId` the runner has already seen starts nothing. */
+export const TurnStartSchema = z.strictObject({
+  type: z.literal("turn.start"),
+  threadId: IdSchema,
+  turnId: IdSchema,
+  senderUserId: IdSchema,
+  text: z.string().min(1),
+  /** The Claude Code session to `--resume`, or null for a thread's first turn. */
+  resumeSessionId: z.string().min(1).nullable(),
+});
+export type TurnStart = z.infer<typeof TurnStartSchema>;
+
+/** How a turn ended. */
+export const TurnOutcomeSchema = z.discriminatedUnion("status", [
+  z.strictObject({ status: z.literal("completed") }),
+  z.strictObject({ status: z.literal("failed"), reason: z.string().min(1) }),
+  z.strictObject({ status: z.literal("cancelled") }),
+]);
+export type TurnOutcome = z.infer<typeof TurnOutcomeSchema>;
+
+/**
+ * Stops a running turn: cancelled by a user, or failed by the control plane,
+ * such as when the sender's Anthropic credential is rejected. The runner stops
+ * that turn's Claude Code process and ends the turn with this outcome.
+ */
+export const TurnStopSchema = z.strictObject({
+  type: z.literal("turn.stop"),
+  turnId: IdSchema,
+  outcome: z.discriminatedUnion("status", [
+    z.strictObject({ status: z.literal("failed"), reason: z.string().min(1) }),
+    z.strictObject({ status: z.literal("cancelled") }),
+  ]),
+});
+export type TurnStop = z.infer<typeof TurnStopSchema>;
+
+export const TurnStartedSchema = z.strictObject({
+  type: z.literal("turn.started"),
+  turnId: IdSchema,
+  threadId: IdSchema,
+  senderUserId: IdSchema,
+});
+export type TurnStarted = z.infer<typeof TurnStartedSchema>;
+
+/** One Claude Code event, unchanged. */
+export const TurnEventSchema = z.strictObject({
+  type: z.literal("turn.event"),
+  turnId: IdSchema,
+  event: ClaudeCodeEventSchema,
+});
+export type TurnEvent = z.infer<typeof TurnEventSchema>;
+
+export const TurnEndedSchema = z.strictObject({
+  type: z.literal("turn.ended"),
+  turnId: IdSchema,
+  outcome: TurnOutcomeSchema,
+});
+export type TurnEnded = z.infer<typeof TurnEndedSchema>;
+
+/** What the control plane sends the agent runner. */
+export const AgentRunnerInputSchema = z.discriminatedUnion("type", [
+  TurnStartSchema,
+  TurnStopSchema,
+]);
+export type AgentRunnerInput = z.infer<typeof AgentRunnerInputSchema>;
+
+/** What the agent runner sends back, and what the browser receives. */
+export const AgentEventSchema = z.discriminatedUnion("type", [
+  TurnStartedSchema,
+  TurnEventSchema,
+  TurnEndedSchema,
+]);
+export type AgentEvent = z.infer<typeof AgentEventSchema>;

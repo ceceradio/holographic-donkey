@@ -1,0 +1,482 @@
+import { describe, expect, test } from "bun:test";
+import type { z } from "zod";
+import {
+  AgentRunnerInputSchema,
+  TurnEndedSchema,
+  TurnEventSchema,
+  TurnStartedSchema,
+  TurnStartSchema,
+  TurnStopSchema,
+} from "./agent-events.ts";
+import {
+  CapacityMessageSchema,
+  ControlPlaneMessageSchema,
+  HeartbeatSchema,
+  HostMessageSchema,
+  HuskStateReportSchema,
+  JobAckSchema,
+  JobMessageSchema,
+  JobResultMessageSchema,
+  RegisterAcceptedSchema,
+  RegisterRejectedSchema,
+  RegisterSchema,
+  StreamCloseSchema,
+  StreamCreditSchema,
+  StreamOpenSchema,
+  TerminalResizeSchema,
+  TokenRequestSchema,
+  TokenResponseSchema,
+} from "./host-protocol.ts";
+import {
+  GithubTokenRequestSchema,
+  GithubTokenResponseSchema,
+  generateTurnToken,
+  ProjectSchema,
+  TurnTokenClaimsSchema,
+  TurnTokenResponseSchema,
+  TurnTokenSchema,
+} from "./projects.ts";
+
+const at = "2026-12-10T02:15:54.498Z";
+const token = generateTurnToken();
+const project = {
+  id: "project-1",
+  repo: "ceceradio/holographic-donkey",
+  baseBranch: "main",
+  huskSize: { cpus: 2, memoryMiB: 2048, diskGiB: 10 },
+  githubIdentity: "creator",
+};
+
+// Each message with one valid example and one malformed copy of it. Every
+// malformed example breaks one thing a sender could plausibly get wrong.
+const cases: [string, z.ZodType, unknown, unknown][] = [
+  // Host protocol: connection
+  [
+    "register",
+    RegisterSchema,
+    {
+      type: "register",
+      hostId: "chocolate",
+      hostAgentVersion: "0.1.0",
+      protocolVersion: 1,
+      husks: [{ huskId: "husk-1", state: "paused" }],
+    },
+    {
+      type: "register",
+      hostId: "chocolate",
+      hostAgentVersion: "0.1.0",
+      protocolVersion: "1",
+      husks: [],
+    },
+  ],
+  [
+    "register.accepted",
+    RegisterAcceptedSchema,
+    { type: "register.accepted", heartbeatIntervalMs: 10000 },
+    { type: "register.accepted" },
+  ],
+  [
+    "register.rejected",
+    RegisterRejectedSchema,
+    {
+      type: "register.rejected",
+      reason: "incompatible-protocol",
+      message: "needs version 1",
+      requiredProtocolVersion: 1,
+    },
+    { type: "register.rejected", reason: "too old", message: "no" },
+  ],
+  [
+    "heartbeat",
+    HeartbeatSchema,
+    { type: "heartbeat", sentAt: at },
+    { type: "heartbeat", sentAt: "yesterday" },
+  ],
+  [
+    "capacity",
+    CapacityMessageSchema,
+    {
+      type: "capacity",
+      capacity: {
+        cpus: { total: 16, free: 12 },
+        memoryMiB: { total: 63488, free: 40000 },
+        diskGiB: { total: 50, free: 30 },
+        gpus: [{ id: "0000:06:00.0", model: "RTX 3060", free: true }],
+      },
+    },
+    {
+      type: "capacity",
+      capacity: {
+        cpus: { total: 16, free: 12 },
+        memoryMiB: { total: 63488, free: 40000 },
+        diskGiB: { total: 50, free: 30 },
+      },
+    },
+  ],
+  // Host protocol: jobs
+  [
+    "job (spawn)",
+    JobMessageSchema,
+    {
+      type: "job",
+      jobId: "job-1",
+      job: {
+        kind: "spawn",
+        huskId: "husk-1",
+        project,
+        template: "template-project-1",
+        size: project.huskSize,
+        gpus: 0,
+      },
+    },
+    {
+      type: "job",
+      job: {
+        kind: "spawn",
+        huskId: "husk-1",
+        project,
+        template: "t",
+        size: project.huskSize,
+        gpus: 0,
+      },
+    },
+  ],
+  [
+    "job (pause)",
+    JobMessageSchema,
+    { type: "job", jobId: "job-2", job: { kind: "pause", huskId: "husk-1" } },
+    { type: "job", jobId: "job-2", job: { kind: "pause" } },
+  ],
+  [
+    "job (wake)",
+    JobMessageSchema,
+    { type: "job", jobId: "job-3", job: { kind: "wake", huskId: "husk-1" } },
+    { type: "job", jobId: "job-3", job: { kind: "resume", huskId: "husk-1" } },
+  ],
+  [
+    "job (delete)",
+    JobMessageSchema,
+    { type: "job", jobId: "job-4", job: { kind: "delete", huskId: "husk-1" } },
+    { type: "job", jobId: "", job: { kind: "delete", huskId: "husk-1" } },
+  ],
+  [
+    "job (exec)",
+    JobMessageSchema,
+    {
+      type: "job",
+      jobId: "job-5",
+      job: {
+        kind: "exec",
+        huskId: "husk-1",
+        command: ["git", "status"],
+        cwd: "/root/repo",
+      },
+    },
+    {
+      type: "job",
+      jobId: "job-5",
+      job: { kind: "exec", huskId: "husk-1", command: "git status" },
+    },
+  ],
+  [
+    "job.result",
+    JobResultMessageSchema,
+    {
+      type: "job.result",
+      jobId: "job-5",
+      result: {
+        ok: true,
+        output: {
+          kind: "exec",
+          huskId: "husk-1",
+          exitCode: 0,
+          stdout: "",
+          stderr: "",
+        },
+      },
+    },
+    {
+      type: "job.result",
+      jobId: "job-5",
+      result: { ok: false, output: { kind: "pause", huskId: "husk-1" } },
+    },
+  ],
+  [
+    "job.ack",
+    JobAckSchema,
+    { type: "job.ack", jobId: "job-5" },
+    { type: "job.ack", jobId: 5 },
+  ],
+  // Host protocol: husk state
+  [
+    "husk.state",
+    HuskStateReportSchema,
+    {
+      type: "husk.state",
+      huskId: "husk-1",
+      state: "failed",
+      reason: "disk full",
+      at,
+    },
+    { type: "husk.state", huskId: "husk-1", state: "failed", at },
+  ],
+  // Host protocol: streams
+  [
+    "stream.open (terminal)",
+    StreamOpenSchema,
+    {
+      type: "stream.open",
+      kind: "terminal",
+      channelId: 1,
+      huskId: "husk-1",
+      session: "dev",
+      cols: 80,
+      rows: 24,
+    },
+    {
+      type: "stream.open",
+      kind: "terminal",
+      channelId: 1,
+      huskId: "husk-1",
+      session: "dev",
+    },
+  ],
+  [
+    "stream.open (portal)",
+    StreamOpenSchema,
+    {
+      type: "stream.open",
+      kind: "portal",
+      channelId: 2,
+      huskId: "husk-1",
+      port: 3000,
+    },
+    {
+      type: "stream.open",
+      kind: "portal",
+      channelId: 2,
+      huskId: "husk-1",
+      port: 70000,
+    },
+  ],
+  [
+    "stream.open (agent-events)",
+    StreamOpenSchema,
+    {
+      type: "stream.open",
+      kind: "agent-events",
+      channelId: 3,
+      huskId: "husk-1",
+    },
+    {
+      type: "stream.open",
+      kind: "agent-events",
+      channelId: 0,
+      huskId: "husk-1",
+    },
+  ],
+  [
+    "stream.close",
+    StreamCloseSchema,
+    { type: "stream.close", channelId: 1, reason: "husk paused" },
+    { type: "stream.close", channelId: 1.5 },
+  ],
+  [
+    "stream.credit",
+    StreamCreditSchema,
+    { type: "stream.credit", channelId: 1, bytes: 4096 },
+    { type: "stream.credit", channelId: 1, bytes: -4096 },
+  ],
+  [
+    "terminal.resize",
+    TerminalResizeSchema,
+    { type: "terminal.resize", channelId: 1, cols: 120, rows: 40 },
+    { type: "terminal.resize", channelId: 1, cols: 0, rows: 40 },
+  ],
+  // Host protocol: token relay
+  [
+    "token.request (turn)",
+    TokenRequestSchema,
+    {
+      type: "token.request",
+      requestId: "r1",
+      huskId: "husk-1",
+      request: { kind: "turn" },
+    },
+    { type: "token.request", requestId: "r1", request: { kind: "turn" } },
+  ],
+  [
+    "token.request (github)",
+    TokenRequestSchema,
+    {
+      type: "token.request",
+      requestId: "r2",
+      huskId: "husk-1",
+      request: {
+        kind: "github",
+        repo: "ceceradio/holographic-donkey",
+        permission: "write",
+      },
+    },
+    {
+      type: "token.request",
+      requestId: "r2",
+      huskId: "husk-1",
+      request: {
+        kind: "github",
+        repo: "holographic-donkey",
+        permission: "write",
+      },
+    },
+  ],
+  [
+    "token.response",
+    TokenResponseSchema,
+    {
+      type: "token.response",
+      requestId: "r1",
+      response: { ok: true, kind: "turn", token, expiresAt: at },
+    },
+    {
+      type: "token.response",
+      requestId: "r1",
+      response: {
+        ok: true,
+        kind: "turn",
+        token: "sk-ant-api03-real-key",
+        expiresAt: at,
+      },
+    },
+  ],
+  // Agent events
+  [
+    "turn.start",
+    TurnStartSchema,
+    {
+      type: "turn.start",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      senderUserId: "user-alice",
+      text: "Fix the login bug",
+      resumeSessionId: null,
+    },
+    {
+      type: "turn.start",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      senderUserId: "user-alice",
+      text: "Fix the login bug",
+    },
+  ],
+  [
+    "turn.stop",
+    TurnStopSchema,
+    { type: "turn.stop", turnId: "turn-1", outcome: { status: "cancelled" } },
+    { type: "turn.stop", turnId: "turn-1", outcome: { status: "completed" } },
+  ],
+  [
+    "turn.started",
+    TurnStartedSchema,
+    {
+      type: "turn.started",
+      turnId: "turn-1",
+      threadId: "thread-1",
+      senderUserId: "user-alice",
+    },
+    { type: "turn.started", turnId: "turn-1", threadId: "thread-1" },
+  ],
+  [
+    "turn.event",
+    TurnEventSchema,
+    {
+      type: "turn.event",
+      turnId: "turn-1",
+      event: { type: "future_event", x: 1 },
+    },
+    { type: "turn.event", turnId: "turn-1", event: { type: "assistant" } },
+  ],
+  [
+    "turn.ended",
+    TurnEndedSchema,
+    {
+      type: "turn.ended",
+      turnId: "turn-1",
+      outcome: { status: "failed", reason: "credential rejected" },
+    },
+    { type: "turn.ended", turnId: "turn-1", outcome: { status: "failed" } },
+  ],
+  // Projects and identities
+  ["project", ProjectSchema, project, { ...project, githubIdentity: "app" }],
+  ["turn token", TurnTokenSchema, token, "eyJhbGciOiJIUzI1NiJ9.e30.sig"],
+  [
+    "turn token claims",
+    TurnTokenClaimsSchema,
+    {
+      turnId: "turn-1",
+      threadId: "thread-1",
+      senderUserId: "user-alice",
+      expiresAt: at,
+    },
+    { turnId: "turn-1", threadId: "thread-1", expiresAt: at },
+  ],
+  [
+    "turn token response",
+    TurnTokenResponseSchema,
+    { token, expiresAt: at },
+    { token },
+  ],
+  [
+    "GitHub token request",
+    GithubTokenRequestSchema,
+    { repo: "ceceradio/holographic-donkey", permission: "read" },
+    { repo: "ceceradio/holographic-donkey", permission: "admin" },
+  ],
+  [
+    "GitHub token response",
+    GithubTokenResponseSchema,
+    {
+      token: "ghs_x",
+      expiresAt: at,
+      identity: { kind: "bot", login: "hd[bot]" },
+    },
+    { token: "ghs_x", expiresAt: at, identity: { kind: "bot" } },
+  ],
+];
+
+describe("every message has a validator", () => {
+  for (const [name, schema, valid, malformed] of cases) {
+    test(`${name} accepts a valid example and rejects a malformed one`, () => {
+      expect(schema.safeParse(valid).success).toBe(true);
+      expect(schema.safeParse(malformed).success).toBe(false);
+    });
+  }
+});
+
+test("the direction unions accept only their own side's messages", () => {
+  const register = cases[0]?.[2];
+  const job = cases[5]?.[2];
+  expect(HostMessageSchema.safeParse(register).success).toBe(true);
+  expect(ControlPlaneMessageSchema.safeParse(register).success).toBe(false);
+  expect(ControlPlaneMessageSchema.safeParse(job).success).toBe(true);
+  expect(HostMessageSchema.safeParse(job).success).toBe(false);
+  expect(
+    AgentRunnerInputSchema.safeParse({
+      type: "turn.ended",
+      turnId: "t",
+      outcome: { status: "completed" },
+    }).success,
+  ).toBe(false);
+});
+
+test("control messages reject unknown fields, so a typo fails loudly", () => {
+  expect(
+    JobAckSchema.safeParse({ type: "job.ack", jobId: "j", jobID: "j" }).success,
+  ).toBe(false);
+});
+
+test("turn tokens are random and opaque", () => {
+  const tokens = new Set(Array.from({ length: 100 }, generateTurnToken));
+  expect(tokens.size).toBe(100);
+  for (const t of tokens)
+    expect(TurnTokenSchema.safeParse(t).success).toBe(true);
+});

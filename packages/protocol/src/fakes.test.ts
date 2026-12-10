@@ -1,0 +1,266 @@
+import { expect, test } from "bun:test";
+import { FakeControlPlane, FakeHostAgent } from "./fakes.ts";
+import type { Job } from "./host-protocol.ts";
+import { STREAM_INITIAL_WINDOW } from "./host-protocol.ts";
+import { checkProtocolVersion, PROTOCOL_VERSION } from "./versioning.ts";
+import { createTransportPair, encodeControl, StreamChannel } from "./wire.ts";
+
+/** Lets every queued frame arrive. */
+const settle = async () => {
+  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+};
+
+function connect(host: FakeHostAgent, cp: FakeControlPlane) {
+  const [hostEnd, cpEnd] = createTransportPair();
+  cp.accept(cpEnd);
+  return host.connect(hostEnd);
+}
+
+const project = {
+  id: "project-1",
+  repo: "ceceradio/holographic-donkey",
+  baseBranch: "main",
+  huskSize: { cpus: 2, memoryMiB: 2048, diskGiB: 10 },
+  githubIdentity: "creator" as const,
+};
+const spawn: Job = {
+  kind: "spawn",
+  huskId: "husk-1",
+  project,
+  template: "template-project-1",
+  size: project.huskSize,
+  gpus: 0,
+};
+
+test("a husk goes through spawn, exec, pause, wake, and delete", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  const cp = new FakeControlPlane();
+  expect((await connect(host, cp)).type).toBe("register.accepted");
+  await settle();
+  expect(cp.capacity.get("chocolate")?.cpus.total).toBe(16);
+
+  expect(await cp.sendJob("chocolate", spawn)).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-1" },
+  });
+  expect(
+    await cp.sendJob("chocolate", {
+      kind: "exec",
+      huskId: "husk-1",
+      command: ["echo", "hi"],
+    }),
+  ).toEqual({
+    ok: true,
+    output: {
+      kind: "exec",
+      huskId: "husk-1",
+      exitCode: 0,
+      stdout: "echo hi\n",
+      stderr: "",
+    },
+  });
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  const execWhilePaused = await cp.sendJob("chocolate", {
+    kind: "exec",
+    huskId: "husk-1",
+    command: ["true"],
+  });
+  expect(execWhilePaused.ok).toBe(false);
+  await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" });
+  await cp.sendJob("chocolate", { kind: "delete", huskId: "husk-1" });
+  await settle();
+
+  expect(cp.stateReports.map((r) => r.state)).toEqual([
+    "creating",
+    "running",
+    "paused",
+    "running",
+    "deleted",
+  ]);
+  expect(host.husks.get("husk-1")).toBe("deleted");
+});
+
+test("a job survives a dropped connection mid-job and runs once", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate", autoComplete: false });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+
+  const result = cp.sendJob("chocolate", spawn, "job-spawn");
+  await settle();
+  expect(host.runningJobIds).toEqual(["job-spawn"]);
+
+  host.disconnect();
+  await settle();
+  expect(cp.isConnected("chocolate")).toBe(false);
+
+  // The job finishes while the host is offline, so its result has nowhere to go.
+  host.completeJobs();
+  await settle();
+  expect(cp.results).toHaveLength(0);
+
+  // After reconnecting, the control plane resends the job and the host agent
+  // answers with the result it already has instead of spawning again.
+  await connect(host, cp);
+  expect(await result).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-1" },
+  });
+  expect(host.runs.get("job-spawn")).toBe(1);
+  expect(cp.stateReports.filter((r) => r.state === "creating")).toHaveLength(0);
+});
+
+test("a retried job ID runs once", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate", autoComplete: false });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+
+  const first = cp.sendJob("chocolate", spawn, "job-1");
+  const retry = cp.sendJob("chocolate", spawn, "job-1");
+  await settle();
+  host.completeJobs();
+  const late = cp.sendJob("chocolate", spawn, "job-1");
+
+  const results = await Promise.all([first, retry, late]);
+  for (const result of results) expect(result.ok).toBe(true);
+  expect(host.runs.get("job-1")).toBe(1);
+});
+
+test("two stream channels on one connection keep their data apart", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  await cp.sendJob("chocolate", spawn);
+
+  const terminal = cp.openStream("chocolate", {
+    kind: "terminal",
+    huskId: "husk-1",
+    session: "dev",
+    cols: 80,
+    rows: 24,
+  });
+  const portal = cp.openStream("chocolate", {
+    kind: "portal",
+    huskId: "husk-1",
+    port: 3000,
+  });
+  expect(terminal.channelId).not.toBe(portal.channelId);
+
+  const received = { terminal: "", portal: "" };
+  const decoder = new TextDecoder();
+  terminal.onData = (d) => {
+    received.terminal += decoder.decode(d);
+  };
+  portal.onData = (d) => {
+    received.portal += decoder.decode(d);
+  };
+
+  const encoder = new TextEncoder();
+  for (let i = 0; i < 3; i++) {
+    terminal.write(encoder.encode(`t${i};`));
+    portal.write(encoder.encode(`GET /${i};`));
+  }
+  await settle();
+
+  expect(received.terminal).toBe("t0;t1;t2;");
+  expect(received.portal).toBe("GET /0;GET /1;GET /2;");
+});
+
+test("a stream channel stops sending at its window until the peer grants credit", () => {
+  const frames: Uint8Array[] = [];
+  const sender = new StreamChannel(
+    1,
+    (frame) => frames.push(frame as Uint8Array),
+    () => {},
+  );
+  const extra = 1000;
+  sender.write(new Uint8Array(STREAM_INITIAL_WINDOW + extra));
+
+  const sent = () => frames.reduce((sum, f) => sum + f.length - 4, 0);
+  expect(sent()).toBe(STREAM_INITIAL_WINDOW);
+  expect(sender.bufferedBytes).toBe(extra);
+
+  sender.granted(400);
+  expect(sent()).toBe(STREAM_INITIAL_WINDOW + 400);
+  sender.granted(600);
+  expect(sender.bufferedBytes).toBe(0);
+});
+
+test("a receiver closes a channel whose peer overruns its credit", () => {
+  const controls: string[] = [];
+  const receiver = new StreamChannel(
+    1,
+    () => {},
+    (message) => controls.push(encodeControl(message)),
+    true,
+  );
+  receiver.receive(new Uint8Array(STREAM_INITIAL_WINDOW));
+  expect(receiver.closed).toBe(false);
+  receiver.receive(new Uint8Array(1));
+  expect(receiver.closed).toBe(true);
+  expect(controls.at(-1)).toContain("stream.close");
+});
+
+test("a dropped connection closes every open channel", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  await cp.sendJob("chocolate", spawn);
+  const channel = cp.openStream("chocolate", {
+    kind: "agent-events",
+    huskId: "husk-1",
+  });
+  let reason: string | undefined;
+  channel.onClose = (r) => {
+    reason = r;
+  };
+  host.disconnect();
+  await settle();
+  expect(channel.closed).toBe(true);
+  expect(reason).toBe("connection dropped");
+});
+
+test("token requests from a husk reach the control plane and come back", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+
+  const turn = await host.requestTurnToken("husk-1");
+  expect(turn.ok && turn.kind === "turn" && turn.token.startsWith("hdt_")).toBe(
+    true,
+  );
+  const github = await host.requestGithubToken("husk-1", {
+    repo: "ceceradio/holographic-donkey",
+    permission: "write",
+  });
+  expect(github.ok && github.kind === "github" && github.identity.kind).toBe(
+    "creator",
+  );
+});
+
+test("a host agent with an incompatible protocol version is rejected with a clear message", async () => {
+  const host = new FakeHostAgent({
+    hostId: "chocolate",
+    protocolVersion: PROTOCOL_VERSION + 1,
+  });
+  const cp = new FakeControlPlane();
+  const reply = await connect(host, cp);
+  await settle();
+
+  expect(reply).toEqual({
+    type: "register.rejected",
+    reason: "incompatible-protocol",
+    requiredProtocolVersion: PROTOCOL_VERSION,
+    message: `This control plane needs host protocol version ${PROTOCOL_VERSION}, but the host agent speaks version ${PROTOCOL_VERSION + 1}. Upgrade the control plane, or run an older host agent.`,
+  });
+  expect(host.connected).toBe(false);
+  expect(cp.isConnected("chocolate")).toBe(false);
+});
+
+test("an older host agent is told to upgrade", () => {
+  const check = checkProtocolVersion(1, 2);
+  expect(check).toEqual({
+    ok: false,
+    message:
+      "This control plane needs host protocol version 2, but the host agent speaks version 1. Upgrade the host agent.",
+  });
+});
