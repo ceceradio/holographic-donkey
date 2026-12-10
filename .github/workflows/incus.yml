@@ -1,0 +1,56 @@
+name: Incus
+
+# Runs the host agent's real Incus test (`bun run test:incus`) on the
+# self-hosted runner on chocolate. Each job gets a fresh container, and the
+# Incus project `ci-vms` is wiped after each job.
+
+on:
+  pull_request:
+    paths:
+      - apps/host-agent/**
+      - husk/**
+      - packages/agent-runner/**
+      - .github/workflows/incus.yml
+  push:
+    branches: [main]
+    paths:
+      - apps/host-agent/**
+      - husk/**
+      - packages/agent-runner/**
+      - .github/workflows/incus.yml
+
+permissions:
+  contents: read
+
+jobs:
+  test-incus:
+    # The repo is public. Run only for pushes and for pull requests from a
+    # branch in this repo, never for a fork. Do not remove or weaken this.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64, incus]
+    timeout-minutes: 40
+    env:
+      INCUS_PROJECT: ci-vms
+      HD_INCUS_PROJECT: ci-vms
+      HD_INCUS_TEMPLATE: husk-base
+      # The test does not call the model, so the proxy URL is unreachable.
+      HD_MODEL_PROXY_URL: http://127.0.0.1:9
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: bun --version
+      - run: bun install --frozen-lockfile
+      - run: husk/build-base.sh "$HD_INCUS_TEMPLATE"
+      - run: bun run test:incus
+        working-directory: apps/host-agent
+        env:
+          # Plays the control plane's short-lived GitHub token in the husk.
+          HD_TEST_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Delete every VM in ci-vms
+        if: always()
+        run: |
+          incus --project ci-vms list --format csv --columns n |
+            while read -r name; do
+              incus --project ci-vms delete --force -- "$name" </dev/null
+            done
