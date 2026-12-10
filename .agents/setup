@@ -2,13 +2,13 @@
 # Prepares a fresh Amp orb to run `bun run check`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export PATH="$HOME/.bun/bin:$PATH"
+path_line='export PATH="$HOME/.bun/bin:$PATH"'
+eval "$path_line"
 
 if ! command -v bun >/dev/null 2>&1; then
   version="$(jq -r '.packageManager | sub("^bun@"; "")' package.json)"
   echo "Installing Bun $version"
   curl --compressed -fsSL https://bun.sh/install | bash -s "bun-v$version"
-  path_line='export PATH="$HOME/.bun/bin:$PATH"'
   grep -Fqx "$path_line" "$HOME/.bashrc" 2>/dev/null || echo "$path_line" >>"$HOME/.bashrc"
 fi
 
