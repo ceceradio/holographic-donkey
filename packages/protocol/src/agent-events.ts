@@ -140,11 +140,18 @@ export type ClaudeCodeEvent = z.infer<typeof ClaudeCodeEventSchema>;
 // - The runner keeps each turn's `turn.ended` until the control plane sends
 //   `turn.ack` for it, and remembers every turn ID for the life of the husk.
 //   It keeps both on the husk's disk, so they survive a husk stop and a
-//   restart of the runner. A turn that was running when the runner's process
-//   ended (a husk stop, a crash) ends as `failed` with the reason
-//   `RUNNER_RESTARTED_REASON` when the runner starts again. A deleted husk
-//   takes this memory with it; the control plane fails any turn on it that
-//   has no outcome itself.
+//   restart of the runner. It writes in this order, waiting for each write to
+//   reach the disk: a turn's ID before it starts that turn's Claude Code
+//   process, and a turn's outcome before it sends `turn.ended`. A crash then
+//   never leaves a started turn the runner has no record of, so a resent
+//   `turn.start` cannot run a turn twice.
+// - A turn that was running when the runner's process ended (a husk stop, a
+//   crash) ends as `failed` with the reason `RUNNER_RESTARTED_REASON` when the
+//   runner starts again. A husk pause is not a stop: it keeps the runner's
+//   processes and memory, and a running turn carries on after the wake.
+// - A deleted husk takes this memory with it. The control plane fails any
+//   turn on it that has no outcome itself, with the reason
+//   `HUSK_DELETED_REASON`.
 // - When the `agent-events` channel closes, for any reason, the host agent
 //   closes its local connection to the runner, and the runner stops the
 //   Claude Code process of any running turn and ends that turn as `failed`
@@ -168,6 +175,10 @@ export const AGENT_EVENTS_CLOSED_REASON =
 /** The `failed` reason for a turn that was running when the runner's process ended. */
 export const RUNNER_RESTARTED_REASON =
   "The husk stopped or the agent runner restarted while the turn was running.";
+
+/** The `failed` reason the control plane uses for a turn whose husk was deleted. */
+export const HUSK_DELETED_REASON =
+  "The husk was deleted before the turn finished.";
 
 /** Starts a turn, unless the runner has already seen `turnId`. */
 export const TurnStartSchema = z.strictObject({
