@@ -4,4 +4,4 @@ Throwaway code from spike issues. Each spike works in its own folder, named afte
 
 Product code never imports anything from this folder.
 
-A spike folder may hold a README of its own that explains how to run the spike.
+A spike folder may hold a README of its own.
