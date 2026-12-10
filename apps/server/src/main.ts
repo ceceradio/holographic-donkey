@@ -106,6 +106,7 @@ async function serve(): Promise<void> {
     box,
     github: config.github ? new RealGithubApp(config.github) : undefined,
   });
+  app.services.turns.startSweeper();
   const web = Bun.serve({ ...config.webListen, ...app.web });
   const husk = Bun.serve({ ...config.huskListen, ...app.husk });
   log.info("listening", {

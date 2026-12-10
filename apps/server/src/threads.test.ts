@@ -11,10 +11,12 @@ import {
   connectHost,
   type Harness,
   hostSocket,
+  PASSWORD,
   startServer,
   until,
   WEB_ORIGIN,
 } from "./test/harness.ts";
+import { HOST_TIMEOUT_REASON } from "./turns.ts";
 
 let h: Harness;
 beforeEach(async () => {
@@ -344,11 +346,14 @@ describe("GitHub tokens", () => {
     const host = await connectHost(h, "host-1", {
       runner: { autoComplete: false },
     });
+    const turnId = crypto.randomUUID();
     await bob.client.req("POST", `/api/threads/${threadId}/messages`, {
-      turnId: crypto.randomUUID(),
+      turnId,
       text: "Push it",
     });
-    await until(() => host.agent.husks.size === 1);
+    await until(
+      async () => (await turns(bob, threadId))[0]?.status === "running",
+    );
     const [huskId] = [...host.agent.husks.keys()] as string[];
     const ok = await host.agent.requestGithubToken(huskId as string, {
       repo: REPO,
@@ -368,6 +373,38 @@ describe("GitHub tokens", () => {
       ok: false,
       error: { code: "repo-not-allowed" },
     });
+    // The husk gets a token narrowed to the repo and permission, never the
+    // creator's full user token, which stays sealed in Postgres.
+    if (!ok.ok || ok.kind !== "github") throw new Error("no token");
+    expect(h.github.scoped).toHaveLength(1);
+    const scoped = h.github.scoped[0];
+    expect(scoped).toMatchObject({
+      token: ok.token,
+      repo: REPO,
+      permission: "write",
+    });
+    expect(ok.token).not.toBe(scoped?.from);
+    const stored = JSON.stringify(
+      await h.db.query("SELECT * FROM github_connections"),
+    );
+    expect(stored).not.toContain(scoped?.from as string);
+    // After the turn ends, the husk gets no GitHub token.
+    await bob.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${turnId}/cancel`,
+      {},
+    );
+    await until(
+      async () => (await turns(bob, threadId))[0]?.status === "cancelled",
+    );
+    const late = await host.agent.requestGithubToken(huskId as string, {
+      repo: REPO,
+      permission: "read",
+    });
+    expect(late).toMatchObject({
+      ok: false,
+      error: { code: "no-active-turn" },
+    });
   });
 
   test("a bot project gets a repo-scoped installation token", async () => {
@@ -379,7 +416,9 @@ describe("GitHub tokens", () => {
       turnId: crypto.randomUUID(),
       text: "x",
     });
-    await until(() => host.agent.husks.size === 1);
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "running",
+    );
     const [huskId] = [...host.agent.husks.keys()] as string[];
     const ok = await host.agent.requestGithubToken(huskId as string, {
       repo: REPO,
@@ -430,6 +469,150 @@ describe("GitHub tokens", () => {
     );
     expect(replay.headers.get("location")).toBe(
       "/settings/github?error=csrf-invalid",
+    );
+  });
+});
+
+describe("turn tokens are wiped on every way a turn ends", () => {
+  /** Starts a turn that keeps running, and returns its token. */
+  async function runningTurn() {
+    const shared = await sharedThread();
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    const turnId = crypto.randomUUID();
+    await shared.alice.client.req(
+      "POST",
+      `/api/threads/${shared.threadId}/messages`,
+      {
+        turnId,
+        text: "Long task",
+      },
+    );
+    await until(
+      async () =>
+        (await turns(shared.alice, shared.threadId))[0]?.status === "running",
+    );
+    const [huskId] = [...host.agent.husks.keys()] as string[];
+    const reply = await host.agent.requestTurnToken(huskId as string);
+    if (!reply.ok || reply.kind !== "turn") throw new Error("no token");
+    return {
+      ...shared,
+      host,
+      turnId,
+      huskId: huskId as string,
+      token: reply.token,
+    };
+  }
+
+  /** The turn ended, its token is wiped and revoked, and the proxy refuses it. */
+  async function expectWiped(turnId: string, token: string) {
+    const [row] = await h.db.query(
+      "SELECT token_sealed, revoked_at FROM turn_tokens WHERE turn_id = $1",
+      [turnId],
+    );
+    expect(row?.token_sealed).toBeNull();
+    expect(row?.revoked_at).not.toBeNull();
+    expect((await h.app.modelProxyStore.findTurnToken(token))?.revoked).toBe(
+      true,
+    );
+    expect(await h.app.services.turns.lookupToken(token)).toBeUndefined();
+  }
+
+  for (const state of ["failed", "stopped"] as const) {
+    test(`a ${state} husk report ends the turn, and the thread can go on`, async () => {
+      const { alice, threadId, turnId, huskId, token, host } =
+        await runningTurn();
+      await h.app.services.turns.huskState("host-1", {
+        type: "husk.state",
+        huskId,
+        state,
+        at: new Date().toISOString(),
+        ...(state === "failed" ? { reason: "disk full" } : {}),
+      });
+      const [turn] = await turns(alice, threadId);
+      expect(turn.status).toBe("failed");
+      await expectWiped(turnId, token);
+      if (state === "failed") {
+        expect(turn.reason).toContain("disk full");
+        // The thread is not stuck: the next turn runs in a new husk.
+        await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+          turnId: crypto.randomUUID(),
+          text: "Again",
+        });
+        await until(
+          async () => (await turns(alice, threadId))[1]?.status === "running",
+        );
+        expect(host.agent.husks.size).toBe(2);
+      }
+    });
+  }
+
+  test("deleting a thread while its host is away ends the turn", async () => {
+    const { alice, threadId, turnId, token, host } = await runningTurn();
+    host.agent.disconnect();
+    await until(() => !h.app.services.hub.isConnected("host-1"));
+    expect(
+      (await alice.client.req("DELETE", `/api/threads/${threadId}`)).status,
+    ).toBe(204);
+    const [row] = await h.db.query(
+      "SELECT status, reason FROM turns WHERE id = $1",
+      [turnId],
+    );
+    expect(row?.status).toBe("failed");
+    await expectWiped(turnId, token);
+  });
+
+  test("a cancel or a rejected credential with the channel closed ends the turn here", async () => {
+    const first = await runningTurn();
+    first.host.agent.disconnect();
+    await until(() => !h.app.services.hub.isConnected("host-1"));
+    await first.alice.client.req(
+      "POST",
+      `/api/threads/${first.threadId}/turns/${first.turnId}/cancel`,
+      {},
+    );
+    expect((await turns(first.alice, first.threadId))[0].status).toBe(
+      "cancelled",
+    );
+    await expectWiped(first.turnId, first.token);
+
+    // A second turn, failed for its credential while the channel is closed.
+    await first.host.connect();
+    const next = crypto.randomUUID();
+    await first.alice.client.req(
+      "POST",
+      `/api/threads/${first.threadId}/messages`,
+      {
+        turnId: next,
+        text: "Again",
+      },
+    );
+    await until(
+      async () =>
+        (await turns(first.alice, first.threadId))[1]?.status === "running",
+    );
+    const reply = await first.host.agent.requestTurnToken(first.huskId);
+    if (!reply.ok || reply.kind !== "turn") throw new Error("no token");
+    first.host.agent.disconnect();
+    await until(() => !h.app.services.hub.isConnected("host-1"));
+    await h.app.services.turns.failForCredential(next, "Credential rejected.");
+    expect((await turns(first.alice, first.threadId))[1].status).toBe("failed");
+    await expectWiped(next, reply.token);
+  });
+
+  test("the sweep wipes tokens that have expired", async () => {
+    const { turnId, token } = await runningTurn();
+    expect(await h.app.services.turns.sweepExpiredTokens()).toBe(0);
+    h.advance(12 * 3_600_000 + 1000);
+    expect(await h.app.services.turns.sweepExpiredTokens()).toBe(1);
+    const [row] = await h.db.query(
+      "SELECT token_sealed FROM turn_tokens WHERE turn_id = $1",
+      [turnId],
+    );
+    expect(row?.token_sealed).toBeNull();
+    expect((await h.app.modelProxyStore.findTurnToken(token))?.revoked).toBe(
+      true,
     );
   });
 });
@@ -574,6 +757,28 @@ describe("access", () => {
     expect(noSession.status).toBe(401);
   });
 
+  test("the thread stream needs an active session, not one waiting for a second factor", async () => {
+    const { threadId } = await sharedThread();
+    const half = new Client(h);
+    await half.req("GET", "/api/auth/csrf");
+    const login = await half.req("POST", "/api/auth/login", {
+      username: "alice",
+      password: PASSWORD,
+    });
+    expect(login.body.stage).toBe("second-factor");
+    const refused = await fetch(`${h.base}/api/threads/${threadId}/stream`, {
+      headers: {
+        origin: WEB_ORIGIN,
+        cookie: `__Host-hd_session=${half.session}`,
+        upgrade: "websocket",
+        connection: "Upgrade",
+        "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+        "sec-websocket-version": "13",
+      },
+    });
+    expect(refused.status).toBe(401);
+  });
+
   test("an open stream closes when its session is revoked", async () => {
     const { alice, threadId } = await sharedThread();
     const ws = new WebSocket(
@@ -665,7 +870,9 @@ describe("logs", () => {
       turnId: crypto.randomUUID(),
       text: "x",
     });
-    await until(() => host.agent.husks.size === 1);
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "running",
+    );
     const [huskId] = [...host.agent.husks.keys()] as string[];
     const turn = await host.agent.requestTurnToken(huskId as string);
     const gh = await host.agent.requestGithubToken(huskId as string, {
@@ -703,5 +910,22 @@ describe("logs", () => {
     }
     expect(text).toContain('"route":"/api/invites/:token"');
     expect(text).toContain('"route":"/api/github/callback"');
+  });
+});
+
+describe("job timeout", () => {
+  test("a host that does not answer fails the turn instead of holding the thread", async () => {
+    await h.close();
+    h = await startServer({ jobTimeoutMs: 100 });
+    const { alice, threadId } = await sharedThread();
+    await connectHost(h, "host-1", { host: { autoComplete: false } });
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: crypto.randomUUID(),
+      text: "Spawn never ends",
+    });
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "failed",
+    );
+    expect((await turns(alice, threadId))[0].reason).toBe(HOST_TIMEOUT_REASON);
   });
 });

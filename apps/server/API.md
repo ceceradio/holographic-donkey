@@ -157,7 +157,7 @@ All admin routes need an `active` admin session with recent authentication **(re
 
 | Method and path | Body | Response | Notes |
 | --- | --- | --- | --- |
-| `GET /api/github/connection` | | `{ connection: { login, connectedAt } \| null, installUrl }` | `installUrl` installs the GitHub App on an account or organization. |
+| `GET /api/github/connection` | | `{ connection: { login, connectedAt } \| null, installUrl: string \| null }` | `installUrl` installs the GitHub App on an account or organization. It is null when the server has no GitHub App. |
 | `POST /api/github/connect` | `{}` | `{ url }` | Send the browser to `url`, GitHub's authorize page. |
 | `GET /api/github/callback?code&state` | | 303 to `/settings/github?connected=1`, or `?error=<code>` | GitHub sends the browser here. `state` is single use, bound to the session, and expires after 10 minutes. It replaces the CSRF token for this one route. |
 | `DELETE /api/github/connection` | | 204 | **(reauth)** |

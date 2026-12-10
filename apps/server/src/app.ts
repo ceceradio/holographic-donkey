@@ -1,4 +1,4 @@
-import { join, normalize } from "node:path";
+import { join, normalize, sep } from "node:path";
 import type { Frame, Transport } from "@holographic-donkey/protocol";
 import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
 import { AuditLog } from "./audit.ts";
@@ -52,6 +52,8 @@ export interface AppDeps {
   modelProxy?: (request: Request) => Promise<Response>;
   now?: () => Date;
   heartbeatIntervalMs?: number;
+  /** How long a turn waits for a host's job result. */
+  jobTimeoutMs?: number;
 }
 
 type StreamData = {
@@ -150,8 +152,9 @@ export function createApp(deps: AppDeps): App {
     events,
     log,
     github: deps.github,
-    githubConnections: githubConnections(partial as Services),
+    githubConnections: githubConnections(partial),
     huskTemplate: config.huskTemplate,
+    jobTimeoutMs: deps.jobTimeoutMs,
     now,
   });
   const services: Services = { ...partial, turns };
@@ -227,17 +230,10 @@ export function createApp(deps: AppDeps): App {
     server: Server<StreamData>,
   ): Promise<{ response?: Response; route: string }> => {
     const matched = router.match(req.method, url.pathname);
-    if (matched === undefined)
+    // A wrong method gets the same 404 as an unknown path.
+    if (matched === undefined || matched === "method-not-allowed") {
       return {
         response: new HttpError("not-found", "Not found.").toResponse(),
-        route: "unmatched",
-      };
-    if (matched === "method-not-allowed") {
-      return {
-        response: Response.json(
-          { error: { code: "not-found", message: "Not found." } },
-          { status: 405 },
-        ),
         route: "unmatched",
       };
     }
@@ -368,7 +364,7 @@ export function createApp(deps: AppDeps): App {
     if (!config.webDistDir) return new Response("Not found", { status: 404 });
     const root = normalize(config.webDistDir);
     const path = normalize(join(root, decodeURIComponent(url.pathname)));
-    if (path.startsWith(root)) {
+    if (path.startsWith(root + sep)) {
       const file = Bun.file(path);
       if ((await file.exists()) && !path.endsWith("/"))
         return new Response(file);
@@ -537,7 +533,9 @@ export function createApp(deps: AppDeps): App {
 
   return {
     services,
-    modelProxyStore: new ModelProxyStore(db, deps.box, now),
+    modelProxyStore: new ModelProxyStore(db, deps.box, now, (turnId) =>
+      turns.usageRecorded(turnId),
+    ),
     web,
     husk,
     close() {

@@ -13,7 +13,9 @@ import type { Services } from "../services.ts";
 
 const STATE_TTL_MS = 10 * 60 * 1000;
 
-export function githubConnections(s: Services): GithubConnections {
+export function githubConnections(
+  s: Pick<Services, "db" | "box" | "github" | "now">,
+): GithubConnections {
   return new GithubConnections(s.db, s.box, s.github, s.now);
 }
 

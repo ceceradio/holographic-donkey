@@ -33,12 +33,28 @@ export interface GithubApp {
   user(accessToken: string): Promise<{ id: number; login: string }>;
   /** Repos the user can reach through an installation of the app. */
   repos(accessToken: string): Promise<ReachableRepo[]>;
+  /**
+   * Narrows a user access token to one repo and one permission, with
+   * GitHub's scoped-token endpoint.
+   */
+  scopeUserToken(
+    accessToken: string,
+    repo: string,
+    permission: "read" | "write",
+  ): Promise<{ token: string; expiresAt: Date | null }>;
   /** An installation token limited to one repo and one permission. */
   installationToken(
     installationId: number,
     repo: string,
     permission: "read" | "write",
   ): Promise<{ token: string; expiresAt: Date }>;
+}
+
+/** The app permissions a husk's git and gh get for each request kind. */
+export function repoPermissions(permission: "read" | "write") {
+  return permission === "write"
+    ? { contents: "write", pull_requests: "write" }
+    : { contents: "read" };
 }
 
 export class GithubError extends Error {
@@ -138,15 +154,33 @@ export class RealGithubApp implements GithubApp {
       "POST",
       `/app/installations/${installationId}/access_tokens`,
       jwt,
-      {
-        repositories: [name],
-        permissions:
-          permission === "write"
-            ? { contents: "write", pull_requests: "write" }
-            : { contents: "read" },
-      },
+      { repositories: [name], permissions: repoPermissions(permission) },
     )) as { token: string; expires_at: string };
     return { token: result.token, expiresAt: new Date(result.expires_at) };
+  }
+
+  async scopeUserToken(
+    accessToken: string,
+    repo: string,
+    permission: "read" | "write",
+  ): Promise<{ token: string; expiresAt: Date | null }> {
+    const [owner, name] = repo.split("/");
+    const basic = btoa(`${this.config.clientId}:${this.config.clientSecret}`);
+    const result = (await this.call(
+      "POST",
+      `/applications/${this.config.clientId}/token/scoped`,
+      `Basic ${basic}`,
+      {
+        access_token: accessToken,
+        target: owner,
+        repositories: [name],
+        permissions: repoPermissions(permission),
+      },
+    )) as { token: string; expires_at: string | null };
+    return {
+      token: result.token,
+      expiresAt: result.expires_at ? new Date(result.expires_at) : null,
+    };
   }
 
   private async oauth(params: Record<string, string>): Promise<UserTokens> {
@@ -183,17 +217,18 @@ export class RealGithubApp implements GithubApp {
     };
   }
 
+  /** `auth` is a token, sent as Bearer, or a full `Basic ...` value. */
   private async call(
     method: string,
     path: string,
-    token: string,
+    auth: string,
     payload?: unknown,
   ): Promise<unknown> {
     const response = await fetch(`${this.api}${path}`, {
       method,
       headers: {
         Accept: "application/vnd.github+json",
-        Authorization: `Bearer ${token}`,
+        Authorization: auth.startsWith("Basic ") ? auth : `Bearer ${auth}`,
         "X-GitHub-Api-Version": "2022-11-28",
         ...(payload ? { "Content-Type": "application/json" } : {}),
       },

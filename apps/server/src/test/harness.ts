@@ -64,6 +64,25 @@ export class FakeGithub implements GithubApp {
     return this.reach.get(this.tokens.get(accessToken) ?? "") ?? [];
   }
 
+  /** Every scoped user token made, with the user token it came from. */
+  readonly scoped: {
+    from: string;
+    token: string;
+    repo: string;
+    permission: string;
+  }[] = [];
+
+  async scopeUserToken(
+    accessToken: string,
+    repo: string,
+    permission: "read" | "write",
+  ) {
+    if (!this.tokens.has(accessToken)) throw new Error("bad token");
+    const token = `ghu_${crypto.randomUUID().replaceAll("-", "")}`;
+    this.scoped.push({ from: accessToken, token, repo, permission });
+    return { token, expiresAt: new Date(Date.now() + 3_600_000) };
+  }
+
   async installationToken(
     installationId: number,
     repo: string,
@@ -90,7 +109,9 @@ export interface Harness {
   close(): Promise<void>;
 }
 
-export async function startServer(): Promise<Harness> {
+export async function startServer(
+  options: { jobTimeoutMs?: number } = {},
+): Promise<Harness> {
   const clock = { t: Date.parse("2026-12-10T12:00:00Z") };
   const now = () => new Date(clock.t);
   const lines: string[] = [];
@@ -115,6 +136,7 @@ export async function startServer(): Promise<Harness> {
     github,
     now,
     heartbeatIntervalMs: 3_600_000,
+    jobTimeoutMs: options.jobTimeoutMs,
   });
   const web = Bun.serve({ hostname: "127.0.0.1", port: 0, ...app.web });
   const husk = Bun.serve({ hostname: "127.0.0.1", port: 0, ...app.husk });

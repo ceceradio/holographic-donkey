@@ -29,6 +29,8 @@ export class ModelProxyStore {
     private readonly db: Db,
     private readonly box: SecretBox,
     private readonly now: () => Date = () => new Date(),
+    /** Called after usage is stored, so browsers get the turn's new usage. */
+    private readonly onUsage?: (turnId: string) => void,
   ) {}
 
   /** A token is revoked once its turn ends or it expires. */
@@ -86,5 +88,6 @@ export class ModelProxyStore {
         new Date(call.at),
       ],
     );
+    this.onUsage?.(call.turnId);
   }
 }

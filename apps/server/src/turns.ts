@@ -1,13 +1,18 @@
 import {
   type AgentEvent,
   AgentEventSchema,
+  type AgentRunnerInput,
+  AgentRunnerInputSchema,
   encodeLine,
   generateTurnToken,
   HUSK_DELETED_REASON,
   type HuskSize,
   type HuskStateReport,
+  type Job,
+  type JobResult,
   LineDecoder,
   type Project,
+  RUNNER_RESTARTED_REASON,
   type StreamChannel,
   type TokenRequest,
   type TokenResponse,
@@ -29,6 +34,15 @@ import type { Logger } from "./log.ts";
 // browsers; the first `turn.ended` per turn ends it and revokes its token.
 
 export const TURN_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
+const JOB_TIMEOUT_MS = 10 * 60 * 1000;
+
+/** The `failed` reason for a turn whose host did not answer in time. */
+export const HOST_TIMEOUT_REASON =
+  "The husk's host did not answer in time. Try again.";
+
+/** The `failed` reason for a turn whose thread was deleted while it ran. */
+export const THREAD_DELETED_REASON =
+  "The thread was deleted before the turn finished.";
 /** How long to wait before reopening a closed agent-events channel. */
 const REOPEN_DELAY_MS = 1000;
 
@@ -48,6 +62,8 @@ export interface TurnsDeps {
   github?: GithubApp;
   githubConnections: GithubConnections;
   huskTemplate: string;
+  /** How long a turn waits for a job result before it fails. Default 10 minutes. */
+  jobTimeoutMs?: number;
   now: () => Date;
 }
 
@@ -101,10 +117,11 @@ export class Turns {
   private readonly channels = new Map<string, AgentChannel>();
   private readonly locks = new Map<string, Promise<void>>();
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
+  private readonly intervals = new Set<ReturnType<typeof setInterval>>();
   /** Called when a thread's husk or active turn changes. */
   onThreadChanged?: (threadId: string) => void;
 
-  constructor(private readonly d: TurnsDeps) {}
+  constructor(private readonly deps: TurnsDeps) {}
 
   /**
    * Queues the turn for a message. The turn ID is the idempotency key: the
@@ -116,7 +133,7 @@ export class Turns {
     turnId: string,
     text: string,
   ) {
-    await this.d.db.transaction(async (tx) => {
+    await this.deps.db.transaction(async (tx) => {
       const inserted = await tx.query(
         `INSERT INTO messages (turn_id, thread_id, sender_user_id, text)
          VALUES ($1, $2, $3, $4) ON CONFLICT (turn_id) DO NOTHING RETURNING turn_id`,
@@ -130,7 +147,7 @@ export class Turns {
         );
       }
     });
-    const [turn] = await turnViews(this.d.db, "t.id = $1", [turnId]);
+    const [turn] = await turnViews(this.deps.db, "t.id = $1", [turnId]);
     if (
       !turn ||
       turn.threadId !== threadId ||
@@ -149,27 +166,29 @@ export class Turns {
   /** Cancels a queued turn at once, or asks the runner to stop a running one. */
   async cancel(threadId: string, turnId: string) {
     const row = await one(
-      this.d.db,
+      this.deps.db,
       "SELECT * FROM turns WHERE id = $1 AND thread_id = $2",
       [turnId, threadId],
     );
     if (!row) throw notFound();
     if (row.status === "queued") {
-      const done = await this.d.db.query(
+      const done = await this.deps.db.query(
         `UPDATE turns SET status = 'cancelled', ended_at = $2
          WHERE id = $1 AND status = 'queued' RETURNING id`,
-        [turnId, this.d.now()],
+        [turnId, this.deps.now()],
       );
       if (done.length === 1) {
         await this.publishEnded(threadId, turnId, { status: "cancelled" });
         this.kick(threadId);
       }
     } else if (row.status === "running") {
-      this.stop(row.husk_id as string, turnId, { status: "cancelled" });
+      await this.stop(threadId, row.husk_id as string, turnId, {
+        status: "cancelled",
+      });
     } else {
       throw new HttpError("turn-ended", "This turn has already ended.");
     }
-    const [turn] = await turnViews(this.d.db, "t.id = $1", [turnId]);
+    const [turn] = await turnViews(this.deps.db, "t.id = $1", [turnId]);
     return turn;
   }
 
@@ -179,23 +198,26 @@ export class Turns {
    */
   async failForCredential(turnId: string, reason: string): Promise<void> {
     const row = await one(
-      this.d.db,
-      "SELECT husk_id FROM turns WHERE id = $1 AND status = 'running'",
+      this.deps.db,
+      "SELECT thread_id, husk_id FROM turns WHERE id = $1 AND status = 'running'",
       [turnId],
     );
     if (row) {
-      this.stop(row.husk_id as string, turnId, { status: "failed", reason });
+      await this.stop(row.thread_id as string, row.husk_id as string, turnId, {
+        status: "failed",
+        reason,
+      });
     }
   }
 
   /** Claims for a turn token, if its turn is still running and it is not expired. */
   async lookupToken(token: string): Promise<TurnTokenClaims | undefined> {
     const row = await one(
-      this.d.db,
+      this.deps.db,
       `SELECT tt.* FROM turn_tokens tt JOIN turns t ON t.id = tt.turn_id
        WHERE tt.token_hash = $1 AND tt.revoked_at IS NULL AND tt.expires_at > $2
          AND t.status = 'running'`,
-      [sha256(token), this.d.now()],
+      [sha256(token), this.deps.now()],
     );
     if (!row) return undefined;
     return {
@@ -208,21 +230,32 @@ export class Turns {
 
   /** Deletes a thread's husk and ends its turns. */
   async deleteThread(threadId: string): Promise<void> {
-    const queued = await this.d.db.query<{ id: string }>(
+    const queued = await this.deps.db.query<{ id: string }>(
       `UPDATE turns SET status = 'cancelled', ended_at = $2
        WHERE thread_id = $1 AND status = 'queued' RETURNING id`,
-      [threadId, this.d.now()],
+      [threadId, this.deps.now()],
     );
     for (const { id } of queued) {
       await this.publishEnded(threadId, id, { status: "cancelled" });
     }
-    const husks = await this.d.db.query<{ id: string; host_id: string }>(
+    // The running turn ends now, even if its host is away.
+    const running = await this.deps.db.query<{ id: string }>(
+      "SELECT id FROM turns WHERE thread_id = $1 AND status = 'running'",
+      [threadId],
+    );
+    for (const { id } of running) {
+      await this.end(threadId, id, {
+        status: "failed",
+        reason: THREAD_DELETED_REASON,
+      });
+    }
+    const husks = await this.deps.db.query<{ id: string; host_id: string }>(
       "SELECT id, host_id FROM husks WHERE thread_id = $1 AND state NOT IN ('deleted', 'failed') AND host_id IS NOT NULL",
       [threadId],
     );
     for (const husk of husks) {
       this.channels.get(husk.id)?.channel.close("thread deleted");
-      void this.d.hub.jobs
+      void this.deps.hub.jobs
         .run(husk.host_id, `delete:${husk.id}`, {
           kind: "delete",
           huskId: husk.id,
@@ -233,12 +266,12 @@ export class Turns {
                 type: "husk.state",
                 huskId: husk.id,
                 state: "deleted",
-                at: this.d.now().toISOString(),
+                at: this.deps.now().toISOString(),
               })
             : undefined,
         )
         .catch((error) =>
-          this.d.log.error("husk delete failed", { huskId: husk.id, error }),
+          this.deps.log.error("husk delete failed", { huskId: husk.id, error }),
         );
     }
   }
@@ -246,25 +279,34 @@ export class Turns {
   /** Records a husk's state. A deleted husk fails its running turn. */
   async huskState(_hostId: string, report: HuskStateReport): Promise<void> {
     const row = await one(
-      this.d.db,
+      this.deps.db,
       `UPDATE husks SET state = $2, reason = $3, updated_at = $4
        WHERE id = $1 AND state <> 'deleted' RETURNING thread_id`,
-      [report.huskId, report.state, report.reason ?? null, this.d.now()],
+      [report.huskId, report.state, report.reason ?? null, this.deps.now()],
     );
     if (!row) return;
     const threadId = row.thread_id as string;
-    if (report.state === "deleted") {
-      this.channels.get(report.huskId)?.channel.close("husk deleted");
-      this.channels.delete(report.huskId);
-      const running = await this.d.db.query<{ id: string }>(
+    // A husk that is gone, failed, or stopped has no running turn. A
+    // stopped husk's runner reports the same outcome when it restarts.
+    const reason =
+      report.state === "deleted"
+        ? HUSK_DELETED_REASON
+        : report.state === "failed"
+          ? `The husk failed: ${report.reason ?? "no reason given"}`
+          : report.state === "stopped"
+            ? RUNNER_RESTARTED_REASON
+            : undefined;
+    if (reason) {
+      if (report.state !== "stopped") {
+        this.channels.get(report.huskId)?.channel.close(`husk ${report.state}`);
+        this.channels.delete(report.huskId);
+      }
+      const running = await this.deps.db.query<{ id: string }>(
         "SELECT id FROM turns WHERE husk_id = $1 AND status = 'running'",
         [report.huskId],
       );
       for (const { id } of running) {
-        await this.end(threadId, id, {
-          status: "failed",
-          reason: HUSK_DELETED_REASON,
-        });
+        await this.end(threadId, id, { status: "failed", reason });
       }
     }
     this.onThreadChanged?.(threadId);
@@ -273,7 +315,7 @@ export class Turns {
 
   /** After a host registers: reopen its channels and start waiting turns. */
   async hostRegistered(_hostId: string): Promise<void> {
-    const threads = await this.d.db.query<{ thread_id: string }>(
+    const threads = await this.deps.db.query<{ thread_id: string }>(
       "SELECT DISTINCT thread_id FROM turns WHERE status IN ('queued', 'running')",
     );
     for (const { thread_id } of threads) this.kick(thread_id);
@@ -289,7 +331,7 @@ export class Turns {
       message: string,
     ): TokenResponse["response"] => ({ ok: false, error: { code, message } });
     const husk = await one(
-      this.d.db,
+      this.deps.db,
       `SELECT h.thread_id, t.creator_user_id, p.repo, p.github_identity, p.installation_id
        FROM husks h JOIN threads t ON t.id = h.thread_id JOIN projects p ON p.id = t.project_id
        WHERE h.id = $1 AND h.state <> 'deleted'`,
@@ -298,12 +340,12 @@ export class Turns {
     if (!husk) return refuse("no-active-turn", "This husk has no thread.");
     if (request.request.kind === "turn") {
       const row = await one(
-        this.d.db,
+        this.deps.db,
         `SELECT tt.turn_id, tt.token_sealed, tt.expires_at
          FROM turn_tokens tt JOIN turns t ON t.id = tt.turn_id
          WHERE t.husk_id = $1 AND t.status = 'running'
            AND tt.revoked_at IS NULL AND tt.expires_at > $2`,
-        [request.huskId, this.d.now()],
+        [request.huskId, this.deps.now()],
       );
       if (!row?.token_sealed) {
         return refuse("no-active-turn", "No turn is running in this husk.");
@@ -311,7 +353,7 @@ export class Turns {
       return {
         ok: true,
         kind: "turn",
-        token: await this.d.box.open(
+        token: await this.deps.box.open(
           row.token_sealed as string,
           `turn:${row.turn_id}`,
         ),
@@ -319,15 +361,24 @@ export class Turns {
       };
     }
     const { repo, permission } = request.request;
+    // GitHub tokens, like turn tokens, are served only while a turn runs.
+    const running = await one(
+      this.deps.db,
+      "SELECT 1 FROM turns WHERE husk_id = $1 AND status = 'running'",
+      [request.huskId],
+    );
+    if (!running) {
+      return refuse("no-active-turn", "No turn is running in this husk.");
+    }
     if (repo.toLowerCase() !== (husk.repo as string).toLowerCase()) {
       return refuse(
         "repo-not-allowed",
         `This husk may only use ${husk.repo}, not ${repo}.`,
       );
     }
-    const github = this.d.github;
+    const github = this.deps.github;
     if (!github) return refuse("unavailable", "No GitHub App is configured.");
-    const fallbackExpiry = new Date(this.d.now().getTime() + 60 * 60 * 1000);
+    const fallbackExpiry = new Date(this.deps.now().getTime() + 60 * 60 * 1000);
     if (husk.github_identity === "bot") {
       if (!husk.installation_id) {
         return refuse("unavailable", "The project has no app installation.");
@@ -345,7 +396,7 @@ export class Turns {
         identity: { kind: "bot", login: github.botLogin },
       };
     }
-    const creator = await this.d.githubConnections.token(
+    const creator = await this.deps.githubConnections.token(
       husk.creator_user_id as string,
     );
     if (!creator) {
@@ -354,17 +405,47 @@ export class Turns {
         "The thread's creator has no GitHub connection.",
       );
     }
+    // Never the creator's full user token: narrow it to this repo and permission.
+    const scoped = await github.scopeUserToken(
+      creator.token,
+      husk.repo as string,
+      permission,
+    );
+    const expiresAt = scoped.expiresAt ?? creator.expiresAt ?? fallbackExpiry;
     return {
       ok: true,
       kind: "github",
-      token: creator.token,
-      expiresAt: (creator.expiresAt ?? fallbackExpiry).toISOString(),
+      token: scoped.token,
+      expiresAt: expiresAt.toISOString(),
       identity: { kind: "creator", login: creator.login },
     };
   }
 
+  /** Wipes and revokes turn tokens that have expired. */
+  async sweepExpiredTokens(): Promise<number> {
+    const rows = await this.deps.db.query(
+      `UPDATE turn_tokens SET token_sealed = NULL, revoked_at = coalesce(revoked_at, $1)
+       WHERE expires_at <= $1 AND (token_sealed IS NOT NULL OR revoked_at IS NULL)
+       RETURNING turn_id`,
+      [this.deps.now()],
+    );
+    return rows.length;
+  }
+
+  /** Runs sweepExpiredTokens every `intervalMs` until close(). */
+  startSweeper(intervalMs = 10 * 60 * 1000): void {
+    const timer = setInterval(() => {
+      void this.sweepExpiredTokens().catch((error) =>
+        this.deps.log.error("token sweep failed", { error }),
+      );
+    }, intervalMs);
+    this.intervals.add(timer);
+  }
+
   /** Stops timers, as at shutdown or the end of a test. */
   close(): void {
+    for (const timer of this.intervals) clearInterval(timer);
+    this.intervals.clear();
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
   }
@@ -385,7 +466,7 @@ export class Turns {
     const next = previous
       .then(() => this.pump(threadId))
       .catch((error) =>
-        this.d.log.error("thread pump failed", { threadId, error }),
+        this.deps.log.error("thread pump failed", { threadId, error }),
       );
     this.locks.set(threadId, next);
     void next.then(() => {
@@ -395,7 +476,7 @@ export class Turns {
 
   private async pump(threadId: string): Promise<void> {
     const thread = await one(
-      this.d.db,
+      this.deps.db,
       `SELECT t.*, p.repo, p.base_branch, p.husk_size, p.github_identity
        FROM threads t JOIN projects p ON p.id = t.project_id
        WHERE t.id = $1 AND t.deleted_at IS NULL`,
@@ -403,7 +484,7 @@ export class Turns {
     );
     if (!thread) return;
     const running = await one(
-      this.d.db,
+      this.deps.db,
       `SELECT t.*, m.text, h.host_id, h.state AS husk_state FROM turns t
        JOIN messages m ON m.turn_id = t.id LEFT JOIN husks h ON h.id = t.husk_id
        WHERE t.thread_id = $1 AND t.status = 'running'`,
@@ -417,7 +498,7 @@ export class Turns {
       if (
         !this.channels.has(huskId) &&
         running.husk_state === "running" &&
-        this.d.hub.isConnected(hostId)
+        this.deps.hub.isConnected(hostId)
       ) {
         this.openChannel(hostId, huskId, threadId);
         this.sendStart(huskId, thread, running);
@@ -425,7 +506,7 @@ export class Turns {
       return;
     }
     const next = await one(
-      this.d.db,
+      this.deps.db,
       `SELECT t.*, m.text FROM turns t JOIN messages m ON m.turn_id = t.id
        WHERE t.thread_id = $1 AND t.status = 'queued'
        ORDER BY t.queued_at, t.id LIMIT 1`,
@@ -436,8 +517,8 @@ export class Turns {
     const husk = await this.ensureHusk(thread, turnId);
     if (!husk) return;
     const token = generateTurnToken();
-    const expiresAt = new Date(this.d.now().getTime() + TURN_TOKEN_TTL_MS);
-    const started = await this.d.db.transaction(async (tx) => {
+    const expiresAt = new Date(this.deps.now().getTime() + TURN_TOKEN_TTL_MS);
+    const started = await this.deps.db.transaction(async (tx) => {
       const updated = await tx.query(
         `UPDATE turns SET status = 'running', husk_id = $2
          WHERE id = $1 AND status = 'queued' RETURNING id`,
@@ -453,7 +534,7 @@ export class Turns {
           threadId,
           next.sender_user_id,
           expiresAt,
-          await this.d.box.seal(token, `turn:${turnId}`),
+          await this.deps.box.seal(token, `turn:${turnId}`),
         ],
       );
       return true;
@@ -477,16 +558,16 @@ export class Turns {
   ): Promise<{ id: string; hostId: string } | undefined> {
     const threadId = thread.id as string;
     const husk = await one(
-      this.d.db,
+      this.deps.db,
       `SELECT * FROM husks WHERE thread_id = $1 AND state NOT IN ('deleted', 'failed')
        ORDER BY created_at DESC LIMIT 1`,
       [threadId],
     );
     const fail = async (reason: string) => {
-      const done = await this.d.db.query(
+      const done = await this.deps.db.query(
         `UPDATE turns SET status = 'failed', reason = $2, ended_at = $3
          WHERE id = $1 AND status = 'queued' RETURNING id`,
-        [turnId, reason, this.d.now()],
+        [turnId, reason, this.deps.now()],
       );
       if (done.length === 1) {
         await this.publishEnded(threadId, turnId, { status: "failed", reason });
@@ -499,11 +580,11 @@ export class Turns {
     }
     if (husk && (husk.state === "paused" || husk.state === "stopped")) {
       const hostId = husk.host_id as string;
-      const result = await this.d.hub.jobs.run(
-        hostId,
-        `wake:${husk.id}:${turnId}`,
-        { kind: "wake", huskId: husk.id as string },
-      );
+      const result = await this.runJob(hostId, `wake:${husk.id}:${turnId}`, {
+        kind: "wake",
+        huskId: husk.id as string,
+      });
+      if (result === "timeout") return fail(HOST_TIMEOUT_REASON);
       if (!result.ok)
         return fail(`The husk did not wake: ${result.error.message}`);
       await this.setHuskState(husk.id as string, "running");
@@ -513,13 +594,13 @@ export class Turns {
     let hostId = husk?.host_id as string | undefined;
     if (!huskId || !hostId) {
       const size = thread.husk_size as HuskSize;
-      hostId = this.d.hub.place({ size, gpus: 0 });
+      hostId = this.deps.hub.place({ size, gpus: 0 });
       if (!hostId) {
-        this.d.log.info("no host has room; the turn waits", { threadId });
+        this.deps.log.info("no host has room; the turn waits", { threadId });
         return undefined;
       }
       huskId = crypto.randomUUID();
-      await this.d.db.query(
+      await this.deps.db.query(
         "INSERT INTO husks (id, thread_id, host_id, state) VALUES ($1, $2, $3, 'creating')",
         [huskId, threadId, hostId],
       );
@@ -533,16 +614,18 @@ export class Turns {
       githubIdentity: thread.github_identity as Project["githubIdentity"],
     };
     // The same job ID on a retry, so the host spawns the husk once.
-    const result = await this.d.hub.jobs.run(hostId, `spawn:${huskId}`, {
+    const result = await this.runJob(hostId, `spawn:${huskId}`, {
       kind: "spawn",
       huskId,
       project,
-      template: this.d.huskTemplate,
+      template: this.deps.huskTemplate,
       size: project.huskSize,
       gpus: 0,
     });
+    // The spawn may still finish; the next turn joins the same job ID.
+    if (result === "timeout") return fail(HOST_TIMEOUT_REASON);
     if (!result.ok) {
-      await this.d.db.query(
+      await this.deps.db.query(
         "UPDATE husks SET state = 'failed', reason = $2 WHERE id = $1",
         [huskId, result.error.message],
       );
@@ -555,16 +638,16 @@ export class Turns {
 
   private async setHuskState(huskId: string, state: string): Promise<void> {
     const row = await one(
-      this.d.db,
+      this.deps.db,
       `UPDATE husks SET state = $2, updated_at = $3
        WHERE id = $1 AND state NOT IN ('deleted', $2) RETURNING thread_id`,
-      [huskId, state, this.d.now()],
+      [huskId, state, this.deps.now()],
     );
     if (row) this.onThreadChanged?.(row.thread_id as string);
   }
 
   private openChannel(hostId: string, huskId: string, threadId: string): void {
-    const channel = this.d.hub.openAgentEvents(hostId, huskId);
+    const channel = this.deps.hub.openAgentEvents(hostId, huskId);
     const entry: AgentChannel = {
       channel,
       huskId,
@@ -578,7 +661,7 @@ export class Turns {
         entry.queue = entry.queue
           .then(() => this.receive(entry, line))
           .catch((error) => {
-            this.d.log.warn("agent event refused; closing the channel", {
+            this.deps.log.warn("agent event refused; closing the channel", {
               huskId,
               error,
             });
@@ -607,19 +690,29 @@ export class Turns {
     });
   }
 
-  private stop(
+  /**
+   * Asks the runner to stop a turn. If the channel is closed, the runner
+   * cannot hear it, so the turn ends here; a later `turn.ended` is acked
+   * and ignored.
+   */
+  private async stop(
+    threadId: string,
     huskId: string,
     turnId: string,
     outcome: Extract<TurnOutcome, { status: "failed" | "cancelled" }>,
-  ): void {
-    this.write(huskId, { type: "turn.stop", turnId, outcome });
+  ): Promise<void> {
+    if (!this.write(huskId, { type: "turn.stop", turnId, outcome })) {
+      await this.end(threadId, turnId, outcome);
+      this.kick(threadId);
+    }
   }
 
-  private write(huskId: string, message: unknown): void {
+  /** Sends one validated message to the runner. Returns false if the channel is closed. */
+  private write(huskId: string, message: AgentRunnerInput): boolean {
     const entry = this.channels.get(huskId);
-    if (entry && !entry.channel.closed) {
-      entry.channel.write(encodeLine(message));
-    }
+    if (!entry || entry.channel.closed) return false;
+    entry.channel.write(encodeLine(AgentRunnerInputSchema.parse(message)));
+    return true;
   }
 
   /** Handles one line from the runner. Every line passes AgentEventSchema. */
@@ -627,7 +720,7 @@ export class Turns {
     const event = AgentEventSchema.parse(JSON.parse(line));
     // A husk may only speak for turns that run on it.
     const turn = await one(
-      this.d.db,
+      this.deps.db,
       "SELECT thread_id, status FROM turns WHERE id = $1 AND husk_id = $2",
       [event.turnId, entry.huskId],
     );
@@ -639,9 +732,9 @@ export class Turns {
     switch (event.type) {
       case "turn.started":
         if (turn.status !== "running") return;
-        await this.d.db.query(
+        await this.deps.db.query(
           "UPDATE turns SET started_at = coalesce(started_at, $2) WHERE id = $1",
-          [event.turnId, this.d.now()],
+          [event.turnId, this.deps.now()],
         );
         await this.store(threadId, event);
         await this.publishTurn(event.turnId);
@@ -654,7 +747,7 @@ export class Turns {
           raw.subtype === "init" &&
           typeof raw.session_id === "string"
         ) {
-          await this.d.db.query(
+          await this.deps.db.query(
             "UPDATE threads SET claude_session_id = $2 WHERE id = $1",
             [threadId, raw.session_id],
           );
@@ -671,10 +764,11 @@ export class Turns {
     }
   }
 
+  /** Acks on the channel the outcome came in on. */
   private ack(entry: AgentChannel, turnId: string): void {
-    if (!entry.channel.closed) {
-      entry.channel.write(encodeLine({ type: "turn.ack", turnId }));
-    }
+    if (entry.channel.closed) return;
+    const ack: AgentRunnerInput = { type: "turn.ack", turnId };
+    entry.channel.write(encodeLine(AgentRunnerInputSchema.parse(ack)));
   }
 
   /** Ends a turn with its first outcome, revokes its token, and tells browsers. */
@@ -683,7 +777,7 @@ export class Turns {
     turnId: string,
     outcome: TurnOutcome,
   ): Promise<void> {
-    const ended = await this.d.db.transaction(async (tx) => {
+    const ended = await this.deps.db.transaction(async (tx) => {
       const rows = await tx.query(
         `UPDATE turns SET status = $2, reason = $3, ended_at = $4
          WHERE id = $1 AND status IN ('queued', 'running') RETURNING id`,
@@ -691,13 +785,13 @@ export class Turns {
           turnId,
           outcome.status,
           outcome.status === "failed" ? outcome.reason : null,
-          this.d.now(),
+          this.deps.now(),
         ],
       );
       if (rows.length !== 1) return false;
       await tx.query(
         "UPDATE turn_tokens SET revoked_at = $2, token_sealed = NULL WHERE turn_id = $1",
-        [turnId, this.d.now()],
+        [turnId, this.deps.now()],
       );
       return true;
     });
@@ -719,20 +813,50 @@ export class Turns {
 
   private async store(threadId: string, event: AgentEvent): Promise<void> {
     const row = await one<{ seq: string | number }>(
-      this.d.db,
+      this.deps.db,
       `INSERT INTO turn_events (thread_id, turn_id, event) VALUES ($1, $2, $3::text::jsonb)
        RETURNING seq`,
       [threadId, event.turnId, JSON.stringify(event)],
     );
-    this.d.events.publish(threadId, {
+    this.deps.events.publish(threadId, {
       type: "agent-event",
       seq: Number(row?.seq),
       event,
     });
   }
 
+  /** Runs a job, or gives up waiting after jobTimeoutMs. The job stays queued. */
+  private async runJob(
+    hostId: string,
+    jobId: string,
+    job: Job,
+  ): Promise<JobResult | "timeout"> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(
+        () => resolve("timeout"),
+        this.deps.jobTimeoutMs ?? JOB_TIMEOUT_MS,
+      );
+    });
+    try {
+      return await Promise.race([
+        this.deps.hub.jobs.run(hostId, jobId, job),
+        timeout,
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** The model proxy recorded usage for a turn: tell browsers. */
+  usageRecorded(turnId: string): void {
+    void this.publishTurn(turnId).catch((error) =>
+      this.deps.log.error("usage publish failed", { turnId, error }),
+    );
+  }
+
   private async publishTurn(turnId: string): Promise<void> {
-    const [turn] = await turnViews(this.d.db, "t.id = $1", [turnId]);
-    if (turn) this.d.events.publish(turn.threadId, { type: "turn", turn });
+    const [turn] = await turnViews(this.deps.db, "t.id = $1", [turnId]);
+    if (turn) this.deps.events.publish(turn.threadId, { type: "turn", turn });
   }
 }
