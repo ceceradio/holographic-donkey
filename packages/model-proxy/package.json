@@ -2,5 +2,11 @@
   "name": "@holographic-donkey/model-proxy",
   "private": true,
   "type": "module",
-  "module": "src/index.ts"
+  "module": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@holographic-donkey/protocol": "workspace:*"
+  }
 }

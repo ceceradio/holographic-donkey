@@ -21,9 +21,15 @@
     },
     "packages/agent-runner": {
       "name": "@holographic-donkey/agent-runner",
+      "dependencies": {
+        "@holographic-donkey/protocol": "workspace:*",
+      },
     },
     "packages/model-proxy": {
       "name": "@holographic-donkey/model-proxy",
+      "dependencies": {
+        "@holographic-donkey/protocol": "workspace:*",
+      },
     },
     "packages/protocol": {
       "name": "@holographic-donkey/protocol",

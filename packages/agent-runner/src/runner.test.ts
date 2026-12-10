@@ -1,0 +1,715 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import {
+  appendFileSync,
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { connect } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  AGENT_EVENTS_CLOSED_REASON,
+  type AgentEvent,
+  AgentEventSchema,
+  type AgentRunnerInput,
+  encodeLine,
+  LineDecoder,
+  RUNNER_RESTARTED_REASON,
+  type TurnEnded,
+} from "@holographic-donkey/protocol";
+import { AgentRunner, type AgentRunnerOptions } from "./runner.ts";
+import { listenAgentRunner } from "./server.ts";
+import { TurnLog } from "./turn-log.ts";
+
+const fakeClaude = join(import.meta.dir, "test", "fake-claude.ts");
+chmodSync(fakeClaude, 0o755);
+
+let dir: string;
+let runners: AgentRunner[];
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "hd-runner-"));
+  runners = [];
+});
+
+afterEach(async () => {
+  for (const runner of runners) await runner.shutdown().catch(() => {});
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function makeRunner(options: Partial<AgentRunnerOptions> = {}): AgentRunner {
+  const stateDir = join(dir, "state");
+  const runner = new AgentRunner({
+    stateDir,
+    claudePath: fakeClaude,
+    cwd: dir,
+    anthropicBaseUrl: "http://127.0.0.1:1",
+    apiKeyHelper: "/bin/false",
+    killGraceMs: 500,
+    env: {
+      ...process.env,
+      FAKE_CLAUDE_LOG: join(dir, "claude.jsonl"),
+      FAKE_CLAUDE_STATE_DIR: stateDir,
+      ANTHROPIC_API_KEY: "must-not-reach-claude",
+      CLAUDE_CODE_OAUTH_TOKEN: "must-not-reach-claude",
+      ANTHROPIC_AUTH_TOKEN: "must-not-reach-claude",
+      HD_TEST_CLAUDE_OAUTH_TOKEN: "must-not-reach-claude",
+    },
+    ...options,
+  });
+  runners.push(runner);
+  return runner;
+}
+
+interface ClaudeRun {
+  pid: number;
+  args: string[];
+  turnLog: string;
+  env: string[];
+}
+const claudeRuns = (): ClaudeRun[] => {
+  try {
+    return readFileSync(join(dir, "claude.jsonl"), "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+  } catch {
+    return [];
+  }
+};
+
+/** A connection that parses every message the runner sends with the contract's schema. */
+function connectTo(runner: AgentRunner) {
+  const messages: AgentEvent[] = [];
+  const lines = new LineDecoder();
+  const connection = runner.attach((data) => {
+    for (const line of lines.push(data)) {
+      messages.push(AgentEventSchema.parse(JSON.parse(line)));
+    }
+  });
+  return {
+    messages,
+    send: (message: AgentRunnerInput) =>
+      connection.receive(encodeLine(message)),
+    close: () => connection.closed(),
+    ended: (turnId: string) =>
+      messages.filter(
+        (m): m is TurnEnded => m.type === "turn.ended" && m.turnId === turnId,
+      ),
+  };
+}
+
+const start = (
+  turnId: string,
+  text = "hello",
+  resumeSessionId: string | null = null,
+) =>
+  ({
+    type: "turn.start",
+    threadId: "thread-1",
+    turnId,
+    senderUserId: "user-a",
+    text,
+    resumeSessionId,
+  }) as const;
+
+async function until(check: () => boolean, ms = 5000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error("timed out");
+    await Bun.sleep(10);
+  }
+}
+
+/** The PID of the `sleep` child a "hang" or "stubborn" fake started. */
+async function childOf(pid: number): Promise<number> {
+  const file = join(dir, `claude.jsonl.child-${pid}`);
+  await until(() => existsSync(file) && readFileSync(file, "utf8").length > 0);
+  return Number(readFileSync(file, "utf8"));
+}
+
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+test("a turn sends turn.started, each event unchanged, and turn.ended", async () => {
+  const runner = makeRunner();
+  const conn = connectTo(runner);
+  conn.send(start("turn-1", "first"));
+  await until(() => conn.ended("turn-1").length === 1);
+
+  expect(conn.messages.map((m) => m.type)).toEqual([
+    "turn.started",
+    "turn.event",
+    "turn.event",
+    "turn.event",
+    "turn.event",
+    "turn.ended",
+  ]);
+  expect(conn.messages[0]).toEqual({
+    type: "turn.started",
+    turnId: "turn-1",
+    threadId: "thread-1",
+    senderUserId: "user-a",
+  });
+  const events = conn.messages.flatMap((m) =>
+    m.type === "turn.event" ? [m.event] : [],
+  );
+  // An unknown event type passes through; a line that is not an event does not.
+  expect(events.map((e) => e.type)).toEqual([
+    "system",
+    "not-a-known-type",
+    "assistant",
+    "result",
+  ]);
+  expect(events[1] as unknown).toEqual({ type: "not-a-known-type", detail: 1 });
+  expect(conn.ended("turn-1")[0]).toMatchObject({
+    outcome: { status: "completed" },
+  });
+
+  const [run] = claudeRuns();
+  expect(run?.args).not.toContain("--resume");
+  expect(run?.args.slice(0, 6)).toEqual([
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+  ]);
+  // Claude Code never gets a credential from the runner's environment.
+  expect(run?.env).not.toContain("ANTHROPIC_API_KEY");
+  expect(run?.env).not.toContain("CLAUDE_CODE_OAUTH_TOKEN");
+  expect(run?.env).not.toContain("ANTHROPIC_AUTH_TOKEN");
+  expect(run?.env).not.toContain("HD_TEST_CLAUDE_OAUTH_TOKEN");
+  expect(run?.env).toContain("ANTHROPIC_BASE_URL");
+});
+
+test("a turn with resumeSessionId runs claude with --resume", async () => {
+  const conn = connectTo(makeRunner());
+  conn.send(start("turn-2", "again", "session-abc"));
+  await until(() => conn.ended("turn-2").length === 1);
+  const args = claudeRuns()[0]?.args ?? [];
+  expect(args[args.indexOf("--resume") + 1]).toBe("session-abc");
+  const init = conn.messages.find((m) => m.type === "turn.event");
+  expect(init).toMatchObject({
+    event: { subtype: "init", session_id: "session-abc" },
+  });
+});
+
+test("a repeated turn.start starts nothing, and an unacked one gets its turn.ended again", async () => {
+  const conn = connectTo(makeRunner());
+  conn.send(start("turn-1", "hang"));
+  conn.send(start("turn-1", "hang"));
+  await until(() => claudeRuns().length === 1);
+  await Bun.sleep(100);
+  expect(claudeRuns()).toHaveLength(1);
+  expect(conn.messages.filter((m) => m.type === "turn.started")).toHaveLength(
+    1,
+  );
+
+  conn.send({
+    type: "turn.stop",
+    turnId: "turn-1",
+    outcome: { status: "cancelled" },
+  });
+  await until(() => conn.ended("turn-1").length === 1);
+  conn.send(start("turn-1", "hang"));
+  await until(() => conn.ended("turn-1").length === 2);
+  conn.send({ type: "turn.ack", turnId: "turn-1" });
+  conn.send(start("turn-1", "hang"));
+  await Bun.sleep(100);
+  expect(conn.ended("turn-1")).toHaveLength(2);
+  expect(claudeRuns()).toHaveLength(1);
+  expect(conn.messages.filter((m) => m.type === "turn.started")).toHaveLength(
+    1,
+  );
+});
+
+test("turn.stop kills the process and ends the turn with the given outcome", async () => {
+  const runner = makeRunner();
+  const conn = connectTo(runner);
+  conn.send(start("turn-c", "hang"));
+  conn.send(start("turn-f", "hang"));
+  await until(() => claudeRuns().length === 2);
+  const pids = claudeRuns().map((run) => run.pid);
+  const children = await Promise.all(pids.map(childOf));
+
+  conn.send({
+    type: "turn.stop",
+    turnId: "turn-c",
+    outcome: { status: "cancelled" },
+  });
+  const reason = "Anthropic rejected the sender's credential (HTTP 401).";
+  conn.send({
+    type: "turn.stop",
+    turnId: "turn-f",
+    outcome: { status: "failed", reason },
+  });
+  await until(() => runner.runningTurnIds.length === 0);
+
+  expect(pids.some(alive)).toBe(false);
+  // The stop reaches the whole process group, so tool processes end too.
+  await until(() => !children.some(alive));
+  expect(conn.ended("turn-c")).toEqual([
+    { type: "turn.ended", turnId: "turn-c", outcome: { status: "cancelled" } },
+  ]);
+  expect(conn.ended("turn-f")).toEqual([
+    {
+      type: "turn.ended",
+      turnId: "turn-f",
+      outcome: { status: "failed", reason },
+    },
+  ]);
+});
+
+test("a turn fails when Claude Code reports an error or exits without a result", async () => {
+  const conn = connectTo(makeRunner());
+  conn.send(start("turn-e", "error"));
+  conn.send(start("turn-x", "crash"));
+  await until(
+    () => conn.ended("turn-e").length + conn.ended("turn-x").length === 2,
+  );
+  expect(conn.ended("turn-e")[0]?.outcome).toEqual({
+    status: "failed",
+    reason:
+      "Claude Code ended the turn with an error (HTTP 401): API Error: 401 authentication_error",
+  });
+  expect(conn.ended("turn-x")[0]?.outcome).toEqual({
+    status: "failed",
+    reason: "Claude Code exited before it finished the turn (exit code 3).",
+  });
+});
+
+test("a closed channel stops the running turn and fails it; a new channel gets unacked outcomes first", async () => {
+  const runner = makeRunner();
+  const first = connectTo(runner);
+  first.send(start("turn-1", "first"));
+  await until(() => first.ended("turn-1").length === 1);
+  first.send(start("turn-2", "hang"));
+  await until(() => claudeRuns().length === 2);
+  first.close();
+  await until(() => runner.runningTurnIds.length === 0);
+  expect(alive(claudeRuns()[1]?.pid as number)).toBe(false);
+  // The channel is gone, so this outcome waits for the next one.
+  expect(first.ended("turn-2")).toHaveLength(0);
+
+  const second = connectTo(runner);
+  expect(second.messages).toEqual([
+    { type: "turn.ended", turnId: "turn-1", outcome: { status: "completed" } },
+    {
+      type: "turn.ended",
+      turnId: "turn-2",
+      outcome: { status: "failed", reason: AGENT_EVENTS_CLOSED_REASON },
+    },
+  ]);
+  second.send({ type: "turn.ack", turnId: "turn-1" });
+  second.send({ type: "turn.ack", turnId: "turn-2" });
+  expect(connectTo(runner).messages).toEqual([]);
+});
+
+test("the turn ID reaches the disk before Claude Code starts, and the outcome before turn.ended", async () => {
+  // A state directory left open by an older image is closed to other users.
+  mkdirSync(join(dir, "state"), { mode: 0o755 });
+  chmodSync(join(dir, "state"), 0o755);
+  const runner = makeRunner();
+  const log = join(dir, "state", "turns.jsonl");
+  const onDiskWhenSent: string[] = [];
+  runner
+    .attach((data) => {
+      const message = JSON.parse(new TextDecoder().decode(data));
+      if (message.type === "turn.ended")
+        onDiskWhenSent.push(readFileSync(log, "utf8"));
+    })
+    .receive(encodeLine(start("turn-1")));
+  await until(() => onDiskWhenSent.length === 1);
+  expect(claudeRuns()[0]?.turnLog).toContain(
+    '"op":"started","turnId":"turn-1"',
+  );
+  expect(onDiskWhenSent[0]).toContain('"op":"ended"');
+  expect(statSync(log).mode & 0o777).toBe(0o600);
+  expect(statSync(join(dir, "state")).mode & 0o777).toBe(0o700);
+});
+
+test("after a restart, a turn that was running fails, and no seen turn ID starts again", async () => {
+  const before = makeRunner();
+  const conn = connectTo(before);
+  conn.send(start("turn-done", "first"));
+  await until(() => conn.ended("turn-done").length === 1);
+  conn.send({ type: "turn.ack", turnId: "turn-done" });
+  conn.send(start("turn-running", "hang"));
+  await until(() => claudeRuns().length === 2);
+  // A runner process that ends while a turn runs leaves no outcome on disk.
+  await before.shutdown();
+  runners = [];
+  // A torn last line, as a crash in the middle of a write leaves it.
+  appendFileSync(join(dir, "state", "turns.jsonl"), '{"op":"sta');
+
+  const after = makeRunner();
+  const next = connectTo(after);
+  expect(next.messages).toEqual([
+    {
+      type: "turn.ended",
+      turnId: "turn-running",
+      outcome: { status: "failed", reason: RUNNER_RESTARTED_REASON },
+    },
+  ]);
+  next.send(start("turn-done", "first"));
+  next.send(start("turn-new", "first"));
+  await until(() => next.ended("turn-new").length === 1);
+  expect(claudeRuns()).toHaveLength(3);
+  expect(
+    next.messages.filter((m) => m.type === "turn.started").map((m) => m.turnId),
+  ).toEqual(["turn-new"]);
+});
+
+test("the Unix socket has mode 0600, carries one channel per connection, and a close fails the turn", async () => {
+  const runner = makeRunner();
+  const socketPath = join(dir, "run", "agent-runner.sock");
+  const server = await listenAgentRunner(runner, socketPath);
+  try {
+    expect(statSync(socketPath).mode & 0o777).toBe(0o600);
+    const socket = connect(socketPath);
+    const lines = new LineDecoder();
+    const messages: AgentEvent[] = [];
+    socket.on("data", (data: Buffer) => {
+      for (const line of lines.push(data))
+        messages.push(AgentEventSchema.parse(JSON.parse(line)));
+    });
+    socket.write(encodeLine(start("turn-s", "hang")));
+    await until(() => messages.length >= 2);
+    expect(messages[0]?.type).toBe("turn.started");
+    socket.destroy();
+    await until(() => runner.runningTurnIds.length === 0);
+
+    const again = connect(socketPath);
+    const replay = new LineDecoder();
+    const resent: AgentEvent[] = [];
+    again.on("data", (data: Buffer) => {
+      for (const line of replay.push(data))
+        resent.push(AgentEventSchema.parse(JSON.parse(line)));
+    });
+    await until(() => resent.length === 1);
+    expect(resent[0]).toEqual({
+      type: "turn.ended",
+      turnId: "turn-s",
+      outcome: { status: "failed", reason: AGENT_EVENTS_CLOSED_REASON },
+    });
+    again.destroy();
+  } finally {
+    server.close();
+  }
+});
+
+test("a Claude Code process that ignores SIGTERM gets SIGKILL after killGraceMs", async () => {
+  const runner = makeRunner({ killGraceMs: 400 });
+  const conn = connectTo(runner);
+  conn.send(start("turn-k", "stubborn"));
+  await until(() => claudeRuns().length === 1);
+  const pid = claudeRuns()[0]?.pid as number;
+  await childOf(pid);
+  conn.send({
+    type: "turn.stop",
+    turnId: "turn-k",
+    outcome: { status: "cancelled" },
+  });
+  await until(() => conn.ended("turn-k").length === 1);
+  await Bun.sleep(150);
+  expect(alive(pid)).toBe(true);
+  await until(() => !alive(pid), 3000);
+  await until(() => runner.runningTurnIds.length === 0);
+});
+
+test("a tool that ignores SIGTERM gets SIGKILL after killGraceMs, though Claude Code exited", async () => {
+  const runner = makeRunner({ killGraceMs: 400 });
+  const conn = connectTo(runner);
+  conn.send(start("turn-t", "tough"));
+  await until(() => claudeRuns().length === 1);
+  const pid = claudeRuns()[0]?.pid as number;
+  const child = await childOf(pid);
+  conn.send({
+    type: "turn.stop",
+    turnId: "turn-t",
+    outcome: { status: "cancelled" },
+  });
+  await until(() => runner.runningTurnIds.length === 0);
+  expect(alive(pid)).toBe(false);
+  expect(alive(child)).toBe(true);
+  await until(() => !alive(child), 3000);
+});
+
+// A test can switch users if it runs as root, or with passwordless sudo, as
+// on GitHub's ubuntu runners.
+const asOtherUser = (() => {
+  const setpriv = [
+    "setpriv",
+    "--reuid=nobody",
+    "--regid=nogroup",
+    "--clear-groups",
+  ];
+  if (process.getuid?.() === 0) return setpriv;
+  const sudo = Bun.spawnSync(["sudo", "-n", "true"], { stderr: "ignore" });
+  return sudo.exitCode === 0 ? ["sudo", "-n", ...setpriv] : null;
+})();
+
+test.skipIf(asOtherUser === null)(
+  "another user, such as husk, cannot connect to the runner socket",
+  async () => {
+    const runner = makeRunner();
+    const runDir = join(dir, "run");
+    const socketPath = join(runDir, "agent-runner.sock");
+    const server = await listenAgentRunner(runner, socketPath);
+    // Let every user reach the socket's directory, so only its mode decides.
+    chmodSync(dir, 0o755);
+    chmodSync(runDir, 0o755);
+    const probe = [
+      "python3",
+      "-I",
+      "-c",
+      "import errno, socket, sys\ns = socket.socket(socket.AF_UNIX)\ntry:\n  s.connect(sys.argv[1]); print('ok')\nexcept OSError as e:\n  print(errno.errorcode[e.errno])",
+      socketPath,
+    ];
+    const connectAs = (prefix: string[]) =>
+      Bun.spawnSync([...prefix, ...probe])
+        .stdout.toString()
+        .trim();
+    try {
+      expect(connectAs([])).toBe("ok");
+      expect(connectAs(asOtherUser as string[])).toBe("EACCES");
+    } finally {
+      server.close();
+    }
+  },
+);
+
+/** True while a process exists and is not a zombie, for any user's process. */
+function procAlive(pid: number): boolean {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return (
+      stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) !== "Z"
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** A client on the runner's socket that checks every message with the contract. */
+async function socketClient(socketPath: string) {
+  const socket = connect(socketPath);
+  await new Promise((resolve) => socket.once("connect", resolve));
+  const lines = new LineDecoder();
+  const messages: AgentEvent[] = [];
+  socket.on("data", (data: Buffer) => {
+    for (const line of lines.push(data)) {
+      messages.push(AgentEventSchema.parse(JSON.parse(line)));
+    }
+  });
+  return {
+    messages,
+    send: (message: AgentRunnerInput) => socket.write(encodeLine(message)),
+    ended: (turnId: string) =>
+      messages.find(
+        (m): m is TurnEnded => m.type === "turn.ended" && m.turnId === turnId,
+      ),
+    destroy: () => socket.destroy(),
+  };
+}
+
+/** The /proc status fields the sh fake wrote, by field name. */
+function fakeStatus(file: string): Record<string, string> {
+  return Object.fromEntries(
+    readFileSync(file, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => line.split(/:\s*/, 2) as [string, string]),
+  );
+}
+
+// The runner runs as this (non-root) user with only the capabilities the
+// husk unit gives it, as ambient capabilities, and without no_new_privs, so
+// only the runner's own setpriv flags decide what Claude Code gets. Claude
+// Code runs as nobody, like husk. This needs passwordless sudo, as on
+// GitHub's ubuntu runners.
+const canDropPrivileges =
+  process.getuid?.() !== 0 && asOtherUser?.[0] === "sudo";
+
+test.skipIf(!canDropPrivileges)(
+  "Claude Code runs as its own user with no capabilities, and a stop kills its whole group",
+  async () => {
+    const shared = join(dir, "shared");
+    mkdirSync(shared);
+    chmodSync(dir, 0o755);
+    chmodSync(shared, 0o777);
+    const fake = join(dir, "fake-claude.sh");
+    writeFileSync(
+      fake,
+      readFileSync(join(import.meta.dir, "test", "fake-claude.sh")),
+    );
+    chmodSync(fake, 0o755);
+    const socketPath = join(dir, "runner.sock");
+    const config = {
+      socketPath,
+      stateDir: join(dir, "state"),
+      claudePath: fake,
+      cwd: shared,
+      anthropicBaseUrl: "http://127.0.0.1:1",
+      apiKeyHelper: "/bin/false",
+      killGraceMs: 500,
+      claudeUser: { uid: 65534, gid: 65534, home: "/nonexistent" },
+      env: { PATH: "/usr/bin:/bin", FAKE_CLAUDE_DIR: shared },
+    };
+    const caps = "+setuid,+setgid,+setpcap";
+    const harness = Bun.spawn(
+      [
+        "sudo",
+        "-n",
+        "setpriv",
+        `--reuid=${process.getuid?.()}`,
+        `--regid=${process.getgid?.()}`,
+        "--clear-groups",
+        `--inh-caps=${caps}`,
+        `--ambient-caps=${caps}`,
+        "--",
+        process.execPath,
+        join(import.meta.dir, "test", "run-runner.ts"),
+        JSON.stringify(config),
+      ],
+      { stdout: "pipe", stderr: "inherit" },
+    );
+    const stdout = harness.stdout.getReader();
+    let first = "";
+    while (!first.includes("\n")) {
+      const chunk = await stdout.read();
+      if (chunk.done) throw new Error("the runner did not start");
+      first += new TextDecoder().decode(chunk.value);
+    }
+    const ready = JSON.parse(first.split("\n")[0] as string) as {
+      status: string[];
+    };
+    const runnerPid = Number(
+      readFileSync(`/proc/${harness.pid}/task/${harness.pid}/children`, "utf8")
+        .trim()
+        .split(" ")[0],
+    );
+    let child: number | undefined;
+    try {
+      // A control: the runner itself does have the capabilities.
+      expect(ready.status.join("\n")).toMatch(/CapAmb:\s*0+1c0\b/);
+      const client = await socketClient(socketPath);
+
+      client.send(start("turn-caps", "first"));
+      await until(() => client.ended("turn-caps") !== undefined);
+      expect(client.ended("turn-caps")?.outcome).toEqual({
+        status: "completed",
+      });
+      const statusFiles = () =>
+        readdirSync(shared).filter((f) => f.startsWith("status-"));
+      const [firstStatus] = statusFiles();
+      expect(fakeStatus(join(shared, firstStatus as string))).toEqual({
+        Uid: "65534\t65534\t65534\t65534",
+        Gid: "65534\t65534\t65534\t65534",
+        Groups: "",
+        CapInh: "0000000000000000",
+        CapPrm: "0000000000000000",
+        CapEff: "0000000000000000",
+        CapBnd: "0000000000000000",
+        CapAmb: "0000000000000000",
+        NoNewPrivs: "1",
+      });
+
+      // The stop goes through a helper that runs as Claude Code's user, to
+      // the whole group: the leader exits on SIGTERM, and the child that
+      // ignores it gets SIGKILL after the grace time.
+      client.send(start("turn-stop", "hang"));
+      const childFile = () =>
+        readdirSync(shared).find((f) => f.startsWith("child-"));
+      await until(() => {
+        const f = childFile();
+        return f !== undefined && readFileSync(join(shared, f), "utf8") !== "";
+      });
+      const leader = Number(childFile()?.slice("child-".length));
+      child = Number(readFileSync(join(shared, childFile() as string), "utf8"));
+      expect(procAlive(leader) && procAlive(child)).toBe(true);
+      client.send({
+        type: "turn.stop",
+        turnId: "turn-stop",
+        outcome: { status: "cancelled" },
+      });
+      await until(() => client.ended("turn-stop") !== undefined);
+      await until(() => !procAlive(leader), 2000);
+      expect(procAlive(child)).toBe(true);
+      await until(() => !procAlive(child as number), 3000);
+      client.destroy();
+    } finally {
+      if (child !== undefined && procAlive(child)) {
+        Bun.spawnSync(["sudo", "-n", "kill", "-KILL", String(child)]);
+      }
+      process.kill(runnerPid, "SIGTERM");
+      await harness.exited;
+    }
+  },
+  20_000,
+);
+
+test("a Claude Code that cannot start fails the turn", async () => {
+  // Bun 1.4.4 reports a missing executable after spawn, through `error` and
+  // `close`. It throws from spawn itself for an argument with a NUL byte.
+  const cases: [Partial<AgentRunnerOptions>, string | null][] = [
+    [{ claudePath: join(dir, "missing") }, null],
+    [{}, "session\0with-nul"],
+  ];
+  for (const [options, resumeSessionId] of cases) {
+    const runner = makeRunner(options);
+    const conn = connectTo(runner);
+    conn.send(start("turn-m", "hello", resumeSessionId));
+    await until(() => conn.ended("turn-m").length === 1);
+    await runner.shutdown();
+    runners = [];
+    rmSync(join(dir, "state"), { recursive: true, force: true });
+    expect(conn.messages).toEqual([
+      {
+        type: "turn.started",
+        turnId: "turn-m",
+        threadId: "thread-1",
+        senderUserId: "user-a",
+      },
+      {
+        type: "turn.ended",
+        turnId: "turn-m",
+        outcome: {
+          status: "failed",
+          reason: "The agent runner could not start Claude Code.",
+        },
+      },
+    ]);
+  }
+});
+
+test("Claude Code does not start when the turn ID cannot be saved", async () => {
+  const conn = connectTo(makeRunner());
+  const save = TurnLog.prototype.saveStarted;
+  TurnLog.prototype.saveStarted = () => {
+    throw new Error("disk full");
+  };
+  try {
+    expect(() => conn.send(start("turn-d"))).toThrow("disk full");
+  } finally {
+    TurnLog.prototype.saveStarted = save;
+  }
+  await Bun.sleep(300);
+  expect(claudeRuns()).toHaveLength(0);
+  expect(conn.messages).toEqual([]);
+});
