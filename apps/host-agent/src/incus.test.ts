@@ -8,7 +8,7 @@ import {
   LineDecoder,
   type TokenRequest,
   type TokenResponse,
-} from "../../../packages/protocol/src/index.ts";
+} from "@holographic-donkey/protocol";
 import { HostAgent } from "./agent.ts";
 import { IncusDriver } from "./incus.ts";
 
@@ -233,6 +233,27 @@ test.skipIf(!enabled)(
           ),
         ).toBe(true);
       }
+      // Stop the turn, so one whole turn goes through the runner: it ends as
+      // cancelled, and the ack lets the runner forget it.
+      channel.write(
+        encodeLine({
+          type: "turn.stop",
+          turnId: "turn-1",
+          outcome: { status: "cancelled" },
+        }),
+      );
+      const ended = () =>
+        fromRunner
+          .map((line) => JSON.parse(line))
+          .find((m) => m.type === "turn.ended" && m.turnId === "turn-1");
+      for (let i = 0; i < 100 && !ended(); i++) await Bun.sleep(100);
+      expect(ended()).toEqual({
+        type: "turn.ended",
+        turnId: "turn-1",
+        outcome: { status: "cancelled" },
+      });
+      channel.write(encodeLine({ type: "turn.ack", turnId: "turn-1" }));
+      await Bun.sleep(200);
       channel.close();
 
       // husk cannot open the runner's socket.

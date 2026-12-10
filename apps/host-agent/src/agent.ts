@@ -20,7 +20,7 @@ import {
   TokenRequestSchema,
   type TokenResponse,
   type Transport,
-} from "../../../packages/protocol/src/index.ts";
+} from "@holographic-donkey/protocol";
 import { type HuskDriver, type HuskProcess, JobFailure } from "./driver.ts";
 import {
   cloneRepo,

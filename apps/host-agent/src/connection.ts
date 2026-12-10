@@ -1,5 +1,5 @@
 import { readFileSync, statSync } from "node:fs";
-import type { Frame, Transport } from "../../../packages/protocol/src/index.ts";
+import type { Frame, Transport } from "@holographic-donkey/protocol";
 import type { HostAgent } from "./agent.ts";
 
 /** The path on the control plane's HUSK_LISTEN port that host agents connect to. */

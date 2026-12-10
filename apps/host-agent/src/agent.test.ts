@@ -14,7 +14,7 @@ import {
   type TokenRequest,
   type TokenResponse,
   type Transport,
-} from "../../../packages/protocol/src/index.ts";
+} from "@holographic-donkey/protocol";
 import { HostAgent, NOT_SUPPORTED_REASON } from "./agent.ts";
 import { keepConnected } from "./connection.ts";
 import { spawnProcess } from "./driver.ts";

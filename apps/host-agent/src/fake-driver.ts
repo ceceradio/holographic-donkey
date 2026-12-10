@@ -2,7 +2,7 @@ import type {
   Capacity,
   HuskSize,
   HuskState,
-} from "../../../packages/protocol/src/index.ts";
+} from "@holographic-donkey/protocol";
 import type {
   ExecOptions,
   ExecOutput,

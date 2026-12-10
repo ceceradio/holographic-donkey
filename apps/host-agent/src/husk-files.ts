@@ -1,9 +1,9 @@
+import type { Project } from "@holographic-donkey/protocol";
 import connectScript from "../../../husk/connect.mjs" with { type: "text" };
 import gitCredentialHelper from "../../../husk/git-credential-holographic-donkey.mjs" with {
   type: "text",
 };
 import relayBridge from "../../../husk/relay-bridge.mjs" with { type: "text" };
-import type { Project } from "../../../packages/protocol/src/index.ts";
 import type { HuskDriver } from "./driver.ts";
 
 // The scripts in husk/ travel inside the host agent's binary, and the host

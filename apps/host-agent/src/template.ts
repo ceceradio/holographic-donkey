@@ -1,7 +1,4 @@
-import type {
-  HuskSize,
-  Project,
-} from "../../../packages/protocol/src/index.ts";
+import type { HuskSize, Project } from "@holographic-donkey/protocol";
 import type { HuskDriver } from "./driver.ts";
 import { cloneRepo, installHuskFiles, REPO_DIR } from "./husk-files.ts";
 

@@ -3,7 +3,7 @@ import type {
   HuskSize,
   HuskState,
   JobError,
-} from "../../../packages/protocol/src/index.ts";
+} from "@holographic-donkey/protocol";
 
 /** Who a command in a husk runs as. */
 export type HuskUser = "root" | "husk";

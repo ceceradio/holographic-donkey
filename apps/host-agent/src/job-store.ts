@@ -11,7 +11,7 @@ import { dirname } from "node:path";
 import {
   JOB_ID_RETENTION_MS,
   type JobResult,
-} from "../../../packages/protocol/src/index.ts";
+} from "@holographic-donkey/protocol";
 
 interface Entry {
   /** Missing while the job runs. */
