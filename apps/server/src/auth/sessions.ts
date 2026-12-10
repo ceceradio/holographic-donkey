@@ -144,17 +144,6 @@ export class Sessions {
     };
   }
 
-  /** Replaces a session with a new session ID, as each login step does. */
-  async rotate(
-    session: Session,
-    stage: Stage,
-    client: ClientInfo,
-    reauth: boolean,
-  ): Promise<{ token: string; session: Session }> {
-    await this.revoke([session.id]);
-    return this.create(session.userId, stage, client, reauth);
-  }
-
   async markReauth(sessionId: string): Promise<Date> {
     const until = new Date(this.now().getTime() + REAUTH_MS);
     await this.db.query("UPDATE sessions SET reauth_until = $2 WHERE id = $1", [

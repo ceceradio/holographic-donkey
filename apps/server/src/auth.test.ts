@@ -155,6 +155,62 @@ describe("sessions", () => {
   });
 });
 
+describe("a session in the request never carries over to another user", () => {
+  test("accepting an invite with a victim's half-logged-in session gives no session to the victim", async () => {
+    const admin = await activeUser(h, "admin", { admin: true });
+    await reauth(h, admin);
+    const victim = await activeUser(h, "victim");
+    const invite = await admin.client.req("POST", "/api/admin/invites", {});
+    const token = invite.body.invite.url.split("/invite/")[1];
+
+    // The attacker knows only the victim's password.
+    const { client: attacker, reply } = await login("victim");
+    expect(reply.body.stage).toBe("second-factor");
+    const accepted = await attacker.req(
+      "POST",
+      `/api/invites/${token}/accept`,
+      {
+        username: "mallory",
+        displayName: "Mallory",
+        password: "mallory's long password",
+      },
+    );
+    expect(accepted.status).toBe(201);
+    const session = await attacker.req("GET", "/api/session");
+    expect(session.body.user.username).toBe("mallory");
+    expect(session.body.user.id).not.toBe(victim.id);
+
+    // The attack's next steps must not reach the victim's account.
+    const setup = await attacker.req("POST", "/api/me/totp/setup", {});
+    await attacker.req("POST", "/api/me/totp/confirm", {
+      code: await totp(h, setup.body.secret),
+    });
+    const after = await attacker.req("GET", "/api/session");
+    expect(after.body.user.username).toBe("mallory");
+    const victimSessions = await h.db.query(
+      "SELECT stage FROM sessions WHERE user_id = $1 AND revoked_at IS NULL",
+      [victim.id],
+    );
+    expect(victimSessions.map((row) => row.stage)).toEqual(["active"]);
+    const status = await victim.client.req("GET", "/api/me/second-factors");
+    expect(status.body.recoveryCodesLeft).toBe(10);
+  });
+
+  test("a login with another user's session in the request makes a session for the new user", async () => {
+    await activeUser(h, "victim");
+    await createUser(h, "bob");
+    const { client } = await login("victim");
+    const bob = await client.req("POST", "/api/auth/login", {
+      username: "bob",
+      password: PASSWORD,
+    });
+    expect(bob.body.user.username).toBe("bob");
+    expect((await client.req("GET", "/api/session")).body.user.username).toBe(
+      "bob",
+    );
+  });
+});
+
 describe("Origin and CSRF", () => {
   test("a request that changes data needs the web UI's Origin", async () => {
     const user = await activeUser(h, "alice");

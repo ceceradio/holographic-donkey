@@ -48,8 +48,11 @@ export function sessionBody(user: User, session: Session) {
 }
 
 /**
- * Starts a session with a new session ID and sets its cookie. Any session the
- * request already had is revoked, so each login step changes the ID.
+ * Starts a session for `userId` with a new session ID and sets its cookie.
+ * Any session the request already had is revoked, so each login step
+ * changes the ID. The new session is always for `userId`, never for the
+ * old session's user: the old one may belong to someone else, such as a
+ * victim whose password an attacker knows.
  */
 export async function startSession(
   s: Services,
@@ -59,9 +62,13 @@ export async function startSession(
   reauth: boolean,
 ): Promise<Session> {
   const client = { userAgent: ctx.userAgent, ip: ctx.ip };
-  const { token, session } = ctx.auth
-    ? await s.sessions.rotate(ctx.auth.session, stage, client, reauth)
-    : await s.sessions.create(userId, stage, client, reauth);
+  if (ctx.auth) await s.sessions.revoke([ctx.auth.session.id]);
+  const { token, session } = await s.sessions.create(
+    userId,
+    stage,
+    client,
+    reauth,
+  );
   ctx.cookies.push(
     hostCookie(SESSION_COOKIE, token, Math.floor(SESSION_MAX_MS / 1000)),
   );
