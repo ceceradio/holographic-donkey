@@ -189,7 +189,35 @@ test.skipIf(!enabled)(
         type: "turn.started",
         turnId: "turn-1",
       });
+
+      // The runner started Claude Code as husk, with no capabilities.
+      let claude: string[] = [];
+      for (let i = 0; i < 50 && claude.length === 0; i++) {
+        const procs = await exec([
+          "sh",
+          "-c",
+          'for d in /proc/[0-9]*; do [ "${d#/proc/}" = $$ ] && continue; [ "$(stat -c %U "$d" 2>/dev/null)" = husk ] || continue; c=$(tr "\\0" " " < "$d/cmdline" 2>/dev/null); case "$c" in *claude*) echo "$(grep -E "^Cap(Prm|Eff|Amb)" "$d/status" | awk "{print \\$2}" | tr "\\n" " ")$c";; esac; done',
+        ]);
+        claude = procs.stdout.split("\n").filter(Boolean);
+        if (claude.length === 0) await Bun.sleep(200);
+      }
+      expect(claude.length).toBeGreaterThan(0);
+      for (const line of claude) {
+        expect(
+          line.startsWith(
+            "0000000000000000 0000000000000000 0000000000000000 ",
+          ),
+        ).toBe(true);
+      }
       channel.close();
+
+      // husk cannot open the runner's socket.
+      const probe = await exec([
+        "node",
+        "-e",
+        "require('net').connect('/run/holographic-donkey/agent-runner.sock').on('connect',()=>{console.log('connected');process.exit(0)}).on('error',(e)=>{console.log(e.code);process.exit(1)})",
+      ]);
+      expect(probe.stdout.trim()).toBe("EACCES");
 
       // A process keeps running across pause and wake.
       await exec(["tmux", "new-session", "-d", "-s", "keep", "sleep 100000"]);

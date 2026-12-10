@@ -6,7 +6,9 @@
 # It also installs the agent track's files from this checkout: the agent
 # runner (compiled from packages/agent-runner/src/main.ts with Bun) as
 # /usr/local/bin/hd-agent-runner, husk/api-key-helper.sh as
-# /usr/local/bin/hd-api-key-helper, and husk/agent-runner.service, enabled.
+# /usr/local/bin/hd-api-key-helper, and husk/agent-runner.socket and
+# husk/agent-runner.service, both enabled. systemd makes the runner's socket
+# as hd-runner with mode 0600 and passes it to the runner.
 #
 # Usage: HD_MODEL_PROXY_URL=<url> husk/build-base.sh [name]   (default: husk-base)
 # HD_MODEL_PROXY_URL is the model proxy on the control plane's HUSK_LISTEN
@@ -24,7 +26,7 @@ if [ -z "${HD_MODEL_PROXY_URL:-}" ]; then
   echo "Set HD_MODEL_PROXY_URL to the control plane's model proxy URL." >&2
   exit 2
 fi
-for file in packages/agent-runner/src/main.ts husk/api-key-helper.sh husk/agent-runner.service; do
+for file in packages/agent-runner/src/main.ts husk/api-key-helper.sh husk/agent-runner.socket husk/agent-runner.service; do
   if [ ! -f "$root/$file" ]; then
     echo "$root/$file is missing; the agent track (#26) adds it." >&2
     exit 2
@@ -52,7 +54,9 @@ done
 incus "${project[@]}" exec "$name" -- bash -euo pipefail -c '
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -q
-  apt-get install -yq git tmux curl ca-certificates sudo jq unzip
+  # util-linux has setpriv, which the runner uses to start Claude Code as
+  # husk with no capabilities.
+  apt-get install -yq git tmux curl ca-certificates sudo jq unzip util-linux
   curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
   apt-get install -yq nodejs
   npm install -g @anthropic-ai/claude-code@2.1.337
@@ -65,8 +69,9 @@ incus "${project[@]}" exec "$name" -- bash -euo pipefail -c '
   install -d -o husk -g husk /workspace
   # The agent runner runs as its own user, hd-runner, and owns its socket and
   # state. Claude Code, the repo, the relay socket, and the terminal belong to husk.
+  # StateDirectory= in the unit creates /var/lib/hd-runner, so the image does not.
   useradd --system --user-group --no-create-home \
-    --home-dir /var/lib/holographic-donkey/agent-runner --shell /usr/sbin/nologin hd-runner
+    --home-dir /var/lib/hd-runner --shell /usr/sbin/nologin hd-runner
   # Holds relay.sock (husk, 0600) and agent-runner.sock (hd-runner, 0600).
   # The host agent creates relay.sock as root, so the owner of this
   # directory does not matter to it.
@@ -77,8 +82,9 @@ incus "${project[@]}" exec "$name" -- bash -euo pipefail -c '
 push() { incus "${project[@]}" file push --create-dirs --uid 0 --gid 0 --mode "$3" "$1" "$name$2"; }
 push "$build/hd-agent-runner" /usr/local/bin/hd-agent-runner 0755
 push "$root/husk/api-key-helper.sh" /usr/local/bin/hd-api-key-helper 0755
+push "$root/husk/agent-runner.socket" /etc/systemd/system/agent-runner.socket 0644
 push "$root/husk/agent-runner.service" /etc/systemd/system/agent-runner.service 0644
 push "$build/agent-runner.env" /etc/holographic-donkey/agent-runner.env 0644
-incus "${project[@]}" exec "$name" -- systemctl enable agent-runner.service
+incus "${project[@]}" exec "$name" -- systemctl enable agent-runner.socket agent-runner.service
 
 incus "${project[@]}" stop "$name"

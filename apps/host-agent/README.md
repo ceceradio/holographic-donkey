@@ -32,7 +32,7 @@ Build the base VM with [`husk/build-base.sh`](../../husk/build-base.sh).
 Agreed on #25:
 
 - The token relay is HTTP on `/run/holographic-donkey/relay.sock`, owned by `husk`, mode 0600. `POST /token` takes the `request` field of `TokenRequestSchema` without a `huskId`, and answers with the `response` field of `TokenResponseSchema`: 200 when `ok`, 403 for `no-active-turn` and `repo-not-allowed`, 503 for `unavailable`, 400 for a bad request. The host agent runs `husk/relay-bridge.mjs` in each running husk as root, so it adds the husk's ID itself.
-- The agent runner listens on `/run/holographic-donkey/agent-runner.sock`, owned by `hd-runner`. The host agent connects to it as root, one connection per `agent-events` channel, and passes bytes through unchanged. It takes the runner's output only as fast as the control plane grants credit.
+- The agent runner listens on `/run/holographic-donkey/agent-runner.sock`, which systemd creates for it (`agent-runner.socket`), owned by `hd-runner`, mode 0600. `/run/holographic-donkey` is root:root 0755 through tmpfiles.d. The host agent connects to it as root, one connection per `agent-events` channel, and passes bytes through unchanged. It takes the runner's output only as fast as the control plane grants credit.
 - The repo is cloned to `/workspace/repo`, owned by `husk`. `exec` jobs run there as `husk`.
 
 ## Tests
@@ -45,4 +45,4 @@ cd apps/host-agent
 HD_INCUS_PROJECT=ci-vms HD_INCUS_TEMPLATE=husk-base HD_TEST_GITHUB_TOKEN=<token> bun run test:incus
 ```
 
-It spawns a husk from the template, runs `exec`, checks the git credential helper and the socket owners, opens an `agent-events` channel to the runner, pauses and wakes the husk with a tmux process running, and deletes it.
+It spawns a husk from the template, runs `exec`, checks the git credential helper and the socket owners, opens an `agent-events` channel to the runner, checks that Claude Code runs as `husk` with no capabilities and that `husk` cannot open the runner socket, pauses and wakes the husk with a tmux process running, and deletes it.

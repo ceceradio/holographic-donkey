@@ -6,7 +6,7 @@ Owned by the **host** track (`track:host`), except the `apiKeyHelper` script, wh
 
 | File | Does |
 | --- | --- |
-| `build-base.sh` | Builds the stopped base VM: Ubuntu 24.04, git, Node 22, tmux, Claude Code 2.1.337, the `husk` and `hd-runner` users, and the agent runner with its unit |
+| `build-base.sh` | Builds the stopped base VM: Ubuntu 24.04, git, Node 22, tmux, Claude Code 2.1.337, the `husk` and `hd-runner` users, util-linux for setpriv, and the agent runner with its socket and service units |
 | `relay-bridge.mjs` | The token relay endpoint on `/run/holographic-donkey/relay.sock`. The host agent runs it and answers its requests. |
 | `git-credential-holographic-donkey.mjs` | The git credential helper for github.com. It asks the relay for a token for the repo in each command. |
 | `connect.mjs` | Joins stdin and stdout to the agent runner's socket, for one `agent-events` channel |
