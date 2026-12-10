@@ -12,11 +12,13 @@ import {
 //
 // WEB_ORIGIN is the origin the browser uses, as in the spec. It defaults to
 // http://localhost:<PORT>; set it when a proxy is in front of the server.
+// GITHUB_APP=off acts as a server with no GitHub App.
 
 const port = Number(process.env.PORT ?? 5173);
 await build(["index.html", "dev/events.html"]);
 const fake = createFakeApi({
   webOrigin: process.env.WEB_ORIGIN ?? `http://localhost:${port}`,
+  githubApp: process.env.GITHUB_APP !== "off",
 });
 
 async function staticFile(pathname: string): Promise<Response | null> {
