@@ -1,4 +1,5 @@
 import {
+  chmodSync,
   closeSync,
   fsyncSync,
   mkdirSync,
@@ -9,7 +10,7 @@ import {
 import { join } from "node:path";
 import { type TurnEnded, TurnEndedSchema } from "@holographic-donkey/protocol";
 
-type Record =
+type LogRecord =
   | { op: "started"; turnId: string }
   | { op: "ended"; ended: TurnEnded }
   | { op: "acked"; turnId: string };
@@ -30,6 +31,8 @@ export class TurnLog {
 
   constructor(stateDir: string) {
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    // Only the runner's user may read or change its memory of turns.
+    chmodSync(stateDir, 0o700);
     const path = join(stateDir, "turns.jsonl");
     let text = "";
     try {
@@ -50,10 +53,6 @@ export class TurnLog {
     return [...this.started].filter((turnId) => !this.ended.has(turnId));
   }
 
-  hasEnded(turnId: string): boolean {
-    return this.ended.has(turnId);
-  }
-
   /** Saves a turn ID. Call before starting the turn's Claude Code process. */
   saveStarted(turnId: string): void {
     this.append({ op: "started", turnId });
@@ -72,7 +71,7 @@ export class TurnLog {
     closeSync(this.fd);
   }
 
-  private append(record: Record): void {
+  private append(record: LogRecord): void {
     this.write(`${JSON.stringify(record)}`);
     this.apply(record);
   }
@@ -82,7 +81,7 @@ export class TurnLog {
     fsyncSync(this.fd);
   }
 
-  private apply(record: Record | undefined): void {
+  private apply(record: LogRecord | undefined): void {
     switch (record?.op) {
       case "started":
         this.started.add(record.turnId);
@@ -99,12 +98,15 @@ export class TurnLog {
   }
 }
 
-function parse(line: string): Record | undefined {
+function parse(line: string): LogRecord | undefined {
   try {
-    const record = JSON.parse(line) as Record;
-    if (record.op === "ended") TurnEndedSchema.parse(record.ended);
-    else if (typeof record.turnId !== "string") return undefined;
-    return record;
+    const record = JSON.parse(line) as LogRecord;
+    if (record.op === "ended") {
+      TurnEndedSchema.parse(record.ended);
+      return record;
+    }
+    if (record.op !== "started" && record.op !== "acked") return undefined;
+    return typeof record.turnId === "string" ? record : undefined;
   } catch {
     return undefined;
   }

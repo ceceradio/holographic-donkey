@@ -1,0 +1,16 @@
+# The agent runner's socket (issue #25's in-husk interface). systemd makes it
+# as root, because /run/holographic-donkey is root:root 0755 and also holds
+# the token relay socket. Only hd-runner can connect; the host agent connects
+# as root through incus exec.
+[Unit]
+Description=Holographic Donkey agent runner socket
+
+[Socket]
+ListenStream=/run/holographic-donkey/agent-runner.sock
+SocketUser=hd-runner
+SocketGroup=hd-runner
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

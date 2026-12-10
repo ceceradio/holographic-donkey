@@ -1,23 +1,31 @@
 # Starts the agent runner in a husk (issue #25's in-husk interface). The host
-# agent connects to its socket; it does not start the runner.
+# agent connects to its socket as root; it does not start the runner.
 # Set HD_MODEL_PROXY_URL in /etc/holographic-donkey/agent-runner.env to the
 # model proxy on the control plane's HUSK_LISTEN port, not the web origin.
+#
+# The runner runs as hd-runner, and Claude Code as husk (decision on #26).
+# Code that agents write runs as husk, so it cannot reach the runner socket
+# (0600, see agent-runner.socket) or the turn log (/var/lib/hd-runner, 0700). The runner needs CAP_SETUID and
+# CAP_SETGID only to start Claude Code and its stop signals as husk, through
+# setpriv, which drops both capabilities before Claude Code starts.
+# The image creates both users: `useradd --system hd-runner` and `husk`.
 [Unit]
 Description=Holographic Donkey agent runner
-After=network-online.target
+After=network-online.target agent-runner.socket
 Wants=network-online.target
+# agent-runner.socket makes the socket and passes it to the runner as fd 3.
+Requires=agent-runner.socket
 
 [Service]
-User=husk
-Group=husk
-RuntimeDirectory=holographic-donkey
-RuntimeDirectoryPreserve=yes
-RuntimeDirectoryMode=0755
-StateDirectory=holographic-donkey/agent-runner
+User=hd-runner
+Group=hd-runner
+AmbientCapabilities=CAP_SETUID CAP_SETGID
+StateDirectory=hd-runner
 StateDirectoryMode=0700
-Environment=HD_AGENT_RUNNER_STATE_DIR=/var/lib/holographic-donkey/agent-runner
+Environment=HD_AGENT_RUNNER_STATE_DIR=/var/lib/hd-runner
 Environment=HD_API_KEY_HELPER=/usr/local/bin/hd-api-key-helper
 Environment=HD_WORKSPACE=/workspace/repo
+Environment=HD_CLAUDE_USER=husk
 EnvironmentFile=/etc/holographic-donkey/agent-runner.env
 ExecStart=/usr/local/bin/hd-agent-runner
 Restart=always

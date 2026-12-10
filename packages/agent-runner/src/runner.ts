@@ -48,6 +48,13 @@ export interface AgentRunnerOptions {
   extraArgs?: string[];
   /** The environment for Claude Code. Default: the runner's own. Credentials are removed. */
   env?: Record<string, string | undefined>;
+  /**
+   * The user Claude Code runs as, when it is not the runner's own user. In a
+   * husk the runner runs as `hd-runner` with CAP_SETUID and CAP_SETGID, and
+   * Claude Code runs as `husk`, so code that agents write cannot reach the
+   * runner's socket or its turn log. `HOME` is set to the user's home.
+   */
+  claudeUser?: { uid: number; gid: number; home: string };
   /** How long Claude Code gets to exit after SIGTERM before SIGKILL. Default 5 s. */
   killGraceMs?: number;
   /** Diagnostics. Never gets a token or message text. */
@@ -191,19 +198,40 @@ export class AgentRunner {
     };
     for (const name of CREDENTIAL_ENV) delete env[name];
 
-    const child = spawn(this.options.claudePath, args, {
-      cwd: this.options.cwd,
-      env,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const turn: RunningTurn = { start, child, ended: false };
-    this.running.set(start.turnId, turn);
+    const user = this.options.claudeUser;
+    if (user) env.HOME = user.home;
+
     this.emit({
       type: "turn.started",
       turnId: start.turnId,
       threadId: start.threadId,
       senderUserId: start.senderUserId,
     });
+    let child: ChildProcess;
+    try {
+      const [command, commandArgs] = this.asClaudeUser(
+        this.options.claudePath,
+        args,
+      );
+      child = spawn(command, commandArgs, {
+        cwd: this.options.cwd,
+        env,
+        stdio: ["pipe", "pipe", "pipe"],
+        // Its own process group, so a stop also ends the tools it started.
+        detached: true,
+      });
+    } catch (error) {
+      this.diag(
+        `turn ${start.turnId}: could not start Claude Code: ${(error as Error).message}`,
+      );
+      this.end(start.turnId, {
+        status: "failed",
+        reason: "The agent runner could not start Claude Code.",
+      });
+      return;
+    }
+    const turn: RunningTurn = { start, child, ended: false };
+    this.running.set(start.turnId, turn);
 
     const lines = new LineDecoder();
     child.stdout?.on("data", (chunk: Buffer) => {
@@ -287,15 +315,64 @@ export class AgentRunner {
     this.end(turnId, outcome);
   }
 
+  /** Sends SIGTERM to Claude Code's process group, then SIGKILL after the grace time. */
   private kill(child: ChildProcess): void {
     if (child.exitCode !== null || child.signalCode !== null) return;
-    child.kill("SIGTERM");
+    this.signal(child, "SIGTERM");
     const timer = setTimeout(
-      () => child.kill("SIGKILL"),
+      () => this.signal(child, "SIGKILL"),
       this.options.killGraceMs ?? 5000,
     );
     timer.unref?.();
     child.once("close", () => clearTimeout(timer));
+  }
+
+  /**
+   * Runs a command as `claudeUser` through `setpriv`, which also clears the
+   * inheritable and ambient capabilities. With Node's `uid` and `gid` alone,
+   * Claude Code would keep the runner's CAP_SETUID: Linux clears ambient
+   * capabilities on a user change only when the old user is root.
+   */
+  private asClaudeUser(command: string, args: string[]): [string, string[]] {
+    const user = this.options.claudeUser;
+    if (!user) return [command, args];
+    return [
+      "setpriv",
+      [
+        `--reuid=${user.uid}`,
+        `--regid=${user.gid}`,
+        "--clear-groups",
+        "--inh-caps=-all",
+        "--ambient-caps=-all",
+        "--",
+        command,
+        ...args,
+      ],
+    ];
+  }
+
+  private signal(child: ChildProcess, signal: "SIGTERM" | "SIGKILL"): void {
+    if (child.pid === undefined) return;
+    if (!this.options.claudeUser) {
+      try {
+        process.kill(-child.pid, signal);
+      } catch {
+        // The group has already exited.
+      }
+      return;
+    }
+    // Without CAP_KILL the runner cannot signal another user's processes, so
+    // a helper that runs as Claude Code's user sends the signal.
+    const [command, args] = this.asClaudeUser("kill", [
+      "-s",
+      signal.slice(3),
+      "--",
+      `-${child.pid}`,
+    ]);
+    const helper = spawn(command, args, { stdio: "ignore" });
+    helper.on("error", (error) => {
+      this.diag(`could not send ${signal} to Claude Code: ${error.message}`);
+    });
   }
 
   private end(turnId: string, outcome: TurnOutcome): void {

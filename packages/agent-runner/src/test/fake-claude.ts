@@ -1,7 +1,9 @@
 #!/usr/bin/env bun
 // A stand-in for Claude Code in the runner's tests. It reads one stream-json
 // user message from stdin and prints events like Claude Code 2.1.337. The
-// message text picks the behaviour: "hang" never ends the turn, "error" ends
+// message text picks the behaviour: "hang" never ends the turn and starts a
+// `sleep` child (its PID goes to $FAKE_CLAUDE_LOG.child-<pid>), "stubborn"
+// also ignores SIGTERM, "error" ends
 // it with `is_error`, and "crash" exits without a result. Each run appends its
 // arguments and the runner's turn log at start to $FAKE_CLAUDE_LOG.
 import { appendFileSync, readFileSync } from "node:fs";
@@ -51,7 +53,15 @@ for await (const chunk of process.stdin) {
     parent_tool_use_id: null,
     session_id: sessionId,
   });
-  if (text.includes("hang")) {
+  if (text.includes("stubborn")) process.on("SIGTERM", () => {});
+  if (text.includes("hang") || text.includes("stubborn")) {
+    const sleeper = Bun.spawn(["sleep", "300"], {
+      stdio: ["ignore", "ignore", "ignore"],
+    });
+    appendFileSync(
+      `${process.env.FAKE_CLAUDE_LOG}.child-${process.pid}`,
+      `${sleeper.pid}`,
+    );
     await new Promise(() => {});
   }
   if (text.includes("crash")) process.exit(3);

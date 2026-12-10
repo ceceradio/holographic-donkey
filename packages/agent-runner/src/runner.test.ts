@@ -2,6 +2,8 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import {
   appendFileSync,
   chmodSync,
+  existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -54,6 +56,8 @@ function makeRunner(options: Partial<AgentRunnerOptions> = {}): AgentRunner {
       FAKE_CLAUDE_STATE_DIR: stateDir,
       ANTHROPIC_API_KEY: "must-not-reach-claude",
       CLAUDE_CODE_OAUTH_TOKEN: "must-not-reach-claude",
+      ANTHROPIC_AUTH_TOKEN: "must-not-reach-claude",
+      HD_TEST_CLAUDE_OAUTH_TOKEN: "must-not-reach-claude",
     },
     ...options,
   });
@@ -121,6 +125,13 @@ async function until(check: () => boolean, ms = 5000): Promise<void> {
   }
 }
 
+/** The PID of the `sleep` child a "hang" or "stubborn" fake started. */
+async function childOf(pid: number): Promise<number> {
+  const file = join(dir, `claude.jsonl.child-${pid}`);
+  await until(() => existsSync(file) && readFileSync(file, "utf8").length > 0);
+  return Number(readFileSync(file, "utf8"));
+}
+
 const alive = (pid: number) => {
   try {
     process.kill(pid, 0);
@@ -178,6 +189,8 @@ test("a turn sends turn.started, each event unchanged, and turn.ended", async ()
   // Claude Code never gets a credential from the runner's environment.
   expect(run?.env).not.toContain("ANTHROPIC_API_KEY");
   expect(run?.env).not.toContain("CLAUDE_CODE_OAUTH_TOKEN");
+  expect(run?.env).not.toContain("ANTHROPIC_AUTH_TOKEN");
+  expect(run?.env).not.toContain("HD_TEST_CLAUDE_OAUTH_TOKEN");
   expect(run?.env).toContain("ANTHROPIC_BASE_URL");
 });
 
@@ -229,6 +242,7 @@ test("turn.stop kills the process and ends the turn with the given outcome", asy
   conn.send(start("turn-f", "hang"));
   await until(() => claudeRuns().length === 2);
   const pids = claudeRuns().map((run) => run.pid);
+  const children = await Promise.all(pids.map(childOf));
 
   conn.send({
     type: "turn.stop",
@@ -244,6 +258,8 @@ test("turn.stop kills the process and ends the turn with the given outcome", asy
   await until(() => runner.runningTurnIds.length === 0);
 
   expect(pids.some(alive)).toBe(false);
+  // The stop reaches the whole process group, so tool processes end too.
+  await until(() => !children.some(alive));
   expect(conn.ended("turn-c")).toEqual([
     { type: "turn.ended", turnId: "turn-c", outcome: { status: "cancelled" } },
   ]);
@@ -302,6 +318,9 @@ test("a closed channel stops the running turn and fails it; a new channel gets u
 });
 
 test("the turn ID reaches the disk before Claude Code starts, and the outcome before turn.ended", async () => {
+  // A state directory left open by an older image is closed to other users.
+  mkdirSync(join(dir, "state"), { mode: 0o755 });
+  chmodSync(join(dir, "state"), 0o755);
   const runner = makeRunner();
   const log = join(dir, "state", "turns.jsonl");
   const onDiskWhenSent: string[] = [];
@@ -318,6 +337,7 @@ test("the turn ID reaches the disk before Claude Code starts, and the outcome be
   );
   expect(onDiskWhenSent[0]).toContain('"op":"ended"');
   expect(statSync(log).mode & 0o777).toBe(0o600);
+  expect(statSync(join(dir, "state")).mode & 0o777).toBe(0o700);
 });
 
 test("after a restart, a turn that was running fails, and no seen turn ID starts again", async () => {
@@ -389,3 +409,66 @@ test("the Unix socket has mode 0600, carries one channel per connection, and a c
     server.close();
   }
 });
+
+test("a Claude Code process that ignores SIGTERM gets SIGKILL after killGraceMs", async () => {
+  const runner = makeRunner({ killGraceMs: 400 });
+  const conn = connectTo(runner);
+  conn.send(start("turn-k", "stubborn"));
+  await until(() => claudeRuns().length === 1);
+  const pid = claudeRuns()[0]?.pid as number;
+  await childOf(pid);
+  conn.send({
+    type: "turn.stop",
+    turnId: "turn-k",
+    outcome: { status: "cancelled" },
+  });
+  await until(() => conn.ended("turn-k").length === 1);
+  await Bun.sleep(150);
+  expect(alive(pid)).toBe(true);
+  await until(() => !alive(pid), 3000);
+  await until(() => runner.runningTurnIds.length === 0);
+});
+
+// A test can switch users if it runs as root, or with passwordless sudo, as
+// on GitHub's ubuntu runners.
+const asOtherUser = (() => {
+  const setpriv = [
+    "setpriv",
+    "--reuid=nobody",
+    "--regid=nogroup",
+    "--clear-groups",
+  ];
+  if (process.getuid?.() === 0) return setpriv;
+  const sudo = Bun.spawnSync(["sudo", "-n", "true"], { stderr: "ignore" });
+  return sudo.exitCode === 0 ? ["sudo", "-n", ...setpriv] : null;
+})();
+
+test.skipIf(asOtherUser === null)(
+  "another user, such as husk, cannot connect to the runner socket",
+  async () => {
+    const runner = makeRunner();
+    const runDir = join(dir, "run");
+    const socketPath = join(runDir, "agent-runner.sock");
+    const server = await listenAgentRunner(runner, socketPath);
+    // Let every user reach the socket's directory, so only its mode decides.
+    chmodSync(dir, 0o755);
+    chmodSync(runDir, 0o755);
+    const probe = [
+      "python3",
+      "-I",
+      "-c",
+      "import errno, socket, sys\ns = socket.socket(socket.AF_UNIX)\ntry:\n  s.connect(sys.argv[1]); print('ok')\nexcept OSError as e:\n  print(errno.errorcode[e.errno])",
+      socketPath,
+    ];
+    const connectAs = (prefix: string[]) =>
+      Bun.spawnSync([...prefix, ...probe])
+        .stdout.toString()
+        .trim();
+    try {
+      expect(connectAs([])).toBe("ok");
+      expect(connectAs(asOtherUser as string[])).toBe("EACCES");
+    } finally {
+      server.close();
+    }
+  },
+);
