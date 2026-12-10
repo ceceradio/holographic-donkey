@@ -36,5 +36,6 @@ A new orb runs `.agents/setup`, which installs Bun and the dependencies. Elsewhe
 | `husk` | Host track, except `apiKeyHelper` (agent track) |
 | `spikes` | Each spike issue owns its own folder |
 | `.github` | Tooling track |
+| `.agents/skills` | Tooling track |
 
 Each directory's README says what it holds.

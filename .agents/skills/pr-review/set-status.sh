@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
+{ set +x; } 2>/dev/null # xtrace would print HD_REVIEW_STATUS_TOKEN
 # Sets the review/agent commit status on one commit.
 # Usage: set-status.sh <sha> <success|failure> <description> [target_url]
 #
 # Uses HD_REVIEW_STATUS_TOKEN for this call alone, because Amp's own GitHub
-# token gets a 403 on the statuses API. The token is never printed.
+# token gets a 403 on the statuses API. HD_REVIEW_STATUS_TOKEN is a fine-grained
+# token limited to this repo with only Commit statuses: write, stored as an Amp
+# secret. The token is never printed.
 # Exit codes: 0 status set, 2 bad arguments, 3 token missing, 4 API call failed.
 set -uo pipefail
 

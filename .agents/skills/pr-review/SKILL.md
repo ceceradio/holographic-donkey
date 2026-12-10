@@ -33,7 +33,7 @@ If the pull request links no issue, that is a blocking finding: CONTRIBUTING.md 
 
 These checks are mechanical, so do them before starting the subagents and pass the results to the Spec subagent:
 
-- List the changed paths (`git diff --name-only origin/main...<reviewed SHA>`) and match each against the directories the issue's Scope names. Each path outside them is a blocking finding. Treat a path as in scope only when the Scope section names it or a parent directory of it.
+- List the changed paths (`git diff --name-only origin/main...<reviewed SHA>`) and check each against the issue's Scope section, which is prose. A path is in scope when the Scope names it or a parent directory of it, when the Scope clearly describes it (for example, "where Amp loads project skills" covers `.agents/skills/`, and "Document in CONTRIBUTING.md" covers `CONTRIBUTING.md`), or when it sits in a directory the AGENTS.md Layout table gives to the issue's `track:` label. A path that is clearly outside all of these is a blocking finding. A path you cannot place either way is a non-blocking question for the author, not a failure.
 - Any path under `packages/protocol/` is a blocking finding unless the issue has the `track:contracts` label.
 
 ## 4. Run both subagents in parallel
@@ -58,7 +58,7 @@ Otherwise set the status with the script in this skill's directory:
 <skill dir>/set-status.sh <reviewed SHA> <success|failure> "<one-line reason, or Approved>" <pull request url>
 ```
 
-The script uses `HD_REVIEW_STATUS_TOKEN` for the status call alone, because Amp's own GitHub token gets a 403 on the statuses API. Never print, echo, or log that variable, and use the normal `gh` token for every other call. Exit code 3 means the variable is missing and 4 means the API call failed; in both cases put the script's message in the comment so the missing status does not go unnoticed.
+The script's header says why it uses `HD_REVIEW_STATUS_TOKEN` and what its exit codes mean. Never print, echo, or log that variable, and use the normal `gh` token for every other call. When the script exits nonzero, put its message in the comment so the missing status does not go unnoticed.
 
 Then post exactly one review comment with the normal token, using `gh pr review <n> --comment --body-file <file>`. Write it in this shape:
 
