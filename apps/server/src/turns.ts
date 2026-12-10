@@ -720,7 +720,7 @@ export class Turns {
   private async store(threadId: string, event: AgentEvent): Promise<void> {
     const row = await one<{ seq: string | number }>(
       this.d.db,
-      `INSERT INTO turn_events (thread_id, turn_id, event) VALUES ($1, $2, $3::jsonb)
+      `INSERT INTO turn_events (thread_id, turn_id, event) VALUES ($1, $2, $3::text::jsonb)
        RETURNING seq`,
       [threadId, event.turnId, JSON.stringify(event)],
     );

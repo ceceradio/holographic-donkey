@@ -42,8 +42,29 @@ export function connectPostgres(url: string): Db {
   return wrap(sql, false);
 }
 
-/** An in-process Postgres for tests. */
+/**
+ * A database for tests: PGlite by default, or with `HD_TEST_DATABASE_URL`
+ * set, a new database on that Postgres server, dropped on close.
+ */
 export async function createTestDb(): Promise<Db> {
+  const serverUrl = process.env.HD_TEST_DATABASE_URL;
+  if (serverUrl) {
+    const name = `hd_test_${crypto.randomUUID().replaceAll("-", "")}`;
+    const admin = connectPostgres(serverUrl);
+    await admin.exec(`CREATE DATABASE ${name}`);
+    const url = new URL(serverUrl);
+    url.pathname = `/${name}`;
+    const db = connectPostgres(url.toString());
+    await migrate(db);
+    return {
+      ...db,
+      close: async () => {
+        await db.close();
+        await admin.exec(`DROP DATABASE ${name} WITH (FORCE)`);
+        await admin.close();
+      },
+    };
+  }
   const { PGlite } = await import("@electric-sql/pglite");
   const pg = new PGlite();
   type Queryable = Pick<typeof pg, "query" | "exec">;

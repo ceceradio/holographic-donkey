@@ -83,7 +83,7 @@ export function projectRoutes(s: Services): Route[] {
         const row = await one(
           s.db,
           `INSERT INTO projects (id, owner_user_id, repo, base_branch, husk_size, github_identity, installation_id, created_at)
-           VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8) RETURNING *`,
+           VALUES ($1, $2, $3, $4, $5::text::jsonb, $6, $7, $8) RETURNING *`,
           [
             crypto.randomUUID(),
             user(ctx).id,
@@ -129,7 +129,7 @@ export function projectRoutes(s: Services): Route[] {
         );
         const updated = await one(
           s.db,
-          `UPDATE projects SET base_branch = $2, husk_size = $3::jsonb, github_identity = $4
+          `UPDATE projects SET base_branch = $2, husk_size = $3::text::jsonb, github_identity = $4
            WHERE id = $1 RETURNING *`,
           [
             row.id,

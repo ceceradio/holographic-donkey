@@ -42,7 +42,7 @@ export class Challenges {
     );
     await this.db.query(
       `INSERT INTO auth_challenges (id, kind, ${column}, lookup_hash, data, expires_at)
-       VALUES ($1, $2, $3, $4, $5::jsonb, $6)`,
+       VALUES ($1, $2, $3, $4, $5::text::jsonb, $6)`,
       [
         crypto.randomUUID(),
         kind,
@@ -322,7 +322,7 @@ export class SecondFactors {
     const createdAt = this.now();
     await this.db.query(
       `INSERT INTO passkeys (id, user_id, credential_id, public_key, counter, transports, name, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)`,
+       VALUES ($1, $2, $3, $4, $5, $6::text::jsonb, $7, $8)`,
       [
         id,
         userId,

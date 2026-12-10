@@ -317,7 +317,7 @@ export class HostHub {
         connection.capacity = message.capacity;
         this.reserved.delete(hostId);
         await this.db.query(
-          "UPDATE hosts SET capacity = $2::jsonb WHERE id = $1",
+          "UPDATE hosts SET capacity = $2::text::jsonb WHERE id = $1",
           [hostId, JSON.stringify(message.capacity)],
         );
         return;

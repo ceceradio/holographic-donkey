@@ -36,7 +36,7 @@ export class AuditLog {
   async record(entry: AuditEntry): Promise<void> {
     await this.db.query(
       `INSERT INTO audit_log (action, actor_user_id, subject_user_id, ip, details)
-       VALUES ($1, $2, $3, $4, $5::jsonb)`,
+       VALUES ($1, $2, $3, $4, $5::text::jsonb)`,
       [
         entry.action,
         entry.actorUserId ?? null,
