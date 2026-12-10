@@ -2,5 +2,16 @@
   "name": "@holographic-donkey/server",
   "private": true,
   "type": "module",
-  "module": "src/index.ts"
+  "module": "src/index.ts",
+  "dependencies": {
+    "@holographic-donkey/protocol": "workspace:*",
+    "@simplewebauthn/server": "^14.2.0",
+    "otplib": "^13.6.0",
+    "tldts": "^7.6.6",
+    "universal-github-app-jwt": "^2.2.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.3"
+  }
 }
