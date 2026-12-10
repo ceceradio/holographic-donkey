@@ -1,0 +1,6 @@
+{
+  "name": "@holographic-donkey/agent-runner",
+  "private": true,
+  "type": "module",
+  "module": "src/index.ts"
+}

@@ -1,0 +1,6 @@
+{
+  "name": "@holographic-donkey/web",
+  "private": true,
+  "type": "module",
+  "module": "src/index.ts"
+}

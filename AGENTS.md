@@ -12,6 +12,18 @@ Follow [CONTRIBUTING.md](CONTRIBUTING.md). In short:
 - Open a pull request that says `Closes #<n>`, using the pull request template.
 - Open a follow-up issue, labeled `needs-spec` and linking your issue, for work outside your scope. Do not do that work in your pull request.
 
+## Commands
+
+Run `bun run check` before you open a pull request. CI runs the same command on every pull request and every push to `main`. It runs these three checks, which you can also run alone:
+
+| Command | What it checks |
+| --- | --- |
+| `bun run lint` | Biome lint and formatting for code and config files. `bunx biome check --write .` fixes most findings. |
+| `bun run typecheck` | `tsc` in strict mode with the root `tsconfig.json` |
+| `bun run test` | `bun test`, which runs every `*.test.ts` file |
+
+A new orb runs `.agents/setup`, which installs Bun and the dependencies. Elsewhere, run `bun install` first.
+
 ## Layout
 
 | Directory | Owner |
