@@ -1,0 +1,381 @@
+import { z } from "zod";
+import {
+  GithubTokenRequestSchema,
+  GithubTokenResponseSchema,
+  HuskSizeSchema,
+  IdSchema,
+  ProjectSchema,
+  TimestampSchema,
+  TurnTokenResponseSchema,
+} from "./projects.ts";
+
+// Messages between the control plane and a host agent. The host agent opens
+// one WebSocket to the control plane and keeps it open. Control messages
+// travel as JSON text frames; stream data travels as binary frames (see
+// wire.ts). The host agent's first message on every connection is `register`.
+
+/** A husk's lifecycle state, as the host agent reports it. */
+export const HuskStateSchema = z.enum([
+  "creating",
+  "running",
+  "paused",
+  "stopped",
+  "deleted",
+  "failed",
+]);
+export type HuskState = z.infer<typeof HuskStateSchema>;
+
+const ResourceSchema = z.strictObject({
+  total: z.number().min(0),
+  free: z.number().min(0),
+});
+
+/** One GPU a host can pass through to a husk. */
+export const GpuSchema = z.strictObject({
+  /** The host's name for the card, such as its PCI address `0000:06:00.0`. */
+  id: z.string().min(1),
+  model: z.string().min(1),
+  /** False while a husk holds it. */
+  free: z.boolean(),
+});
+
+/** What a host has room for. Paused husks count as using their memory. */
+export const CapacitySchema = z.strictObject({
+  cpus: ResourceSchema,
+  memoryMiB: ResourceSchema,
+  diskGiB: ResourceSchema,
+  gpus: z.array(GpuSchema),
+});
+export type Capacity = z.infer<typeof CapacitySchema>;
+
+const HuskStateEntrySchema = z.strictObject({
+  huskId: IdSchema,
+  state: HuskStateSchema,
+});
+
+// Connection
+
+/**
+ * The host agent's first message on every connection, including after a
+ * reconnect. `husks` lists every husk the host has, so the control plane can
+ * reconcile what changed while it was away.
+ */
+export const RegisterSchema = z.strictObject({
+  type: z.literal("register"),
+  hostId: IdSchema,
+  hostAgentVersion: z.string().min(1),
+  protocolVersion: z.int().min(1),
+  husks: z.array(HuskStateEntrySchema),
+});
+export type Register = z.infer<typeof RegisterSchema>;
+
+/**
+ * The control plane accepted `register`. After this it resends every job it
+ * has no result for, and the host agent resends every result the control
+ * plane has not acknowledged with `job.ack`.
+ */
+export const RegisterAcceptedSchema = z.strictObject({
+  type: z.literal("register.accepted"),
+  /** How often each side sends `heartbeat`. Three missed ones mean the connection is dead. */
+  heartbeatIntervalMs: z.int().min(100),
+});
+export type RegisterAccepted = z.infer<typeof RegisterAcceptedSchema>;
+
+/** The control plane refused `register` and closes the connection. */
+export const RegisterRejectedSchema = z.strictObject({
+  type: z.literal("register.rejected"),
+  reason: z.enum(["incompatible-protocol", "unknown-host"]),
+  /** Says what to do, such as which protocol version the control plane needs. */
+  message: z.string().min(1),
+  requiredProtocolVersion: z.int().min(1).optional(),
+});
+export type RegisterRejected = z.infer<typeof RegisterRejectedSchema>;
+
+/** Sent by each side every `heartbeatIntervalMs`. */
+export const HeartbeatSchema = z.strictObject({
+  type: z.literal("heartbeat"),
+  sentAt: TimestampSchema,
+});
+export type Heartbeat = z.infer<typeof HeartbeatSchema>;
+
+/** Sent after `register` and whenever capacity changes. */
+export const CapacityMessageSchema = z.strictObject({
+  type: z.literal("capacity"),
+  capacity: CapacitySchema,
+});
+export type CapacityMessage = z.infer<typeof CapacityMessageSchema>;
+
+// Jobs
+
+export const SpawnJobSchema = z.strictObject({
+  kind: z.literal("spawn"),
+  huskId: IdSchema,
+  project: ProjectSchema,
+  /** The stopped template VM to copy, such as the project's setup snapshot. */
+  template: z.string().min(1),
+  size: HuskSizeSchema,
+  /** How many GPUs to pass through. 0 for none. */
+  gpus: z.int().min(0),
+});
+export const PauseJobSchema = z.strictObject({
+  kind: z.literal("pause"),
+  huskId: IdSchema,
+});
+export const WakeJobSchema = z.strictObject({
+  kind: z.literal("wake"),
+  huskId: IdSchema,
+});
+export const DeleteJobSchema = z.strictObject({
+  kind: z.literal("delete"),
+  huskId: IdSchema,
+});
+export const ExecJobSchema = z.strictObject({
+  kind: z.literal("exec"),
+  huskId: IdSchema,
+  /** The program and its arguments, run without a shell. */
+  command: z.array(z.string()).min(1),
+  cwd: z.string().min(1).optional(),
+  env: z.record(z.string(), z.string()).optional(),
+  timeoutMs: z.int().min(1).optional(),
+});
+
+export const JobSchema = z.discriminatedUnion("kind", [
+  SpawnJobSchema,
+  PauseJobSchema,
+  WakeJobSchema,
+  DeleteJobSchema,
+  ExecJobSchema,
+]);
+export type Job = z.infer<typeof JobSchema>;
+export type JobKind = Job["kind"];
+
+/** How long a host agent keeps a job ID after `job.ack`. */
+export const JOB_ID_RETENTION_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Asks the host agent to run a job. The job ID makes it idempotent: a host
+ * agent that already ran or is running a job ID does not run it again, and
+ * answers with the result it has, or with the result once it has one. It
+ * keeps each job ID and its result until `job.ack`, then for
+ * `JOB_ID_RETENTION_MS` more. Both survive a host agent restart, so the host
+ * agent persists them. The control plane never sends a job ID again after
+ * that window.
+ */
+export const JobMessageSchema = z.strictObject({
+  type: z.literal("job"),
+  jobId: IdSchema,
+  job: JobSchema,
+});
+export type JobMessage = z.infer<typeof JobMessageSchema>;
+
+const HuskJobOutputSchema = (kind: "spawn" | "pause" | "wake" | "delete") =>
+  z.strictObject({ kind: z.literal(kind), huskId: IdSchema });
+
+export const JobOutputSchema = z.discriminatedUnion("kind", [
+  HuskJobOutputSchema("spawn"),
+  HuskJobOutputSchema("pause"),
+  HuskJobOutputSchema("wake"),
+  HuskJobOutputSchema("delete"),
+  z.strictObject({
+    kind: z.literal("exec"),
+    huskId: IdSchema,
+    exitCode: z.int(),
+    stdout: z.string(),
+    stderr: z.string(),
+  }),
+]);
+export type JobOutput = z.infer<typeof JobOutputSchema>;
+
+export const JobErrorSchema = z.strictObject({
+  code: z.enum([
+    "husk-not-found",
+    "invalid-state",
+    "no-capacity",
+    "timeout",
+    "internal",
+  ]),
+  message: z.string().min(1),
+});
+export type JobError = z.infer<typeof JobErrorSchema>;
+
+export const JobResultSchema = z.discriminatedUnion("ok", [
+  z.strictObject({ ok: z.literal(true), output: JobOutputSchema }),
+  z.strictObject({ ok: z.literal(false), error: JobErrorSchema }),
+]);
+export type JobResult = z.infer<typeof JobResultSchema>;
+
+/** A job's result. The host agent resends it until the control plane sends `job.ack`. */
+export const JobResultMessageSchema = z.strictObject({
+  type: z.literal("job.result"),
+  jobId: IdSchema,
+  result: JobResultSchema,
+});
+export type JobResultMessage = z.infer<typeof JobResultMessageSchema>;
+
+/** The control plane stored a job's result; the host agent may forget it. */
+export const JobAckSchema = z.strictObject({
+  type: z.literal("job.ack"),
+  jobId: IdSchema,
+});
+export type JobAck = z.infer<typeof JobAckSchema>;
+
+// Husk state
+
+/** Sent whenever a husk's state changes. `reason` is required for `failed`. */
+export const HuskStateReportSchema = z
+  .strictObject({
+    type: z.literal("husk.state"),
+    huskId: IdSchema,
+    state: HuskStateSchema,
+    reason: z.string().min(1).optional(),
+    at: TimestampSchema,
+  })
+  .refine((report) => report.state !== "failed" || report.reason, {
+    message: "a failed husk needs a reason",
+    path: ["reason"],
+  });
+export type HuskStateReport = z.infer<typeof HuskStateReportSchema>;
+
+// Stream channels
+
+/** Channel IDs fit in the binary frame header's 4 bytes. */
+export const ChannelIdSchema = z.int().min(1).max(0xffffffff);
+
+/**
+ * How many bytes each side may send on a channel before the other grants
+ * more with `stream.credit`. Each direction starts with this window.
+ */
+export const STREAM_INITIAL_WINDOW = 256 * 1024;
+
+/**
+ * Opens a channel to a husk. Only the control plane opens channels, and it
+ * picks the channel ID. Either side may send data straight away. Channels do
+ * not survive a dropped connection: both sides treat them as closed, and the
+ * control plane opens new ones after `register`.
+ *
+ * A channel ID is never reused on a connection, even after its channel
+ * closes, because `stream.close` is not acknowledged and data frames for the
+ * old channel may still be in flight. IDs may start again from 1 on a new
+ * connection. A host agent that receives an open for an ID already used on
+ * the connection closes that ID with `stream.close` and keeps the connection.
+ */
+export const StreamOpenSchema = z.discriminatedUnion("kind", [
+  z.strictObject({
+    type: z.literal("stream.open"),
+    kind: z.literal("terminal"),
+    channelId: ChannelIdSchema,
+    huskId: IdSchema,
+    /** The tmux session to attach to. */
+    session: z.string().min(1),
+    cols: z.int().min(1),
+    rows: z.int().min(1),
+  }),
+  z.strictObject({
+    type: z.literal("stream.open"),
+    kind: z.literal("portal"),
+    channelId: ChannelIdSchema,
+    huskId: IdSchema,
+    /** One channel per TCP connection to this port inside the husk. */
+    port: z.int().min(1).max(65535),
+  }),
+  z.strictObject({
+    type: z.literal("stream.open"),
+    kind: z.literal("agent-events"),
+    channelId: ChannelIdSchema,
+    huskId: IdSchema,
+  }),
+]);
+export type StreamOpen = z.infer<typeof StreamOpenSchema>;
+export type StreamKind = StreamOpen["kind"];
+
+/** Either side closes a channel. A host agent refuses an open by closing it with a reason. */
+export const StreamCloseSchema = z.strictObject({
+  type: z.literal("stream.close"),
+  channelId: ChannelIdSchema,
+  reason: z.string().min(1).optional(),
+});
+export type StreamClose = z.infer<typeof StreamCloseSchema>;
+
+/** Lets the other side send `bytes` more on this channel. */
+export const StreamCreditSchema = z.strictObject({
+  type: z.literal("stream.credit"),
+  channelId: ChannelIdSchema,
+  bytes: z.int().min(1),
+});
+export type StreamCredit = z.infer<typeof StreamCreditSchema>;
+
+/** The browser's terminal changed size. */
+export const TerminalResizeSchema = z.strictObject({
+  type: z.literal("terminal.resize"),
+  channelId: ChannelIdSchema,
+  cols: z.int().min(1),
+  rows: z.int().min(1),
+});
+export type TerminalResize = z.infer<typeof TerminalResizeSchema>;
+
+// Tokens for helpers inside a husk, relayed by the host agent. The host agent
+// fills in `huskId` itself, so a husk cannot ask for another husk's tokens.
+
+export const TokenRequestSchema = z.strictObject({
+  type: z.literal("token.request"),
+  /** Unique per connection; matches the response. */
+  requestId: IdSchema,
+  huskId: IdSchema,
+  request: z.discriminatedUnion("kind", [
+    /** `apiKeyHelper`: the current turn's token for the husk's thread. */
+    z.strictObject({ kind: z.literal("turn") }),
+    /** The git credential helper. Only the project's repos are served. */
+    GithubTokenRequestSchema.extend({ kind: z.literal("github") }),
+  ]),
+});
+export type TokenRequest = z.infer<typeof TokenRequestSchema>;
+
+export const TokenErrorSchema = z.strictObject({
+  code: z.enum(["no-active-turn", "repo-not-allowed", "unavailable"]),
+  message: z.string().min(1),
+});
+
+export const TokenResponseSchema = z.strictObject({
+  type: z.literal("token.response"),
+  requestId: IdSchema,
+  response: z.union([
+    TurnTokenResponseSchema.extend({
+      ok: z.literal(true),
+      kind: z.literal("turn"),
+    }),
+    GithubTokenResponseSchema.extend({
+      ok: z.literal(true),
+      kind: z.literal("github"),
+    }),
+    z.strictObject({ ok: z.literal(false), error: TokenErrorSchema }),
+  ]),
+});
+export type TokenResponse = z.infer<typeof TokenResponseSchema>;
+
+/** Every JSON control message a host agent sends. */
+export const HostMessageSchema = z.union([
+  RegisterSchema,
+  HeartbeatSchema,
+  CapacityMessageSchema,
+  JobResultMessageSchema,
+  HuskStateReportSchema,
+  StreamCloseSchema,
+  StreamCreditSchema,
+  TokenRequestSchema,
+]);
+export type HostMessage = z.infer<typeof HostMessageSchema>;
+
+/** Every JSON control message the control plane sends a host agent. */
+export const ControlPlaneMessageSchema = z.union([
+  RegisterAcceptedSchema,
+  RegisterRejectedSchema,
+  HeartbeatSchema,
+  JobMessageSchema,
+  JobAckSchema,
+  StreamOpenSchema,
+  StreamCloseSchema,
+  StreamCreditSchema,
+  TerminalResizeSchema,
+  TokenResponseSchema,
+]);
+export type ControlPlaneMessage = z.infer<typeof ControlPlaneMessageSchema>;
