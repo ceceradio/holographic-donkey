@@ -33,6 +33,8 @@ const CREDENTIAL_ENV = [
   "HD_TEST_CLAUDE_OAUTH_TOKEN",
 ];
 
+const CANNOT_START_REASON = "The agent runner could not start Claude Code.";
+
 export interface AgentRunnerOptions {
   /** Where the runner keeps turn IDs and unacked outcomes. Must survive a husk stop. */
   stateDir: string;
@@ -68,6 +70,8 @@ interface RunningTurn {
   result?: TurnOutcome;
   /** Set when `turn.stop` or a closed channel ends the turn first. */
   ended: boolean;
+  /** Set when the process never started, such as a missing executable. */
+  spawnFailed?: boolean;
 }
 
 /** The runner's end of one `agent-events` connection. */
@@ -150,11 +154,18 @@ export class AgentRunner {
           turn.child.once("close", () => resolve()),
         ),
     );
+    const groups = [...this.running.values()].flatMap((turn) =>
+      turn.child.pid === undefined ? [] : [turn.child.pid],
+    );
     for (const turn of this.running.values()) {
       turn.ended = true;
       this.kill(turn.child);
     }
     await Promise.all(exits);
+    // The runner is exiting, so end what is left of each group now.
+    for (const group of groups) {
+      if (groupExists(group)) this.signal(group, "SIGKILL");
+    }
     this.log.close();
   }
 
@@ -226,7 +237,7 @@ export class AgentRunner {
       );
       this.end(start.turnId, {
         status: "failed",
-        reason: "The agent runner could not start Claude Code.",
+        reason: CANNOT_START_REASON,
       });
       return;
     }
@@ -243,6 +254,7 @@ export class AgentRunner {
     });
     child.stdin?.on("error", () => {});
     child.on("error", (error) => {
+      if (child.pid === undefined) turn.spawnFailed = true;
       this.diag(
         `turn ${start.turnId}: could not start Claude Code: ${error.message}`,
       );
@@ -259,6 +271,13 @@ export class AgentRunner {
         this.diag(
           `turn ${start.turnId}: Claude Code stderr: ${stderrTail.trim()}`,
         );
+      if (turn.spawnFailed) {
+        this.end(start.turnId, {
+          status: "failed",
+          reason: CANNOT_START_REASON,
+        });
+        return;
+      }
       const how = signal ? `signal ${signal}` : `exit code ${code}`;
       this.end(start.turnId, {
         status: "failed",
@@ -316,20 +335,25 @@ export class AgentRunner {
   }
 
   /** Sends SIGTERM to Claude Code's process group, then SIGKILL after the grace time. */
+  /**
+   * Sends SIGTERM to Claude Code's process group, then SIGKILL to the group
+   * after the grace time if any process in it is left. The group can outlive
+   * its leader: a tool that ignores SIGTERM stays after Claude Code exits.
+   */
   private kill(child: ChildProcess): void {
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    this.signal(child, "SIGTERM");
-    const timer = setTimeout(
-      () => this.signal(child, "SIGKILL"),
-      this.options.killGraceMs ?? 5000,
-    );
+    const group = child.pid;
+    if (group === undefined) return;
+    this.signal(group, "SIGTERM");
+    const timer = setTimeout(() => {
+      if (groupExists(group)) this.signal(group, "SIGKILL");
+    }, this.options.killGraceMs ?? 5000);
     timer.unref?.();
-    child.once("close", () => clearTimeout(timer));
   }
 
   /**
-   * Runs a command as `claudeUser` through `setpriv`, which also clears the
-   * inheritable and ambient capabilities. With Node's `uid` and `gid` alone,
+   * Runs a command as `claudeUser` through `setpriv`, which also clears every
+   * capability set and sets no_new_privs, so nothing it runs can gain
+   * privileges. Dropping the bounding set needs the runner's CAP_SETPCAP. With Node's `uid` and `gid` alone,
    * Claude Code would keep the runner's CAP_SETUID: Linux clears ambient
    * capabilities on a user change only when the old user is root.
    */
@@ -342,6 +366,8 @@ export class AgentRunner {
         `--reuid=${user.uid}`,
         `--regid=${user.gid}`,
         "--clear-groups",
+        "--no-new-privs",
+        "--bounding-set=-all",
         "--inh-caps=-all",
         "--ambient-caps=-all",
         "--",
@@ -351,11 +377,10 @@ export class AgentRunner {
     ];
   }
 
-  private signal(child: ChildProcess, signal: "SIGTERM" | "SIGKILL"): void {
-    if (child.pid === undefined) return;
+  private signal(group: number, signal: "SIGTERM" | "SIGKILL"): void {
     if (!this.options.claudeUser) {
       try {
-        process.kill(-child.pid, signal);
+        process.kill(-group, signal);
       } catch {
         // The group has already exited.
       }
@@ -367,7 +392,7 @@ export class AgentRunner {
       "-s",
       signal.slice(3),
       "--",
-      `-${child.pid}`,
+      `-${group}`,
     ]);
     const helper = spawn(command, args, { stdio: "ignore" });
     helper.on("error", (error) => {
@@ -400,4 +425,14 @@ function resultReason(result: {
     : "";
   const text = result.result?.trim().slice(0, 500);
   return `Claude Code ended the turn with an error${status}${text ? `: ${text}` : "."}`;
+}
+
+/** True while a process group has a process, even one of another user. */
+function groupExists(group: number): boolean {
+  try {
+    process.kill(-group, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
 }

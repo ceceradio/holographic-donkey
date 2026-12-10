@@ -1,4 +1,13 @@
 import { beforeEach, expect, test } from "bun:test";
+
+async function until(check: () => boolean, ms = 2000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error("timed out");
+    await Bun.sleep(5);
+  }
+}
+
 import {
   generateTurnToken,
   type TurnTokenClaims,
@@ -45,9 +54,13 @@ interface UpstreamCall {
 type Upstream =
   | { kind: "ok" }
   | { kind: "error"; status: number; type: string }
+  /** An error whose body is this text, not JSON. */
+  | { kind: "raw"; status: number; body: string }
   | { kind: "unreachable" }
   /** Sends `message_start`, then nothing more until the reader cancels. */
-  | { kind: "stalls" };
+  | { kind: "stalls" }
+  /** Sends `message_start`, then the connection fails. */
+  | { kind: "breaks" };
 
 let store: MemoryModelProxyStore;
 let upstreamCalls: UpstreamCall[];
@@ -86,6 +99,9 @@ beforeEach(() => {
       if (upstream.kind === "unreachable") {
         throw new Error(`connect failed for ${received(headers)}`);
       }
+      if (upstream.kind === "raw") {
+        return new Response(upstream.body, { status: upstream.status });
+      }
       if (upstream.kind === "error") {
         return new Response(
           JSON.stringify({
@@ -99,12 +115,16 @@ beforeEach(() => {
         );
       }
       const encoder = new TextEncoder();
-      const stalls = upstream.kind === "stalls";
+      const kind = upstream.kind;
       const body = new ReadableStream({
         start(controller) {
-          const chunks = stalls ? sse.slice(0, 1) : sse;
+          const chunks = kind === "ok" ? sse : sse.slice(0, 1);
           for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
-          if (!stalls) controller.close();
+          if (kind === "ok") controller.close();
+        },
+        pull(controller) {
+          if (kind === "breaks")
+            controller.error(new Error("connection reset"));
         },
       });
       return new Response(body, {
@@ -283,23 +303,36 @@ test("records the usage seen so far when the husk cancels a stream partway", asy
   });
 });
 
+test("records the usage seen so far when the upstream stream fails partway", async () => {
+  upstream = { kind: "breaks" };
+  const response = await call(liveToken("turn-1", "user-key"));
+  await expect(response.text()).rejects.toThrow();
+  await until(() => store.calls.length === 1);
+  expect(store.calls[0]).toMatchObject({
+    turnId: "turn-1",
+    senderUserId: "user-key",
+    usage: { input_tokens: 2, cache_creation_input_tokens: 18039 },
+  });
+});
+
 for (const [sender, secret] of SENDERS) {
   test(`${sender}: a rejected credential tells the control plane, and nothing the husk or the turn sees holds it`, async () => {
     const cases = [
       { status: 401, type: "authentication_error" },
       { status: 403, type: "permission_error" },
+      { status: 403, type: "authentication_error" },
     ];
     for (const { status, type } of cases) {
       upstream = { kind: "error", status, type };
-      const response = await call(liveToken(`turn-${status}`, sender));
+      const response = await call(liveToken(`turn-${status}-${type}`, sender));
       expect(response.status).toBe(status);
       const body = await response.text();
       expect(body).not.toContain(secret);
       expect(body).toContain("Anthropic rejected the sender's credential");
     }
     expect(rejections).toEqual(
-      cases.map(({ status }) => ({
-        turnId: `turn-${status}`,
+      cases.map(({ status, type }) => ({
+        turnId: `turn-${status}-${type}`,
         threadId: "thread-1",
         senderUserId: sender,
         status,
@@ -347,6 +380,10 @@ test("a 403 that is not about the credential goes back unchanged and fails nothi
     expect(response.status).toBe(403);
     expect(await response.json()).toMatchObject({ error: { type } });
   }
+  upstream = { kind: "raw", status: 403, body: "<html>Forbidden</html>" };
+  const html = await call(liveToken("turn-html", "user-oauth"));
+  expect(html.status).toBe(403);
+  expect(await html.text()).toBe("<html>Forbidden</html>");
   expect(rejections).toHaveLength(0);
 });
 

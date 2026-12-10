@@ -3,7 +3,7 @@
 // user message from stdin and prints events like Claude Code 2.1.337. The
 // message text picks the behaviour: "hang" never ends the turn and starts a
 // `sleep` child (its PID goes to $FAKE_CLAUDE_LOG.child-<pid>), "stubborn"
-// also ignores SIGTERM, "error" ends
+// also ignores SIGTERM, "tough" starts a child that ignores SIGTERM, "error" ends
 // it with `is_error`, and "crash" exits without a result. Each run appends its
 // arguments and the runner's turn log at start to $FAKE_CLAUDE_LOG.
 import { appendFileSync, readFileSync } from "node:fs";
@@ -54,8 +54,12 @@ for await (const chunk of process.stdin) {
     session_id: sessionId,
   });
   if (text.includes("stubborn")) process.on("SIGTERM", () => {});
-  if (text.includes("hang") || text.includes("stubborn")) {
-    const sleeper = Bun.spawn(["sleep", "300"], {
+  if (["hang", "stubborn", "tough"].some((word) => text.includes(word))) {
+    // "tough": the child ignores SIGTERM, though this process does not.
+    const command = text.includes("tough")
+      ? ["sh", "-c", "trap '' TERM; exec sleep 300"]
+      : ["sleep", "300"];
+    const sleeper = Bun.spawn(command, {
       stdio: ["ignore", "ignore", "ignore"],
     });
     appendFileSync(

@@ -5,9 +5,12 @@
 #
 # The runner runs as hd-runner, and Claude Code as husk (decision on #26).
 # Code that agents write runs as husk, so it cannot reach the runner socket
-# (0600, see agent-runner.socket) or the turn log (/var/lib/hd-runner, 0700). The runner needs CAP_SETUID and
-# CAP_SETGID only to start Claude Code and its stop signals as husk, through
-# setpriv, which drops both capabilities before Claude Code starts.
+# (0600, see agent-runner.socket) or the turn log (/var/lib/hd-runner, 0700).
+# The runner needs CAP_SETUID and CAP_SETGID only to start Claude Code and its
+# stop signals as husk, through setpriv, and CAP_SETPCAP only so setpriv can
+# empty Claude Code's bounding set. Only these three may be in the runner's
+# bounding set, and NoNewPrivileges keeps it from gaining others. setpriv also clears every other capability set and sets
+# no_new_privs, so Claude Code and the code it runs have no capabilities.
 # The image creates both users: `useradd --system hd-runner` and `husk`.
 [Unit]
 Description=Holographic Donkey agent runner
@@ -19,7 +22,9 @@ Requires=agent-runner.socket
 [Service]
 User=hd-runner
 Group=hd-runner
-AmbientCapabilities=CAP_SETUID CAP_SETGID
+AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_SETPCAP
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP
+NoNewPrivileges=yes
 StateDirectory=hd-runner
 StateDirectoryMode=0700
 Environment=HD_AGENT_RUNNER_STATE_DIR=/var/lib/hd-runner

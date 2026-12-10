@@ -31,6 +31,17 @@ function claudeUser() {
   return { uid: Number(uid), gid: Number(gid), home };
 }
 
+// systemd makes the socket (husk/agent-runner.socket), owned by hd-runner
+// with mode 0600, and passes it as fd 3. The runner never makes a socket
+// itself: it cannot write to /run/holographic-donkey, and a socket it made
+// could have the wrong owner or mode.
+if (env.LISTEN_FDS !== "1" || env.LISTEN_PID !== String(process.pid)) {
+  console.error(
+    `no socket from systemd: start the runner with agent-runner.socket, which listens on ${AGENT_RUNNER_SOCKET}`,
+  );
+  process.exit(1);
+}
+
 const runner = new AgentRunner({
   claudeUser: claudeUser(),
   stateDir: env.HD_AGENT_RUNNER_STATE_DIR ?? "/var/lib/hd-runner",
@@ -43,14 +54,7 @@ const runner = new AgentRunner({
     .filter(Boolean),
   log: (message) => console.error(message),
 });
-// In a husk, systemd makes the socket (husk/agent-runner.socket) and passes
-// it as fd 3, because the runner cannot write to /run/holographic-donkey.
-const activated =
-  env.LISTEN_FDS === "1" && env.LISTEN_PID === String(process.pid);
-const server = await listenAgentRunner(
-  runner,
-  activated ? { fd: 3 } : (env.HD_AGENT_RUNNER_SOCKET ?? AGENT_RUNNER_SOCKET),
-);
+const server = await listenAgentRunner(runner, { fd: 3 });
 console.error("agent runner listening");
 
 for (const signal of ["SIGTERM", "SIGINT"] as const) {
