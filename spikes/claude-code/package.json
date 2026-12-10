@@ -1,0 +1,8 @@
+{
+  "name": "spike-claude-code",
+  "private": true,
+  "description": "Spike for issue #3: Claude Code headless with stream-json and per-turn tokens",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.337"
+  }
+}
