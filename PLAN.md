@@ -65,13 +65,13 @@ flowchart TB
         mp["Model proxy<br/>Swaps turn tokens for the sender's key, records usage"]
     end
 
-    subgraph h1["Husk host 1: Incus + ZFS"]
+    subgraph h1["Husk host 1: Incus + btrfs or ZFS"]
         ha1["Host agent"]
-        a["Husk, thread A (running)<br/>Incus VM from a snapshot<br/>Claude Code, headless<br/>Services from services.yaml<br/>tmux shared with the terminal"]
+        a["Husk, thread A (running)<br/>Incus VM copied from a template<br/>Claude Code, headless<br/>Services from services.yaml<br/>tmux shared with the terminal"]
         b["Husk, thread B (paused)<br/>Memory and processes kept"]
     end
 
-    subgraph h2["Husk host 2: Incus + ZFS, GPUs"]
+    subgraph h2["Husk host 2: Incus + btrfs or ZFS, GPUs"]
         ha2["Host agent"]
         c["Husk, thread C (running)<br/>GPU passed through"]
     end
@@ -106,16 +106,16 @@ The thread server and web UI are the largest pieces. The host agent is new work,
 | --- | --- | --- |
 | Thread server | Threads, messages and husk records in Postgres; a job queue that spawns, pauses and wakes husks; WebSocket stream to the browser | TypeScript, Postgres, Redis |
 | Web UI | Thread list, live agent output, reply box, terminal and portal tabs | React + xterm.js |
-| Host agent | Runs on each husk host and connects out to the control plane; reports capacity and GPUs; creates VMs from snapshots, starts, pauses, resumes, deletes, runs commands; carries terminal and portal streams back; reconnects after drops | TypeScript compiled to one binary with Bun, Incus VMs, ZFS or btrfs for instant copies |
+| Host agent | Runs on each husk host and connects out to the control plane; reports capacity and GPUs; creates VMs by copying a stopped template VM, starts, pauses, resumes, deletes, runs commands; carries terminal and portal streams back; reconnects after drops | TypeScript compiled to one binary with Bun, Incus VMs, ZFS or btrfs for instant copies |
 | Scheduler | Picks a host for each new husk by free memory, CPU and GPU; keeps a woken husk on the host that has it | Part of the thread server |
 | Agent runner | Start a new Claude Code process in the husk for each turn, resuming the thread's session, so each turn's first model call gets a fresh token from `apiKeyHelper`; send it the message; stream its events back | Claude Code 2.1.337, `claude -p --input-format stream-json --output-format stream-json --verbose --resume <session>` |
-| Setup snapshots | Run `.agents/setup` in a base VM, stop it, and keep it as the template that new husks copy; rebuild when the base branch moves; each host builds or fetches its own copy | `incus copy` of a stopped template VM, which takes 0.1 s on btrfs. Incus snapshots would also work, but a restricted Incus project blocks them unless the host agent's project sets `restricted.snapshots=allow`. |
+| Setup snapshots | Run `.agents/setup` in a base VM, stop it, and keep it as the template that new husks copy; rebuild when the base branch moves; each host builds or fetches its own copy | `incus copy` of a stopped template VM, which takes 0.1 s on btrfs. Incus snapshots are untested here; a restricted Incus project blocks them unless the host agent's project sets `restricted.snapshots=allow`. |
 | Pause and wake | Idle timers, freeze and unfreeze, run `.agents/resume` after a wake | `incus pause` and resume take about 0.05 s each and keep memory and processes |
 | Terminal | Browser terminal on a tmux session the agent also uses | xterm.js over WebSocket, through the host agent to `incus exec <husk> -- tmux attach` |
 | Portals | `<thread>-<port>.husks.<domain>` links to ports inside a husk, behind login; traffic goes through the host agent | Caddy or NGINX in front of the host hub, wildcard DNS from dnsmasq or Pi-hole |
 | Services | Read `.amp/services.yaml`, run each entry as a systemd unit, report health | systemd in the husk |
 | Secrets | Store encrypted, write `~/.env` at spawn, keep them out of snapshots | Postgres + a key on the control plane |
-| Model proxy | Mint one token per turn, naming the turn and its sender; accept it for every call in that turn, including retries, and reject it once the turn ends; forward each call with the sender's API key, or with a subscription token as `Authorization: Bearer` with `oauth-2025-04-20` added to `anthropic-beta`; end the turn with a clear error when the sender's credential is revoked or invalid; record usage per user and per turn; start one turn per turn ID | `ANTHROPIC_BASE_URL` pointed at the control plane, `apiKeyHelper` in Claude Code's settings that fetches the current turn's token from the host agent |
+| Model proxy | Mint one token per turn, naming the turn and its sender; accept it for every call in that turn, including retries, and reject it once the turn ends; forward each call with the sender's API key, or with a subscription token as `Authorization: Bearer` with `oauth-2025-04-20` added to `anthropic-beta`; when the sender's credential is revoked or invalid, have the control plane fail the turn with a clear error and the agent runner stop that turn's Claude Code process, since Claude Code keeps retrying a rejected call; record usage per user and per turn; start one turn per turn ID | `ANTHROPIC_BASE_URL` pointed at the control plane, `apiKeyHelper` in Claude Code's settings that fetches the current turn's token from the host agent |
 | GitHub | GitHub App registration; each user connects their account; projects from the repos they can reach; clone at spawn; a credential helper for git and `gh` that fetches a short-lived token per command, as the thread's creator or the project's bot; polling for base branch moves and CI; the UI links pushed branches and pull requests | GitHub App, git credential helpers |
 | Users and auth | Accounts, login for the web UI and portals, thread sharing, each user's Anthropic credentials, usage per user | Session login |
 
@@ -213,7 +213,7 @@ Gates: a dev server opens through a portal, then **a week of work off ampcode.co
 | --- | --- | --- |
 | GitHub access through a shared thread | Anyone with a terminal in the husk can use the credential helper to act on GitHub as the thread's creator, on any repo the creator's connection reaches | The helper only serves tokens for the project's repos; the project can act as the bot instead; sharing a thread means trusting its members with this |
 | Turn token used by someone else | Anyone with a terminal in the husk can read the current turn's token and make model calls billed to that turn's sender until the turn ends | The token dies with the turn; the proxy caps tokens per turn; usage shows per turn so misuse is visible |
-| Credential that never becomes valid | Claude Code keeps rerunning `apiKeyHelper` and retrying a rejected call with growing backoff, about 40 s of retries in the spike, and nothing in its stream-json output shows them | The proxy ends the turn with a clear error when the sender's credential is revoked or invalid, instead of letting Claude Code keep retrying |
+| Credential that never becomes valid | Claude Code keeps rerunning `apiKeyHelper` and retrying a rejected call. In the spike it retried at about 1, 1, 2, 4, 10, and 20 s and never gave up; it was still retrying when the spike killed it at 60 s. The retries probably do not show in stream-json: a single 401 retry did not, but the never-valid run used JSON output | The control plane fails the turn with a clear error when the sender's credential is revoked or invalid, and the agent runner stops that turn's Claude Code process |
 | Subscription usage limits | Several husks working at once use up a Max plan's limits much faster than one interactive session | Cap concurrent agents per user; queue the rest |
 | Subscription terms | A subscription covers Claude Code used by its owner; sharing one account across people is not allowed | Each turn runs on the credentials of the person who sent the message, so nobody's subscription answers someone else |
 | GPUs in VM husks | PCI passthrough gives a whole GPU to one VM, so a host with two GPUs serves two GPU husks at a time. Passthrough is untested; [#19](https://github.com/ceceradio/holographic-donkey/issues/19) will try it, and both RTX 3060s on `chocolate` may go to VMs. It is not a priority, and nothing in phases 1 and 2 depends on it. | Request a GPU per thread and queue the rest; look at SR-IOV or vGPU on cards that support it |
