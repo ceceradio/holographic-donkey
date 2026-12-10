@@ -15,17 +15,34 @@ import {
 
 /** The config key that names the husk a VM belongs to. */
 export const HUSK_ID_KEY = "user.hd.husk-id";
-/** The husk user that build-base.sh creates. */
+/** The husk user's UID. husk/build-base.sh creates the user with this UID. */
 export const HUSK_UID = 1500;
 const HUSK_ENV = ["HOME=/home/husk", "USER=husk", "LOGNAME=husk"];
+const BOOT_TIMEOUT_MS = 120_000;
+
+/**
+ * Incus's rule for an instance name: letters, digits, and hyphens, starting
+ * with a letter, up to 63 characters. A name that passes cannot be read as a
+ * flag (`-x`) or as another remote (`remote:name`).
+ */
+const INSTANCE_NAME = /^[A-Za-z][A-Za-z0-9-]{0,62}$/;
+
+/** Throws a JobFailure unless `name` is a valid Incus instance name. */
+export function checkInstanceName(name: string, what: string): string {
+  if (!INSTANCE_NAME.test(name) || name.endsWith("-")) {
+    throw new JobFailure(
+      "internal",
+      `${what} ${JSON.stringify(name)} is not a valid Incus instance name`,
+    );
+  }
+  return name;
+}
 
 export interface IncusDriverOptions {
   /** The Incus project the husks live in. Every API call names it. */
   project: string;
-  /** The `incus` binary. Default `incus`. */
+  /** The `incus` binary. Default `incus`. Tests point it at a stub. */
   incus?: string;
-  /** How long a started VM may take to answer `incus exec`. Default 120 s. */
-  bootTimeoutMs?: number;
 }
 
 /** Incus's status for an instance, mapped to a husk state. */
@@ -53,12 +70,45 @@ export function vmName(huskId: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 40);
+    .slice(0, 40)
+    .replace(/-+$/, "");
   const hash = new Bun.CryptoHasher("sha256")
     .update(huskId)
     .digest("hex")
     .slice(0, 8);
   return slug ? `husk-${slug}-${hash}` : `husk-${hash}`;
+}
+
+type Resource = { limit: number; usage: number };
+
+/** Runs a command to its end and collects its output. */
+async function collect(
+  argv: string[],
+  options: { stdin?: string; timeoutMs?: number } = {},
+): Promise<ExecOutput & { timedOut: boolean }> {
+  const child = Bun.spawn(argv, {
+    stdin: options.stdin === undefined ? "ignore" : "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (options.stdin !== undefined && child.stdin) {
+    child.stdin.write(options.stdin);
+    await child.stdin.end();
+  }
+  let timedOut = false;
+  const timer = options.timeoutMs
+    ? setTimeout(() => {
+        timedOut = true;
+        child.kill();
+      }, options.timeoutMs)
+    : undefined;
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  clearTimeout(timer);
+  return { exitCode, stdout, stderr, timedOut };
 }
 
 /** Drives husk VMs with the `incus` CLI. */
@@ -83,21 +133,17 @@ export class IncusDriver implements HuskDriver {
   /**
    * The project's limits less what its instances use. Incus counts every
    * instance's configured memory, paused and stopped ones too, so this is
-   * what it lets the next spawn have. Unlimited resources fall back to the
-   * host's totals.
+   * what it lets the next spawn have. Without a project limit, CPUs and
+   * memory fall back to the host's totals, and disk to the storage pool of
+   * the default profile's root disk: its real size and free space.
    */
   async capacity(): Promise<Capacity> {
-    type Resource = { limit: number; usage: number };
     const [state, host] = (await Promise.all([
       this.query(`/1.0/projects/${this.options.project}/state`),
       this.query("/1.0/resources"),
     ])) as [
       { resources: { cpu: Resource; memory: Resource; disk: Resource } },
-      {
-        cpu: { total: number };
-        memory: { total: number; used: number };
-        storage?: unknown;
-      },
+      { cpu: { total: number }; memory: { total: number } },
     ];
     const MiB = 1024 * 1024;
     const GiB = 1024 * MiB;
@@ -106,21 +152,29 @@ export class IncusDriver implements HuskDriver {
       const total = Math.floor((r.limit >= 0 ? r.limit : hostTotal) / unit);
       return { total, free: Math.max(0, total - Math.ceil(r.usage / unit)) };
     };
+    let diskGiB: Capacity["diskGiB"];
+    if (disk.limit >= 0) {
+      diskGiB = resource(disk, 0, GiB);
+    } else {
+      const space = await this.poolSpace();
+      diskGiB = {
+        total: Math.floor(space.total / GiB),
+        free: Math.max(0, Math.floor((space.total - space.used) / GiB)),
+      };
+    }
     return {
       cpus: resource(cpu, host.cpu.total, 1),
       memoryMiB: resource(memory, host.memory.total, MiB),
-      // Without a project disk limit there is no total to report.
-      diskGiB: resource(disk, Math.max(disk.usage, 0), GiB),
+      diskGiB,
       gpus: [],
     };
   }
 
   async spawn(huskId: string, template: string, size: HuskSize): Promise<void> {
+    checkInstanceName(template, "the template");
     const name = vmName(huskId);
     await this.run([
       "copy",
-      template,
-      name,
       "--instance-only",
       "-c",
       `${HUSK_ID_KEY}=${huskId}`,
@@ -130,6 +184,9 @@ export class IncusDriver implements HuskDriver {
       `limits.memory=${size.memoryMiB}MiB`,
       "-d",
       `root,size=${size.diskGiB}GiB`,
+      "--",
+      template,
+      name,
     ]).catch((error) => {
       throw /not found/i.test(error.message)
         ? new JobFailure(
@@ -138,23 +195,23 @@ export class IncusDriver implements HuskDriver {
           )
         : error;
     });
-    await this.run(["start", name]);
+    await this.run(["start", "--", name]);
     await this.waitForAgent(name);
   }
 
   async pause(huskId: string): Promise<void> {
-    await this.run(["pause", vmName(huskId)]);
+    await this.run(["pause", "--", vmName(huskId)]);
   }
 
   async wake(huskId: string): Promise<void> {
     const name = vmName(huskId);
     // `incus start` resumes a frozen VM and boots a stopped one.
-    await this.run(["start", name]);
+    await this.run(["start", "--", name]);
     await this.waitForAgent(name);
   }
 
   async remove(huskId: string): Promise<void> {
-    await this.run(["delete", "-f", vmName(huskId)]).catch((error) => {
+    await this.run(["delete", "-f", "--", vmName(huskId)]).catch((error) => {
       if (!/not found/i.test(error.message)) throw error;
     });
   }
@@ -164,38 +221,17 @@ export class IncusDriver implements HuskDriver {
     command: string[],
     options: ExecOptions,
   ): Promise<ExecOutput> {
-    const child = Bun.spawn(
+    const { timedOut, ...output } = await collect(
       [this.incus, ...this.execArgs(vmName(huskId), command, options)],
-      {
-        stdin: options.stdin === undefined ? "ignore" : "pipe",
-        stdout: "pipe",
-        stderr: "pipe",
-      },
+      options,
     );
-    if (options.stdin !== undefined && child.stdin) {
-      child.stdin.write(options.stdin);
-      await child.stdin.end();
-    }
-    let timedOut = false;
-    const timer = options.timeoutMs
-      ? setTimeout(() => {
-          timedOut = true;
-          child.kill();
-        }, options.timeoutMs)
-      : undefined;
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ]);
-    clearTimeout(timer);
     if (timedOut) {
       throw new JobFailure(
         "timeout",
         `${command[0]} ran longer than ${options.timeoutMs} ms`,
       );
     }
-    return { exitCode, stdout, stderr };
+    return output;
   }
 
   open(huskId: string, command: string[], user: HuskUser): HuskProcess {
@@ -210,10 +246,11 @@ export class IncusDriver implements HuskDriver {
    * and drops its husk ID, so the host agent no longer lists it as a husk.
    */
   async saveTemplate(huskId: string, template: string): Promise<void> {
+    checkInstanceName(template, "the template");
     const name = vmName(huskId);
-    await this.run(["stop", name]);
-    await this.run(["move", name, template]);
-    await this.run(["config", "unset", template, HUSK_ID_KEY]);
+    await this.run(["stop", "--", name]);
+    await this.run(["move", "--", name, template]);
+    await this.run(["config", "unset", "--", template, HUSK_ID_KEY]);
   }
 
   private execArgs(
@@ -221,7 +258,7 @@ export class IncusDriver implements HuskDriver {
     command: string[],
     options: Pick<ExecOptions, "user" | "cwd" | "env">,
   ): string[] {
-    const args = ["--project", this.options.project, "exec", name, "-T"];
+    const args = ["--project", this.options.project, "exec", "-T"];
     if (options.user === "husk") {
       args.push("--user", String(HUSK_UID), "--group", String(HUSK_UID));
       for (const env of HUSK_ENV) args.push("--env", env);
@@ -230,39 +267,47 @@ export class IncusDriver implements HuskDriver {
     for (const [key, value] of Object.entries(options.env ?? {})) {
       args.push("--env", `${key}=${value}`);
     }
-    return [...args, "--", ...command];
+    // The first `--` ends incus's flags, the second starts the command.
+    return [...args, "--", name, "--", ...command];
   }
 
   /** `incus start` returns before the guest runs commands; wait for its agent. */
   private async waitForAgent(name: string): Promise<void> {
-    const deadline = Date.now() + (this.options.bootTimeoutMs ?? 120_000);
+    const deadline = Date.now() + BOOT_TIMEOUT_MS;
+    const argv = [
+      this.incus,
+      ...this.execArgs(name, ["true"], { user: "root" }),
+    ];
     while (Date.now() < deadline) {
-      const child = Bun.spawn(
-        [
-          this.incus,
-          "--project",
-          this.options.project,
-          "exec",
-          name,
-          "-T",
-          "--",
-          "true",
-        ],
-        { stdin: "ignore", stdout: "ignore", stderr: "ignore" },
-      );
-      if ((await child.exited) === 0) return;
+      if ((await collect(argv)).exitCode === 0) return;
       await Bun.sleep(200);
     }
     throw new JobFailure(
       "timeout",
-      `VM ${name} did not answer incus exec within ${this.options.bootTimeoutMs ?? 120_000} ms`,
+      `VM ${name} did not answer incus exec within ${BOOT_TIMEOUT_MS} ms`,
     );
+  }
+
+  /** The size and use of the pool that the default profile's root disk is on. */
+  private async poolSpace(): Promise<{ total: number; used: number }> {
+    const profile = (await this.query("/1.0/profiles/default")) as {
+      devices: Record<string, { type?: string; path?: string; pool?: string }>;
+    };
+    const root = Object.values(profile.devices).find(
+      (device) => device.type === "disk" && device.path === "/",
+    );
+    if (!root?.pool) throw new Error("the default profile has no root disk");
+    const resources = (await this.query(
+      `/1.0/storage-pools/${encodeURIComponent(root.pool)}/resources`,
+    )) as { space: { total: number; used: number } };
+    return resources.space;
   }
 
   private async query(path: string): Promise<unknown> {
     const separator = path.includes("?") ? "&" : "?";
     const output = await this.run([
       "query",
+      "--",
       `${path}${separator}project=${encodeURIComponent(this.options.project)}`,
     ]);
     return JSON.parse(output);
@@ -272,19 +317,14 @@ export class IncusDriver implements HuskDriver {
     // `incus query` refuses --project; its paths carry `?project=` instead.
     const project =
       args[0] === "query" ? [] : ["--project", this.options.project];
-    const child = Bun.spawn([this.incus, ...project, ...args], {
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
+    const { exitCode, stdout, stderr } = await collect([
+      this.incus,
+      ...project,
+      ...args,
     ]);
-    if (code !== 0) {
+    if (exitCode !== 0) {
       throw new Error(
-        `incus ${args[0]} failed: ${stderr.trim() || `exit code ${code}`}`,
+        `incus ${args[0]} failed: ${stderr.trim() || `exit code ${exitCode}`}`,
       );
     }
     return stdout;

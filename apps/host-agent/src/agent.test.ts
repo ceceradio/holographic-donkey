@@ -183,9 +183,11 @@ test("a husk goes through spawn, exec, pause, wake, and delete", async () => {
   // The clone used a token the control plane gave for this husk's repo.
   const clone = driver.execs.find((e) => e.command.includes(REPO_DIR));
   expect(clone?.command).toContain(project.repo);
-  expect(clone?.options.env?.HD_CLONE_AUTH).toBe(
-    btoa("x-access-token:ghs_for_husk-1"),
+  // It reaches the clone on stdin, never in the command's arguments.
+  expect(clone?.options.stdin).toBe(
+    `${btoa("x-access-token:ghs_for_husk-1")}\n`,
   );
+  expect(JSON.stringify(clone?.command)).not.toContain("ghs_for_husk-1");
   // The token relay runs in the new husk.
   expect(
     driver.processes.some((p) =>
@@ -509,21 +511,29 @@ test("terminal and portal channels close as not supported, and a reused ID is re
   expect(wire.invalid).toEqual([]);
 });
 
-test("the git credential helper gets a token for the project's repo and is refused for another", async () => {
+test("the git credential helper gets a read token for the project's repo and is refused for another", async () => {
   const dir = mkdtempSync(join(tmpdir(), "relay-"));
   tempDirs.push(dir);
   const socket = join(dir, "relay.sock");
   // The relay bridge runs for real, on this machine, as if in the husk.
   const driver = new FakeDriver({
-    open: (_huskId, command) =>
+    open: (huskId, command) =>
       command.includes(HUSK_FILES.relayBridge)
         ? spawnProcess(["node", join(HUSK_DIR, "relay-bridge.mjs"), socket])
-        : new FakeProcess(_huskId, command),
+        : new FakeProcess(huskId, command),
   });
-  const { cp, wire } = await setup({ driver });
+  const asked: TokenRequest[] = [];
+  const cp = new FakeControlPlane({
+    tokens: (request) => {
+      asked.push(request);
+      return projectTokens(request);
+    },
+  });
+  const { wire } = await setup({ driver, cp });
   await cp.sendJob("chocolate", spawn);
-  for (let i = 0; i < 100 && !(await Bun.file(socket).exists()); i++)
+  for (let i = 0; i < 100 && !(await Bun.file(socket).exists()); i++) {
     await Bun.sleep(20);
+  }
 
   const askGit = async (path: string) => {
     const child = Bun.spawn(
@@ -550,12 +560,59 @@ test("the git credential helper gets a token for the project's repo and is refus
   // The host agent filled in the husk's ID; the helper never sent one.
   expect(allowed.stdout).toContain("password=ghs_for_husk-1\n");
   expect(allowed.stdout).toContain("username=x-access-token\n");
+  // Not started by `git push`, so it asked for read only.
+  expect(asked.at(-1)?.request).toEqual({
+    kind: "github",
+    repo: project.repo,
+    permission: "read",
+  });
 
   const refused = await askGit("someone-else/secrets.git");
   expect(refused.code).toBe(1);
   expect(refused.stdout).toBe("");
   expect(refused.stderr).toContain("not this project's repo");
+
+  // Without a connection the relay answers at once, not after a timeout.
+  wire.drop();
+  await settle();
+  const started = Date.now();
+  const offline = await askGit(`${project.repo}.git`);
+  expect(offline.code).toBe(1);
+  expect(offline.stderr).toContain("not connected");
+  expect(Date.now() - started).toBeLessThan(5000);
   expect(wire.invalid).toEqual([]);
+});
+
+test("the host agent drops a connection after three missed heartbeats", async () => {
+  // FakeControlPlane accepts with this interval but never sends a heartbeat.
+  const cp = new FakeControlPlane({ heartbeatIntervalMs: 100 });
+  const { wire } = await setup({ cp });
+  expect(cp.isConnected("chocolate")).toBe(true);
+  await Bun.sleep(250);
+  // Two intervals of silence: still connected, and sending heartbeats.
+  expect(cp.isConnected("chocolate")).toBe(true);
+  const sent = wire.state.framesFromHost.filter(
+    (f) => typeof f === "string" && f.includes('"heartbeat"'),
+  );
+  expect(sent.length).toBeGreaterThan(0);
+  await Bun.sleep(300);
+  expect(cp.isConnected("chocolate")).toBe(false);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("heartbeats from the control plane keep the connection open", async () => {
+  const cp = new FakeControlPlane({ heartbeatIntervalMs: 100 });
+  const { wire } = await setup({ cp });
+  const timer = setInterval(() => {
+    if (!wire.hostEnd.closed) {
+      wire.hostEnd.onFrame?.(
+        JSON.stringify({ type: "heartbeat", sentAt: new Date().toISOString() }),
+      );
+    }
+  }, 50);
+  await Bun.sleep(600);
+  clearInterval(timer);
+  expect(cp.isConnected("chocolate")).toBe(true);
 });
 
 test("keepConnected reconnects after a drop and the host agent registers again", async () => {

@@ -33,7 +33,10 @@ afterAll(async () => {
   if (enabled) await driver.remove(huskId).catch(() => {});
 });
 
+const asked: TokenRequest[] = [];
+
 function tokens(request: TokenRequest): TokenResponse["response"] {
+  asked.push(request);
   const expiresAt = new Date(Date.now() + 3600_000).toISOString();
   if (request.huskId !== huskId) {
     return { ok: false, error: { code: "unavailable", message: "wrong husk" } };
@@ -134,6 +137,7 @@ test.skipIf(!enabled)(
       const config = await exec(["git", "config", "--list", "--local"]);
       expect(config.stdout.includes(githubToken)).toBe(false);
 
+      asked.length = 0;
       // The git credential helper gets a token through the relay for the
       // project's repo, and is refused for another repo.
       const allowed = await exec([
@@ -144,9 +148,29 @@ test.skipIf(!enabled)(
       expect(allowed.exitCode).toBe(0);
       expect(allowed.stdout.includes("username=x-access-token")).toBe(true);
       expect(allowed.stdout.includes(`password=${githubToken}`)).toBe(true);
-      expect(
-        (await exec(["git", "ls-remote", "origin", "HEAD"])).exitCode,
-      ).toBe(0);
+      // Only a push asks for write. The repo is public, so a fetch needs no
+      // token at all; the `credential fill` above asked for read. The push is
+      // a dry run, so nothing reaches GitHub.
+      const permissions = () =>
+        asked.flatMap((r) =>
+          r.request.kind === "github" ? [r.request.permission] : [],
+        );
+      expect(permissions()).toEqual(["read"]);
+      expect((await exec(["git", "fetch", "--quiet", "origin"])).exitCode).toBe(
+        0,
+      );
+      expect(permissions()).toEqual(["read"]);
+      const push = await exec([
+        "git",
+        "push",
+        "--dry-run",
+        "origin",
+        "HEAD:refs/heads/hd-incus-test-dry-run",
+      ]);
+      expect(push.exitCode).toBe(0);
+      expect(permissions()).toEqual(["read", "write"]);
+      // husk has no sudo.
+      expect((await exec(["sudo", "-n", "true"])).exitCode).not.toBe(0);
       const refused = await exec([
         "sh",
         "-c",

@@ -63,21 +63,23 @@ export async function installHuskFiles(
   ]);
 }
 
-// Clones the repo, or brings a template's clone up to date. The token goes in
-// an HTTP header given with `-c`, which git does not save, so it is gone once
-// the command ends. `credential.helper=` keeps the husk's helper out of it.
+// Clones the repo, or brings a template's clone up to date. The token comes
+// on stdin and goes to git as an HTTP header through GIT_CONFIG_* variables,
+// so it is in no process's arguments, on the host or in the husk, and git
+// does not save it. `credential.helper=` keeps the husk's helper out of it.
 const CLONE_SCRIPT = `set -euo pipefail
 repo=$1 branch=$2 dir=$3
-auth=(-c credential.helper=)
-if [ -n "\${HD_CLONE_AUTH:-}" ]; then
-  auth+=(-c "http.https://github.com/.extraHeader=Authorization: Basic $HD_CLONE_AUTH")
-fi
+IFS= read -r auth || true
+export GIT_CONFIG_COUNT=2
+export GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
+export GIT_CONFIG_KEY_1=http.https://github.com/.extraHeader GIT_CONFIG_VALUE_1=
+if [ -n "$auth" ]; then GIT_CONFIG_VALUE_1="Authorization: Basic $auth"; fi
 if [ -d "$dir/.git" ]; then
   cd "$dir"
-  git "\${auth[@]}" fetch --quiet origin "$branch"
-  git checkout --quiet --force -B "$branch" FETCH_HEAD
+  git fetch --quiet -- origin "$branch"
+  git checkout --quiet --force -B "$branch" FETCH_HEAD --
 else
-  git "\${auth[@]}" clone --quiet --branch "$branch" "https://github.com/$repo.git" "$dir"
+  git clone --quiet --branch="$branch" -- "https://github.com/$repo.git" "$dir"
 fi`;
 
 /**
@@ -90,8 +92,11 @@ export async function cloneRepo(
   project: Pick<Project, "repo" | "baseBranch">,
   token?: string,
 ): Promise<void> {
-  const env: Record<string, string> = {};
-  if (token) env.HD_CLONE_AUTH = btoa(`x-access-token:${token}`);
+  if (project.baseBranch.startsWith("-")) {
+    throw new Error(
+      `the base branch ${project.baseBranch} is not a branch name`,
+    );
+  }
   const output = await driver.exec(
     huskId,
     [
@@ -103,7 +108,11 @@ export async function cloneRepo(
       project.baseBranch,
       REPO_DIR,
     ],
-    { user: "husk", env, timeoutMs: 10 * 60_000 },
+    {
+      user: "husk",
+      stdin: `${token ? btoa(`x-access-token:${token}`) : ""}\n`,
+      timeoutMs: 10 * 60_000,
+    },
   );
   if (output.exitCode !== 0) {
     throw new Error(

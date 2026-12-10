@@ -38,6 +38,8 @@ export async function buildTemplate(
     await installHuskFiles(driver, huskId);
     log(`cloning ${options.project.repo} at ${options.project.baseBranch}`);
     await cloneRepo(driver, huskId, options.project, options.token);
+    // husk has no sudo, so setup runs as root, with husk's home, so it can
+    // install packages. Then husk gets back everything setup wrote there.
     const setup = await driver.exec(
       huskId,
       [
@@ -45,13 +47,26 @@ export async function buildTemplate(
         "-c",
         "if [ -x .agents/setup ]; then ./.agents/setup; else echo 'no .agents/setup'; fi",
       ],
-      { user: "husk", cwd: REPO_DIR, timeoutMs: 30 * 60_000 },
+      {
+        user: "root",
+        cwd: REPO_DIR,
+        env: { HOME: "/home/husk" },
+        timeoutMs: 30 * 60_000,
+      },
     );
     log(setup.stdout.trim());
     if (setup.exitCode !== 0) {
       throw new Error(
         `.agents/setup failed with exit code ${setup.exitCode}: ${setup.stderr.trim()}`,
       );
+    }
+    const chown = await driver.exec(
+      huskId,
+      ["chown", "-R", "husk:husk", "--", "/home/husk", REPO_DIR],
+      { user: "root" },
+    );
+    if (chown.exitCode !== 0) {
+      throw new Error(`chown after setup failed: ${chown.stderr.trim()}`);
     }
     await driver.saveTemplate(huskId, options.template);
   } catch (error) {

@@ -8,11 +8,12 @@ Owned by the **host** track (`track:host`). See [PLAN.md](../../PLAN.md#phase-2-
 
 ```sh
 bun run build                     # dist/host-agent, one binary with the husk scripts inside
-host-agent run --url wss://<control plane>/hosts --host-id chocolate --project ci-vms
+host-agent run --url wss://<control plane>:<HUSK_LISTEN port>/hosts/connect \
+  --host-id chocolate --host-token-file /etc/holographic-donkey/host-token --project ci-vms
 host-agent build-template --base husk-base --template tpl-<project> --repo owner/name --branch main
 ```
 
-`run` keeps job IDs and unacked results in `--state-dir` (default `/var/lib/holographic-donkey`), so a restart never runs a job twice. `build-template` copies the base VM, clones the repo, runs `.agents/setup`, stops the VM, and keeps it as a template that spawn jobs copy. It reads a clone token from `HD_CLONE_TOKEN`. Nothing in the protocol asks a host to build a template yet; #29 adds a job kind for it.
+`run` connects to the control plane's `HUSK_LISTEN` port at `/hosts/connect`, with `Authorization: Bearer <host token>` and no `Origin` header. The host token is the one `hd host add` printed; keep it in a file with mode 600, which `run` checks. `run` refuses a URL that is not `wss://`, and never logs the token. `run` keeps job IDs and unacked results in `--state-dir` (default `/var/lib/holographic-donkey`), so a restart never runs a job twice. `build-template` copies the base VM, clones the repo, runs `.agents/setup` as root with `HOME=/home/husk` (the `husk` user has no sudo), gives `husk` back its home and the repo, stops the VM, and keeps it as a template that spawn jobs copy. It reads a clone token from `HD_CLONE_TOKEN`. Nothing in the protocol asks a host to build a template yet; #29 adds a job kind for it.
 
 Build the base VM with [`husk/build-base.sh`](../../husk/build-base.sh).
 
@@ -23,7 +24,7 @@ Build the base VM with [`husk/build-base.sh`](../../husk/build-base.sh).
 | `agent.ts` | The protocol side: register, capacity, heartbeats, jobs run once per job ID, husk state reports, the token relay, and `agent-events` channels |
 | `connection.ts` | The WebSocket transport, and reconnecting with backoff |
 | `job-store.ts` | Job IDs and results on disk, kept 24 hours after `job.ack` |
-| `incus.ts` | The Incus driver: `incus copy` of a stopped template, waiting for `incus exec`, pause, resume, `delete -f`, and API calls with `?project=` |
+| `incus.ts` | The Incus driver: `incus copy` of a stopped template, waiting for `incus exec`, pause, resume, `delete -f`, and API calls with `?project=`. Every name it passes to `incus` is a checked instance name after `--`. Capacity is the project's limits less its usage; with no project disk limit, disk is the real size and free space of the default profile's root pool. |
 | `husk-files.ts` | Installs the scripts from `husk/` in each new husk, and clones the repo with a throwaway token |
 | `fake-driver.ts` | A driver whose husks live in memory, for tests |
 
@@ -45,4 +46,4 @@ cd apps/host-agent
 HD_INCUS_PROJECT=ci-vms HD_INCUS_TEMPLATE=husk-base HD_TEST_GITHUB_TOKEN=<token> bun run test:incus
 ```
 
-It spawns a husk from the template, runs `exec`, checks the git credential helper and the socket owners, opens an `agent-events` channel to the runner, checks that Claude Code runs as `husk` with no capabilities and that `husk` cannot open the runner socket, pauses and wakes the husk with a tmux process running, and deletes it.
+It spawns a husk from the template, runs `exec`, checks the git credential helper (read for a fetch, write only for a push, refused for another repo), that `husk` has no sudo, and the socket owners, opens an `agent-events` channel to the runner, checks that Claude Code runs as `husk` with no capabilities and that `husk` cannot open the runner socket, pauses and wakes the husk with a tmux process running, and deletes it.

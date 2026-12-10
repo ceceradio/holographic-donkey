@@ -7,15 +7,39 @@
 //   git config --system credential.https://github.com.helper <this file>
 //   git config --system credential.https://github.com.useHttpPath true
 //
-// HD_RELAY_SOCKET overrides the relay socket. HD_GIT_PERMISSION sets the
-// permission to ask for, `read` or `write` (default `write`, so `git push`
-// works; git does not tell a helper whether it fetches or pushes).
+// It asks for a `read` token, and for a `write` token only when a `git push`
+// started it. Git does not tell a helper which command runs, so the helper
+// looks at its parent processes. HD_GIT_PERMISSION forces `read` or `write`.
+// HD_RELAY_SOCKET overrides the relay socket.
 
+import { readFileSync } from "node:fs";
 import { request } from "node:http";
 
 const socket =
   process.env.HD_RELAY_SOCKET ?? "/run/holographic-donkey/relay.sock";
-const permission = process.env.HD_GIT_PERMISSION ?? "write";
+const permission =
+  process.env.HD_GIT_PERMISSION ?? (startedByPush() ? "write" : "read");
+
+/** True when a parent process is `git push`. */
+function startedByPush() {
+  let pid = process.ppid;
+  for (let depth = 0; depth < 8 && pid > 1; depth++) {
+    let argv;
+    let stat;
+    try {
+      argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+      stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    } catch {
+      return false;
+    }
+    if (argv[0]?.split("/").pop() === "git" && argv.includes("push")) {
+      return true;
+    }
+    // The fields after the command name in parentheses: state, then ppid.
+    pid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+  }
+  return false;
+}
 
 function fail(message) {
   process.stderr.write(`git-credential-holographic-donkey: ${message}\n`);

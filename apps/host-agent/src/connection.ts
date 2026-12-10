@@ -1,10 +1,55 @@
+import { readFileSync, statSync } from "node:fs";
 import type { Frame, Transport } from "../../../packages/protocol/src/index.ts";
 import type { HostAgent } from "./agent.ts";
 
-/** Wraps a WebSocket as a Transport. Resolves once it is open. */
-export function openWebSocket(url: string): Promise<Transport> {
+/** The path on the control plane's HUSK_LISTEN port that host agents connect to. */
+export const HOSTS_CONNECT_PATH = "/hosts/connect";
+
+/**
+ * Reads the host token that `hd host add` printed. The file must be readable
+ * by its owner only. Errors never include the token.
+ */
+export function readHostToken(path: string): string {
+  const mode = statSync(path).mode & 0o777;
+  if (mode & 0o077) {
+    throw new Error(
+      `the host token file ${path} has mode ${mode.toString(8)}; set it to 600`,
+    );
+  }
+  const token = readFileSync(path, "utf8").trim();
+  if (!token) throw new Error(`the host token file ${path} is empty`);
+  return token;
+}
+
+export interface WebSocketOptions {
+  /** Sent as `Authorization: Bearer <token>`. */
+  token: string;
+  /** Allows `ws://`. Only tests set it. */
+  allowInsecure?: boolean;
+}
+
+/**
+ * Wraps a WebSocket to the control plane as a Transport, and resolves once it
+ * is open. It refuses a URL that is not `wss://`, so the host token never
+ * travels in clear text.
+ */
+export function openWebSocket(
+  url: string,
+  options: WebSocketOptions,
+): Promise<Transport> {
+  const scheme = URL.canParse(url) ? new URL(url).protocol : "";
+  if (scheme !== "wss:" && !(options.allowInsecure && scheme === "ws:")) {
+    return Promise.reject(
+      new Error(
+        `the control plane URL must start with wss://, not ${scheme || url}`,
+      ),
+    );
+  }
   return new Promise((resolve, reject) => {
-    const socket = new WebSocket(url);
+    // Bun's client sends no Origin header, which the control plane requires.
+    const socket = new WebSocket(url, {
+      headers: { Authorization: `Bearer ${options.token}` },
+    } as unknown as string[]);
     socket.binaryType = "arraybuffer";
     let closed = false;
     const transport: Transport = {

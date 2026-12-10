@@ -530,6 +530,12 @@ export class HostAgent {
         body = unavailable(
           `The token request is not valid: ${request.error.message}`,
         );
+      } else if (!this.accepted) {
+        // Without a connection, answer at once; the helper can try again.
+        status = 503;
+        body = unavailable(
+          "The host agent is not connected to the control plane.",
+        );
       } else {
         // The husk never names itself: the relay runs in one husk, so the
         // host agent fills in its ID.

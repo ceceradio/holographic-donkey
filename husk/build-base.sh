@@ -56,16 +56,15 @@ incus "${project[@]}" exec "$name" -- bash -euo pipefail -c '
   apt-get update -q
   # util-linux has setpriv, which the runner uses to start Claude Code as
   # husk with no capabilities.
-  apt-get install -yq git tmux curl ca-certificates sudo jq unzip util-linux
+  apt-get install -yq git tmux curl ca-certificates jq unzip util-linux
   curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
   apt-get install -yq nodejs
   npm install -g @anthropic-ai/claude-code@2.1.337
   apt-get clean
-  # The husk user (UID 1500) runs the agent, the helpers, and the relay
-  # sockets. It may use sudo, so `.agents/setup` can install packages.
+  # The husk user runs Claude Code and the code it writes, so it gets no
+  # sudo. Keep UID 1500 the same as HUSK_UID in apps/host-agent/src/incus.ts.
+  # build-template runs .agents/setup as root instead.
   useradd --create-home --uid 1500 --user-group --shell /bin/bash husk
-  echo "husk ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/husk
-  chmod 440 /etc/sudoers.d/husk
   install -d -o husk -g husk /workspace
   # The agent runner runs as its own user, hd-runner, and owns its socket and
   # state. Claude Code, the repo, the relay socket, and the terminal belong to husk.
