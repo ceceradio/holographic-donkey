@@ -166,7 +166,7 @@ export interface Harness {
 }
 
 export async function startServer(
-  options: { jobTimeoutMs?: number } = {},
+  options: { jobTimeoutMs?: number; webDistDir?: string } = {},
 ): Promise<Harness> {
   const clock = { t: Date.parse("2026-12-10T12:00:00Z") };
   const now = () => new Date(clock.t);
@@ -181,6 +181,7 @@ export async function startServer(
     huskListen: { hostname: "127.0.0.1", port: 0 },
     trustProxy: false,
     huskTemplate: "husk-template",
+    webDistDir: options.webDistDir,
   };
   const github = new FakeGithub();
   const anthropic = new FakeAnthropic();

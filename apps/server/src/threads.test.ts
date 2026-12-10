@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   AgentEventSchema,
   type ClaudeCodeEvent,
@@ -948,6 +951,24 @@ describe("model proxy", () => {
     const host = await connectHost(h, "host-1", {
       runner: { autoComplete: false },
     });
+    // Browsers watching the thread get the turn's new usage.
+    const ws = new WebSocket(
+      `${h.base.replace("http", "ws")}/api/threads/${threadId}/stream`,
+      {
+        headers: {
+          origin: WEB_ORIGIN,
+          cookie: `__Host-hd_session=${alice.client.session}`,
+        },
+      } as never,
+    );
+    const streamed: {
+      type: string;
+      turn?: { usage: { outputTokens: number } };
+    }[] = [];
+    ws.onmessage = (m) => streamed.push(JSON.parse(String(m.data)));
+    await new Promise((resolve) => {
+      ws.onopen = resolve;
+    });
     const turnId = crypto.randomUUID();
     await bob.client.req("POST", `/api/threads/${threadId}/messages`, {
       turnId,
@@ -978,6 +999,12 @@ describe("model proxy", () => {
     expect(
       (await bob.client.req("GET", "/api/me/usage")).body.total.outputTokens,
     ).toBe(11);
+    await until(() =>
+      streamed.some(
+        (m) => m.type === "turn" && m.turn?.usage.outputTokens === 11,
+      ),
+    );
+    ws.close();
     expect(
       (await alice.client.req("GET", "/api/me/usage")).body.total.outputTokens,
     ).toBe(0);
@@ -1018,5 +1045,41 @@ describe("model proxy", () => {
     expect((await turns(alice, threadId))[0].reason).toContain(
       "Anthropic rejected the sender's credential",
     );
+  });
+});
+
+describe("routing", () => {
+  test("a wrong method gets the same 404 as an unknown path", async () => {
+    const alice = await activeUser(h, "alice");
+    for (const [method, path] of [
+      ["PUT", "/api/threads"],
+      ["DELETE", "/api/session"],
+      ["POST", "/api/no-such-route"],
+    ] as const) {
+      const reply = await alice.client.req(method, path, {});
+      expect([method, path, reply.status, reply.body.error.code]).toEqual([
+        method,
+        path,
+        404,
+        "not-found",
+      ]);
+    }
+  });
+
+  test("a static path cannot leave the web UI's directory, even into a sibling with the same prefix", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "hd-static-"));
+    await Bun.write(join(dir, "dist", "index.html"), "INDEX");
+    await Bun.write(join(dir, "dist", "app.js"), "APP");
+    await Bun.write(join(dir, "dist-old", "x"), "SIBLING SECRET");
+    await Bun.write(join(dir, "outside"), "OUTSIDE");
+    await h.close();
+    h = await startServer({ webDistDir: join(dir, "dist") });
+    const get = async (path: string) =>
+      (await fetch(`${h.base}${path}`)).text();
+    expect(await get("/app.js")).toBe("APP");
+    expect(await get("/threads/123")).toBe("INDEX");
+    expect(await get("/..%2Fdist-old%2Fx")).toBe("INDEX");
+    expect(await get("/..%2Foutside")).toBe("INDEX");
+    await rm(dir, { recursive: true });
   });
 });
