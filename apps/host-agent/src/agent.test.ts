@@ -1,5 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -19,7 +26,7 @@ import { HostAgent, NOT_SUPPORTED_REASON } from "./agent.ts";
 import { keepConnected } from "./connection.ts";
 import { spawnProcess } from "./driver.ts";
 import { FakeDriver, FakeProcess } from "./fake-driver.ts";
-import { HUSK_FILES, REPO_DIR } from "./husk-files.ts";
+import { cloneRepo, HUSK_FILES, REPO_DIR } from "./husk-files.ts";
 import { JobStore } from "./job-store.ts";
 
 const HUSK_DIR = join(import.meta.dir, "../../../husk");
@@ -261,6 +268,64 @@ test("a failed spawn reports the husk as failed with a reason", async () => {
   expect(failed?.state).toBe("failed");
   expect(failed?.reason).toContain("repository not found");
   expect(wire.invalid).toEqual([]);
+});
+
+test("a base branch that looks like a git option fails the spawn before any clone", async () => {
+  const driver = new FakeDriver();
+  const { cp, wire } = await setup({ driver });
+  const result = await cp.sendJob("chocolate", {
+    ...spawn,
+    project: { ...project, baseBranch: "--upload-pack=x" },
+  });
+  expect(result.ok).toBe(false);
+  expect(cp.stateReports.at(-1)?.state).toBe("failed");
+  expect(driver.execs.some((e) => e.command.includes(REPO_DIR))).toBe(false);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("the clone script puts -- before the repo and ref in git clone and git fetch", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "clone-"));
+  tempDirs.push(dir);
+  // A stub git that logs its arguments, one call per line.
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  const log = join(dir, "git.log");
+  writeFileSync(join(bin, "git"), `#!/bin/sh\necho "$*" >> '${log}'\n`);
+  chmodSync(join(bin, "git"), 0o755);
+  const repoDir = join(dir, "repo");
+  // Run the clone script on this machine, in a scratch directory.
+  const driver = new FakeDriver({
+    exec: async (_husk, command, options) => {
+      const argv = command.map((arg) => (arg === REPO_DIR ? repoDir : arg));
+      const child = Bun.spawn(argv, {
+        stdin: new TextEncoder().encode(options.stdin ?? ""),
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      return { exitCode, stdout, stderr };
+    },
+  });
+  const target = { repo: project.repo, baseBranch: "main" };
+
+  await cloneRepo(driver, "husk-1", target, "ghs_x");
+  expect(readFileSync(log, "utf8").trim()).toBe(
+    `clone --quiet --branch=main -- https://github.com/${project.repo}.git ${repoDir}`,
+  );
+
+  // A template already has a clone, so the script fetches instead.
+  mkdirSync(join(repoDir, ".git"), { recursive: true });
+  writeFileSync(log, "");
+  await cloneRepo(driver, "husk-1", target, "ghs_x");
+  expect(readFileSync(log, "utf8").trim().split("\n")).toEqual([
+    "fetch --quiet -- origin main",
+    "checkout --quiet --force -B main FETCH_HEAD --",
+  ]);
 });
 
 test("a retried job ID runs once, and a dropped connection mid-job loses nothing", async () => {

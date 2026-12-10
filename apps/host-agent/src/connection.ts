@@ -49,7 +49,7 @@ export function openWebSocket(
     // Bun's client sends no Origin header, which the control plane requires.
     const socket = new WebSocket(url, {
       headers: { Authorization: `Bearer ${options.token}` },
-    } as unknown as string[]);
+    });
     socket.binaryType = "arraybuffer";
     let closed = false;
     const transport: Transport = {
