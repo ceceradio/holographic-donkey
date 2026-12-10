@@ -1,6 +1,7 @@
 # Starts the agent runner in a husk (issue #25's in-husk interface). The host
 # agent connects to its socket; it does not start the runner.
-# Set HD_MODEL_PROXY_URL in /etc/holographic-donkey/agent-runner.env.
+# Set HD_MODEL_PROXY_URL in /etc/holographic-donkey/agent-runner.env to the
+# model proxy on the control plane's HUSK_LISTEN port, not the web origin.
 [Unit]
 Description=Holographic Donkey agent runner
 After=network-online.target

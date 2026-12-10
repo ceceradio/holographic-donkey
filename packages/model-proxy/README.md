@@ -11,7 +11,7 @@ import { createModelProxy } from "@holographic-donkey/model-proxy";
 
 const modelProxy = createModelProxy({
   store, // your ModelProxyStore
-  basePath: "/model", // husks get ANTHROPIC_BASE_URL=https://<control plane>/model
+  basePath: "/model", // husks get ANTHROPIC_BASE_URL=http://<control plane HUSK_LISTEN address>/model
   onCredentialRejected: (rejection) => {
     // Fail the turn: send turn.stop with { status: "failed", reason: rejection.reason }.
   },

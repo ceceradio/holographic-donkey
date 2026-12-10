@@ -10,7 +10,7 @@ Owned by the **agent** track (`track:agent`). See [PLAN.md](../../PLAN.md#phase-
 
 | Variable | Default |
 | --- | --- |
-| `HD_MODEL_PROXY_URL` | Required. Claude Code's `ANTHROPIC_BASE_URL`. |
+| `HD_MODEL_PROXY_URL` | Required. Claude Code's `ANTHROPIC_BASE_URL`: the model proxy on the control plane's `HUSK_LISTEN` port, such as `http://<control plane>:<HUSK_LISTEN port>/model`, not the web origin. |
 | `HD_AGENT_RUNNER_SOCKET` | `/run/holographic-donkey/agent-runner.sock` |
 | `HD_AGENT_RUNNER_STATE_DIR` | `/var/lib/holographic-donkey/agent-runner` |
 | `HD_CLAUDE_PATH` | `claude` (pin Claude Code 2.1.337) |
