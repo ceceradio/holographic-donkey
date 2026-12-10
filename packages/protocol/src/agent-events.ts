@@ -139,6 +139,12 @@ export type ClaudeCodeEvent = z.infer<typeof ClaudeCodeEventSchema>;
 //
 // - The runner keeps each turn's `turn.ended` until the control plane sends
 //   `turn.ack` for it, and remembers every turn ID for the life of the husk.
+//   It keeps both on the husk's disk, so they survive a husk stop and a
+//   restart of the runner. A turn that was running when the runner's process
+//   ended (a husk stop, a crash) ends as `failed` with the reason
+//   `RUNNER_RESTARTED_REASON` when the runner starts again. A deleted husk
+//   takes this memory with it; the control plane fails any turn on it that
+//   has no outcome itself.
 // - When the `agent-events` channel closes, for any reason, the host agent
 //   closes its local connection to the runner, and the runner stops the
 //   Claude Code process of any running turn and ends that turn as `failed`
@@ -151,10 +157,17 @@ export type ClaudeCodeEvent = z.infer<typeof ClaudeCodeEventSchema>;
 //   for. The runner starts a turn ID it has not seen, and answers a turn ID
 //   that has ended with its `turn.ended` again. A running turn ID starts
 //   nothing.
+// - The control plane stores the first `turn.ended` for each turn ID, acks
+//   every copy, and forwards only the first to browsers, so a browser never
+//   sees the same `turn.ended` twice.
 
 /** The `failed` reason for a turn whose `agent-events` channel closed. */
 export const AGENT_EVENTS_CLOSED_REASON =
   "The connection to the husk dropped while the turn was running.";
+
+/** The `failed` reason for a turn that was running when the runner's process ended. */
+export const RUNNER_RESTARTED_REASON =
+  "The husk stopped or the agent runner restarted while the turn was running.";
 
 /** Starts a turn, unless the runner has already seen `turnId`. */
 export const TurnStartSchema = z.strictObject({

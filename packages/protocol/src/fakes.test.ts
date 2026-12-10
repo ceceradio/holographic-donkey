@@ -475,6 +475,55 @@ describe("turns over an agent-events channel", () => {
     expect(third.received).toEqual([]);
   });
 
+  test("turn.stop ends a running turn with its outcome and ignores other turns", async () => {
+    const { runner, cp } = await setup();
+    const events = openEvents(cp);
+    events.channel.write(encodeLine(start));
+    events.channel.write(
+      encodeLine({ ...start, turnId: "turn-2", senderUserId: "user-bob" }),
+    );
+    await settle();
+    expect([...runner.running].sort()).toEqual(["turn-1", "turn-2"]);
+
+    const failed = { status: "failed", reason: "credential rejected" } as const;
+    events.channel.write(
+      encodeLine({ type: "turn.stop", turnId: "turn-1", outcome: failed }),
+    );
+    events.channel.write(
+      encodeLine({
+        type: "turn.stop",
+        turnId: "turn-2",
+        outcome: { status: "cancelled" },
+      }),
+    );
+    // A stop for an unknown or already ended turn changes nothing.
+    events.channel.write(
+      encodeLine({
+        type: "turn.stop",
+        turnId: "turn-1",
+        outcome: { status: "cancelled" },
+      }),
+    );
+    events.channel.write(
+      encodeLine({
+        type: "turn.stop",
+        turnId: "turn-9",
+        outcome: { status: "cancelled" },
+      }),
+    );
+    await settle();
+
+    expect(runner.running.size).toBe(0);
+    expect(events.received.filter((e) => e.type === "turn.ended")).toEqual([
+      { type: "turn.ended", turnId: "turn-1", outcome: failed },
+      {
+        type: "turn.ended",
+        turnId: "turn-2",
+        outcome: { status: "cancelled" },
+      },
+    ]);
+  });
+
   test("a resent turn.start for a running turn starts nothing", async () => {
     const { runner, cp } = await setup();
     const events = openEvents(cp);
@@ -489,4 +538,22 @@ describe("turns over an agent-events channel", () => {
       "turn.ended",
     ]);
   });
+});
+
+test("LineDecoder joins a line split across frames, including inside a UTF-8 character", () => {
+  const bytes = new TextEncoder().encode('{"text":"café ☕"}\n{"n":2}\n');
+  const e = bytes.indexOf(0xc3); // first byte of the 2-byte "é"
+  const cup = bytes.indexOf(0xe2); // first byte of the 3-byte "☕"
+  const newline = bytes.indexOf(0x0a);
+  const cuts = [3, e + 1, cup + 1, cup + 2, newline + 3, bytes.length - 1];
+  const decoder = new LineDecoder();
+  const lines: string[] = [];
+  let from = 0;
+  for (const to of [...cuts, bytes.length]) {
+    const got = decoder.push(bytes.subarray(from, to));
+    if (to <= newline) expect(got).toEqual([]);
+    lines.push(...got);
+    from = to;
+  }
+  expect(lines).toEqual(['{"text":"café ☕"}', '{"n":2}']);
 });
