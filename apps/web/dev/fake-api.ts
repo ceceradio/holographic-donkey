@@ -213,9 +213,16 @@ function str(body: Body, key: string): string | null {
 
 /**
  * `webOrigin` is the spec's `WEB_ORIGIN`: the only `Origin` that requests
- * which change data, and the stream WebSocket, may have.
+ * which change data, and the stream WebSocket, may have. With
+ * `githubApp: false`, the fake acts as a server with no GitHub App.
  */
-export function createFakeApi({ webOrigin }: { webOrigin: string }) {
+export function createFakeApi({
+  webOrigin,
+  githubApp = true,
+}: {
+  webOrigin: string;
+  githubApp?: boolean;
+}) {
   const users = new Map<string, FakeUser>();
   const sessions = new Map<string, FakeSession>();
   const preLoginCsrf = new Set<string>();
@@ -1202,8 +1209,9 @@ export function createFakeApi({ webOrigin }: { webOrigin: string }) {
   route("GET", "/api/github/connection", active, (c) =>
     json(200, {
       connection: github.get(c.me().user.id) ?? null,
-      installUrl:
-        "https://github.com/apps/holographic-donkey/installations/new",
+      installUrl: githubApp
+        ? "https://github.com/apps/holographic-donkey/installations/new"
+        : null,
     }),
   );
   route("POST", "/api/github/connect", active, (c) => {

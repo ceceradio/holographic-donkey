@@ -11,7 +11,8 @@ import { ErrorText, Field, formatTime, useAction, useLoad } from "../ui.tsx";
 
 type Connection = {
   connection: { login: string; connectedAt: string } | null;
-  installUrl: string;
+  /** Null when the server has no GitHub App. */
+  installUrl: string | null;
 };
 
 /** Settings › GitHub: connect, see, and disconnect the GitHub account. */
@@ -98,13 +99,24 @@ export function GithubPage() {
               </button>
             </>
           )}
-          {isGithubUrl(github.data.installUrl) && (
-            <p className="muted small">
-              A repo must also have the GitHub App installed.{" "}
-              <a href={github.data.installUrl} target="_blank" rel="noreferrer">
-                Install the GitHub App
-              </a>
+          {github.data.installUrl === null ? (
+            <p className="notice">
+              This server has no GitHub App, so agents cannot use GitHub repos.
+              Ask an admin to set one up.
             </p>
+          ) : (
+            isGithubUrl(github.data.installUrl) && (
+              <p className="muted small">
+                A repo must also have the GitHub App installed.{" "}
+                <a
+                  href={github.data.installUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Install the GitHub App
+                </a>
+              </p>
+            )
           )}
         </section>
       )}
@@ -113,8 +125,8 @@ export function GithubPage() {
 }
 
 /** True for a URL on GitHub itself, so the UI never follows another link. */
-export function isGithubUrl(url: string) {
-  return url.startsWith("https://github.com/");
+export function isGithubUrl(url: string | null) {
+  return url?.startsWith("https://github.com/") ?? false;
 }
 
 const DEFAULT_SIZE: HuskSize = { cpus: 2, memoryMiB: 4096, diskGiB: 20 };
