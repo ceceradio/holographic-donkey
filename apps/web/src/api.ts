@@ -1,3 +1,4 @@
+import type { HuskSize } from "@holographic-donkey/protocol";
 import type {
   PublicKeyCredentialCreationOptionsJSON,
   PublicKeyCredentialRequestOptionsJSON,
@@ -20,7 +21,7 @@ export type User = {
 export type Session = { user: User; stage: Stage };
 export type AuthResult = Session & { csrfToken: string };
 
-export type HuskSize = { cpus: number; memoryMiB: number; diskGiB: number };
+export type { HuskSize };
 export type Project = {
   id: string;
   repo: string;
@@ -72,7 +73,7 @@ export type Passkey = {
   id: string;
   name: string;
   createdAt: string;
-  lastUsedAt: string | null;
+  lastUsedAt: string;
 };
 export type SecondFactors = {
   totp: boolean;
@@ -121,7 +122,8 @@ export type StreamFrame =
 export class ApiError extends Error {
   constructor(
     readonly status: number,
-    readonly code: string,
+    /** The spec's error code, or null when the response had no error body. */
+    readonly code: string | null,
     message: string,
     readonly retryAfterSeconds: number | null = null,
   ) {
@@ -252,8 +254,10 @@ function toApiError(response: Response, data: unknown): ApiError {
         : null;
   return new ApiError(
     response.status,
-    typeof error.code === "string" ? error.code : `http-${response.status}`,
-    typeof error.message === "string" ? error.message : response.statusText,
+    typeof error.code === "string" ? error.code : null,
+    typeof error.message === "string"
+      ? error.message
+      : `The server answered ${response.status} ${response.statusText}.`,
     retryAfter,
   );
 }
@@ -307,7 +311,7 @@ export function errorText(error: unknown): string {
         ? "Too many attempts. Wait, then try again."
         : `Too many attempts. Try again in ${error.retryAfterSeconds} seconds.`;
     }
-    return errorTexts[error.code] ?? error.message;
+    return (error.code && errorTexts[error.code]) ?? error.message;
   }
   if (error instanceof Error) return error.message;
   return String(error);

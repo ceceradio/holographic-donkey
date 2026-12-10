@@ -1,3 +1,4 @@
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 
 // Builds the web UI into `dist/`: HTML, hashed JS and CSS files, and no inline
@@ -6,6 +7,7 @@ import { join } from "node:path";
 export const distDir = join(import.meta.dir, "dist");
 
 export async function build(entrypoints: string[] = ["index.html"]) {
+  await rm(distDir, { recursive: true, force: true });
   const result = await Bun.build({
     entrypoints: entrypoints.map((entry) => join(import.meta.dir, entry)),
     outdir: distDir,
@@ -13,6 +15,8 @@ export async function build(entrypoints: string[] = ["index.html"]) {
     publicPath: "/",
     minify: true,
     sourcemap: "linked",
+    // React's production build: smaller, and no development warnings.
+    define: { "process.env.NODE_ENV": JSON.stringify("production") },
     naming: { asset: "[dir]/[name]-[hash].[ext]" },
   });
   if (!result.success) {

@@ -1,5 +1,5 @@
 import { type ReactNode, useCallback, useEffect, useState } from "react";
-import { ApiError, api, type Session, type Stage, type User } from "./api.ts";
+import { ApiError, api, type Session, type User } from "./api.ts";
 import { AccountPage } from "./pages/account.tsx";
 import { AdminPage } from "./pages/admin.tsx";
 import {
@@ -14,7 +14,15 @@ import { ThreadListPage, ThreadPage } from "./pages/threads.tsx";
 import { Link, navigate, useLocation } from "./router.tsx";
 import { ErrorText } from "./ui.tsx";
 
-type SessionResponse = { user: User; stage: Stage };
+/** Decodes one path segment, or null when its percent escapes are broken. */
+function segment(value: string | undefined): string | null {
+  if (!value) return null;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
 
 export function App() {
   // undefined while the first `GET /api/session` runs; null when logged out.
@@ -26,7 +34,7 @@ export function App() {
   /** Reads the session, which also gives the CSRF token and `reauthUntil`. */
   const refresh = useCallback(async () => {
     try {
-      const result = await api.get<SessionResponse>("/api/session");
+      const result = await api.get<Session>("/api/session");
       setSession({ user: result.user, stage: result.stage });
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) setSession(null);
@@ -61,13 +69,13 @@ export function App() {
     navigate("/", true);
   }, [loggedOut]);
 
-  const invite = path.match(/^\/invite\/([^/]+)$/);
+  const invite = segment(path.match(/^\/invite\/([^/]+)$/)?.[1]);
   let page: ReactNode;
   if (loadError) {
     page = <ErrorText error={`The server did not answer: ${loadError}`} />;
   } else if (session === undefined) {
     page = null;
-  } else if (invite?.[1]) {
+  } else if (invite) {
     page = session ? (
       <main className="auth">
         <div className="auth-card panel">
@@ -82,7 +90,7 @@ export function App() {
         </div>
       </main>
     ) : (
-      <InvitePage token={decodeURIComponent(invite[1])} onSession={onSession} />
+      <InvitePage token={invite} onSession={onSession} />
     );
   } else if (session === null) {
     page = <LoginPage onSession={onSession} />;
@@ -130,9 +138,8 @@ function ActivePage({
   user: User;
   onLoggedOut: () => void;
 }) {
-  const thread = path.match(/^\/threads\/([^/]+)$/);
-  if (thread?.[1]) {
-    const id = decodeURIComponent(thread[1]);
+  const id = segment(path.match(/^\/threads\/([^/]+)$/)?.[1]);
+  if (id) {
     return (
       <ThreadPage
         key={id}

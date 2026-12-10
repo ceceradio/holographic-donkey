@@ -85,6 +85,11 @@ export function GithubPage() {
                     const { url } = await api.post<{ url: string }>(
                       "/api/github/connect",
                     );
+                    if (!isGithubUrl(url)) {
+                      throw new Error(
+                        "The server sent a URL that is not on GitHub.",
+                      );
+                    }
                     window.location.assign(url);
                   })
                 }
@@ -93,16 +98,23 @@ export function GithubPage() {
               </button>
             </>
           )}
-          <p className="muted small">
-            A repo must also have the GitHub App installed.{" "}
-            <a href={github.data.installUrl} target="_blank" rel="noreferrer">
-              Install the GitHub App
-            </a>
-          </p>
+          {isGithubUrl(github.data.installUrl) && (
+            <p className="muted small">
+              A repo must also have the GitHub App installed.{" "}
+              <a href={github.data.installUrl} target="_blank" rel="noreferrer">
+                Install the GitHub App
+              </a>
+            </p>
+          )}
         </section>
       )}
     </>
   );
+}
+
+/** True for a URL on GitHub itself, so the UI never follows another link. */
+export function isGithubUrl(url: string) {
+  return url.startsWith("https://github.com/");
 }
 
 const DEFAULT_SIZE: HuskSize = { cpus: 2, memoryMiB: 4096, diskGiB: 20 };

@@ -1,19 +1,19 @@
-import {
-  browserSupportsWebAuthn,
-  startAuthentication,
-} from "@simplewebauthn/browser";
+import { browserSupportsWebAuthn } from "@simplewebauthn/browser";
 import { type FormEvent, type ReactNode, useState } from "react";
 import {
   type AuthResult,
   api,
   type FactorAdded,
-  type PasskeyRequestOptions,
   type Session,
   totpErrorText,
 } from "../api.ts";
 import { navigate } from "../router.tsx";
 import { ErrorText, Field, formatTime, useAction, useLoad } from "../ui.tsx";
-import { RecoveryCodes, SecondFactorSetup } from "./security.tsx";
+import {
+  passkeyAssertion,
+  RecoveryCodes,
+  SecondFactorSetup,
+} from "./security.tsx";
 
 type OnSession = (session: Session) => void;
 
@@ -36,11 +36,9 @@ function AuthCard({
 }
 
 async function passkeyLogin(): Promise<AuthResult> {
-  const { options } = await api.post<{ options: PasskeyRequestOptions }>(
-    "/api/auth/passkey/options",
-  );
-  const response = await startAuthentication({ optionsJSON: options });
-  return api.post<AuthResult>("/api/auth/passkey", { response });
+  return api.post<AuthResult>("/api/auth/passkey", {
+    response: await passkeyAssertion(),
+  });
 }
 
 export function LoginPage({ onSession }: { onSession: OnSession }) {

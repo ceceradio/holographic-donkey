@@ -1,9 +1,9 @@
 import {
   type AgentEvent,
   AgentEventSchema,
+  type Usage as ClaudeUsage,
   type ContentBlock,
   type TurnOutcome,
-  type Usage,
 } from "@holographic-donkey/protocol";
 
 // Turns the agent event stream of one thread into the turns the thread view
@@ -54,7 +54,7 @@ export type Turn = {
   items: TimelineItem[];
   partial: PartialBlock[];
   /** Token counts for this turn, from Claude Code's `result` event. */
-  usage: Usage | null;
+  usage: ClaudeUsage | null;
 };
 
 export type Timeline = {
@@ -228,7 +228,7 @@ function applyResultEvent(
   turnId: string,
   event: Record<string, unknown>,
 ): Timeline {
-  const usage = event.usage as Usage;
+  const usage = event.usage as ClaudeUsage;
   const withUsage = updateTurn(timeline, turnId, (turn) => ({
     ...turn,
     usage,

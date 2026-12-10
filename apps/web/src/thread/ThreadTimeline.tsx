@@ -1,4 +1,6 @@
 import type { ContentBlock } from "@holographic-donkey/protocol";
+import type { Usage } from "../api.ts";
+import { formatTokens } from "../ui.tsx";
 import type {
   PartialBlock,
   Timeline,
@@ -14,13 +16,23 @@ type Props = {
   timeline: Timeline;
   /** The display name for a user ID. */
   userName: (userId: string) => string;
+  /**
+   * The usage the API billed to a turn's sender, from its `Turn`. Without it,
+   * a turn shows the token counts from Claude Code's `result` event.
+   */
+  billed?: (turnId: string) => Usage | undefined;
 };
 
-export function ThreadTimeline({ timeline, userName }: Props) {
+export function ThreadTimeline({ timeline, userName, billed }: Props) {
   return (
     <div className="timeline">
       {timeline.turns.map((turn) => (
-        <TurnView key={turn.turnId} turn={turn} userName={userName} />
+        <TurnView
+          key={turn.turnId}
+          turn={turn}
+          userName={userName}
+          billed={billed}
+        />
       ))}
       {timeline.invalidCount > 0 && (
         <p className="notice" role="status">
@@ -43,9 +55,11 @@ const statusLabel: Record<Turn["status"], string> = {
 function TurnView({
   turn,
   userName,
+  billed,
 }: {
   turn: Turn;
   userName: (userId: string) => string;
+  billed: Props["billed"];
 }) {
   const sender =
     turn.senderUserId === null ? "Unknown sender" : userName(turn.senderUserId);
@@ -60,19 +74,7 @@ function TurnView({
         <span className={`turn-status status-${turn.status}`}>
           {statusLabel[turn.status]}
         </span>
-        {turn.usage && (
-          <span
-            className="turn-usage"
-            title="Tokens for this turn, billed to its sender"
-          >
-            {formatTokens(
-              turn.usage.input_tokens +
-                (turn.usage.cache_creation_input_tokens ?? 0) +
-                (turn.usage.cache_read_input_tokens ?? 0),
-            )}{" "}
-            in · {formatTokens(turn.usage.output_tokens)} out
-          </span>
-        )}
+        <TurnUsage turn={turn} billed={billed?.(turn.turnId)} />
       </header>
       {turn.items.map((item) => (
         <ItemView key={item.key} item={item} />
@@ -86,6 +88,34 @@ function TurnView({
         </p>
       )}
     </article>
+  );
+}
+
+function TurnUsage({ turn, billed }: { turn: Turn; billed?: Usage }) {
+  let input: number;
+  let output: number;
+  let title: string;
+  if (billed) {
+    input =
+      billed.inputTokens +
+      billed.cacheCreationInputTokens +
+      billed.cacheReadInputTokens;
+    output = billed.outputTokens;
+    title = "Tokens billed to this turn's sender";
+  } else if (turn.usage) {
+    input =
+      turn.usage.input_tokens +
+      (turn.usage.cache_creation_input_tokens ?? 0) +
+      (turn.usage.cache_read_input_tokens ?? 0);
+    output = turn.usage.output_tokens;
+    title = "Tokens Claude Code reported for this turn";
+  } else {
+    return null;
+  }
+  return (
+    <span className="turn-usage" title={title}>
+      {formatTokens(input)} in · {formatTokens(output)} out
+    </span>
   );
 }
 
@@ -177,8 +207,4 @@ function toolSummary(input: Record<string, unknown>): string {
 
 function json(value: unknown): string {
   return JSON.stringify(value, null, 2) ?? String(value);
-}
-
-function formatTokens(count: number): string {
-  return count.toLocaleString("en-US");
 }

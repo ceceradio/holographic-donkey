@@ -150,14 +150,36 @@ export function ThreadPage({
       ]),
     [threadId],
   );
-  const stream = useThreadStream(threadId, onSessionEnded);
-  const action = useAction();
-
   if (loaded.error) return <ErrorText error={loaded.error} />;
   if (!loaded.data) return <p className="muted">Loading…</p>;
-  const thread = stream.thread ?? loaded.data[0].thread;
+  // The stream opens only once the thread loaded, so a thread the user cannot
+  // see never opens a socket.
+  return (
+    <ThreadView
+      thread={loaded.data[0].thread}
+      initialTurns={loaded.data[1].turns}
+      me={me}
+      onSessionEnded={onSessionEnded}
+    />
+  );
+}
+
+export function ThreadView({
+  thread: loadedThread,
+  initialTurns,
+  me,
+  onSessionEnded,
+}: {
+  thread: Thread;
+  initialTurns: ApiTurn[];
+  me: User;
+  onSessionEnded: () => void;
+}) {
+  const stream = useThreadStream(loadedThread.id, onSessionEnded);
+  const action = useAction();
+  const thread = stream.thread ?? loadedThread;
   const turns: Record<string, ApiTurn> = {};
-  for (const turn of loaded.data[1].turns) turns[turn.id] = turn;
+  for (const turn of initialTurns) turns[turn.id] = turn;
   Object.assign(turns, stream.turns);
 
   const names = new Map(thread.members.map((m) => [m.id, m.displayName]));
@@ -166,8 +188,11 @@ export function ThreadPage({
       ? `${names.get(id) ?? me.displayName} (you)`
       : (names.get(id) ?? "Former member");
   const shown = new Set(stream.timeline.turns.map((t) => t.turnId));
-  const queued = Object.values(turns).filter(
-    (turn) => turn.status === "queued" && !shown.has(turn.id),
+  // Turns the runner never started: queued, or cancelled while queued.
+  const waiting = Object.values(turns).filter(
+    (turn) =>
+      (turn.status === "queued" || turn.status === "cancelled") &&
+      !shown.has(turn.id),
   );
   const active = thread.activeTurnId ? turns[thread.activeTurnId] : undefined;
 
@@ -189,25 +214,37 @@ export function ThreadPage({
           {stream.closedReason}
         </p>
       )}
-      <ThreadTimeline timeline={stream.timeline} userName={userName} />
-      {queued.map((turn) => (
-        <article key={turn.id} className="turn turn-queued">
+      <ThreadTimeline
+        timeline={stream.timeline}
+        userName={userName}
+        billed={(turnId) => turns[turnId]?.usage}
+      />
+      {waiting.map((turn) => (
+        <article
+          key={turn.id}
+          className={`turn turn-${turn.status}`}
+          data-turn-id={turn.id}
+        >
           <header className="turn-header">
             <span className="turn-sender">{userName(turn.senderUserId)}</span>
-            <span className="turn-status">Queued</span>
-            <button
-              type="button"
-              className="small"
-              disabled={action.busy}
-              onClick={() => action.run(() => cancel(thread.id, turn.id))}
-            >
-              Cancel
-            </button>
+            <span className={`turn-status status-${turn.status}`}>
+              {turn.status === "queued" ? "Queued" : "Cancelled"}
+            </span>
+            {turn.status === "queued" && (
+              <button
+                type="button"
+                className="small"
+                disabled={action.busy}
+                onClick={() => action.run(() => cancel(thread.id, turn.id))}
+              >
+                Cancel
+              </button>
+            )}
           </header>
           <p className="item-prompt">{turn.text}</p>
         </article>
       ))}
-      {stream.timeline.turns.length === 0 && queued.length === 0 && (
+      {stream.timeline.turns.length === 0 && waiting.length === 0 && (
         <p className="muted">No messages yet. Send the first one below.</p>
       )}
       <ErrorText error={action.error} />
@@ -257,9 +294,17 @@ function ReplyBox({ threadId, busy }: { threadId: string; busy: boolean }) {
           { turnId: id, text: message },
         );
       } catch (error) {
-        // The server answered, so this ID is spent. A network error keeps it
-        // for the retry.
-        if (error instanceof ApiError) turnId.current = null;
+        // Only a 4xx other than 429 says the turn did not start. After a
+        // network error, a 5xx, or a 429, the server may have queued it, so
+        // a resend keeps the ID and starts nothing new.
+        if (
+          error instanceof ApiError &&
+          error.status >= 400 &&
+          error.status < 500 &&
+          error.status !== 429
+        ) {
+          turnId.current = null;
+        }
         throw error;
       }
       turnId.current = null;

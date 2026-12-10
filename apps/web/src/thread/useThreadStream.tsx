@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { z } from "zod";
 import type { ApiTurn, StreamFrame, Thread } from "../api.ts";
 import { applyMessage, emptyTimeline, type Timeline } from "./timeline.ts";
 
@@ -12,6 +13,11 @@ export type StreamState = {
   /** Set when the server closed the stream for good. */
   closedReason: string | null;
 };
+
+/** Tries before giving up on a socket that never opens, such as one the server refused. */
+const MAX_FAILED_OPENS = 4;
+const NEVER_OPENED =
+  "The live stream could not connect. Reload the page to try again.";
 
 const closeReasons: Record<number, string> = {
   4401: "Your session ended. Log in again.",
@@ -36,6 +42,7 @@ export function useThreadStream(
     let socket: WebSocket | null = null;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let delay = 1000;
+    let failedOpens = 0;
     let stopped = false;
 
     const connect = () => {
@@ -43,8 +50,11 @@ export function useThreadStream(
       socket = new WebSocket(
         `${scheme}//${location.host}/api/threads/${encodeURIComponent(threadId)}/stream?afterSeq=${lastSeq}`,
       );
+      let opened = false;
       socket.onopen = () => {
+        opened = true;
         delay = 1000;
+        failedOpens = 0;
         setState((s) => ({ ...s, connected: true }));
       };
       socket.onmessage = (message) => {
@@ -74,7 +84,10 @@ export function useThreadStream(
           onSessionEnded();
           return;
         }
-        const reason = closeReasons[event.code];
+        if (!opened) failedOpens++;
+        const reason =
+          closeReasons[event.code] ??
+          (failedOpens >= MAX_FAILED_OPENS ? NEVER_OPENED : undefined);
         if (reason) {
           setState((s) => ({ ...s, closedReason: reason }));
           return;
@@ -104,21 +117,60 @@ function initial(): StreamState {
   };
 }
 
+const UserSchema = z.looseObject({
+  id: z.string(),
+  username: z.string(),
+  displayName: z.string(),
+  isAdmin: z.boolean(),
+});
+const UsageSchema = z.looseObject({
+  inputTokens: z.number(),
+  outputTokens: z.number(),
+  cacheCreationInputTokens: z.number(),
+  cacheReadInputTokens: z.number(),
+});
+const TurnSchema = z.looseObject({
+  id: z.string(),
+  threadId: z.string(),
+  senderUserId: z.string(),
+  text: z.string(),
+  status: z.enum(["queued", "running", "completed", "failed", "cancelled"]),
+  reason: z.string().nullable(),
+  usage: UsageSchema,
+});
+const ThreadSchema = z.looseObject({
+  id: z.string(),
+  projectId: z.string(),
+  repo: z.string(),
+  title: z.string(),
+  creatorUserId: z.string(),
+  members: z.array(UserSchema),
+  husk: z.looseObject({ state: z.string() }).nullable(),
+  activeTurnId: z.string().nullable(),
+});
+
+/**
+ * Checks a frame's shape. The `event` of an `agent-event` frame is checked
+ * later with `AgentEventSchema`. A frame that fails is skipped.
+ */
+const FrameSchema = z.discriminatedUnion("type", [
+  z.looseObject({
+    type: z.literal("agent-event"),
+    seq: z.int(),
+    event: z.unknown(),
+  }),
+  z.looseObject({ type: z.literal("turn"), turn: TurnSchema }),
+  z.looseObject({ type: z.literal("thread"), thread: ThreadSchema }),
+]);
+
 function parseFrame(data: unknown): StreamFrame | null {
   if (typeof data !== "string") return null;
+  let value: unknown;
   try {
-    const frame = JSON.parse(data) as Partial<StreamFrame> | null;
-    if (frame?.type === "agent-event" && typeof frame.seq === "number") {
-      return frame as StreamFrame;
-    }
-    if (frame?.type === "turn" && typeof frame.turn?.id === "string") {
-      return frame as StreamFrame;
-    }
-    if (frame?.type === "thread" && typeof frame.thread?.id === "string") {
-      return frame as StreamFrame;
-    }
+    value = JSON.parse(data);
   } catch {
-    // Not JSON: skip it.
+    return null;
   }
-  return null;
+  const frame = FrameSchema.safeParse(value);
+  return frame.success ? (frame.data as StreamFrame) : null;
 }

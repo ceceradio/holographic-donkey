@@ -232,6 +232,17 @@ export function SecondFactorSetup({
   );
 }
 
+/**
+ * Asks the user's authenticator for a passkey assertion, for login, the
+ * second-factor check, or reauthentication.
+ */
+export async function passkeyAssertion() {
+  const { options } = await api.post<{ options: PasskeyRequestOptions }>(
+    "/api/auth/passkey/options",
+  );
+  return startAuthentication({ optionsJSON: options });
+}
+
 /** Asks for a password, an authenticator code, or a passkey again. */
 export function ReauthDialog({ onDone }: { onDone: (ok: boolean) => void }) {
   const [method, setMethod] = useState<"password" | "totp">("password");
@@ -253,11 +264,7 @@ export function ReauthDialog({ onDone }: { onDone: (ok: boolean) => void }) {
   };
   const passkey = () =>
     action.run(async () => {
-      const { options } = await api.post<{ options: PasskeyRequestOptions }>(
-        "/api/auth/passkey/options",
-      );
-      const response = await startAuthentication({ optionsJSON: options });
-      await api.post("/api/auth/reauth", { passkey: response });
+      await api.post("/api/auth/reauth", { passkey: await passkeyAssertion() });
       onDone(true);
     });
 

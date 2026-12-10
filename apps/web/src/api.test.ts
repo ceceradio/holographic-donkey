@@ -11,7 +11,7 @@ const ORIGIN = "http://localhost";
 
 /** An Api on the fake server, with a cookie jar in place of a browser's. */
 function setup() {
-  const fake = createFakeApi();
+  const fake = createFakeApi({ webOrigin: ORIGIN });
   const jar = new Map<string, string>();
   const sent: { path: string; csrf: string | null }[] = [];
   const api = new Api("", async (path, init) => {
@@ -127,7 +127,7 @@ describe("Api", () => {
 describe("web UI source", () => {
   test("never stores tokens, reads cookies, or renders raw HTML", async () => {
     const forbidden =
-      /localStorage|sessionStorage|document\.cookie|dangerouslySetInnerHTML|innerHTML/;
+      /localStorage|sessionStorage|document\.cookie|dangerouslySetInnerHTML|innerHTML|srcDoc/;
     const glob = new Bun.Glob("**/*.{ts,tsx}");
     const offenders: string[] = [];
     for await (const file of glob.scan(import.meta.dir)) {

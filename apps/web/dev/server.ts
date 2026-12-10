@@ -10,11 +10,14 @@ import {
 // server. Every response has the spec's strict Content-Security-Policy, so a
 // page that needs an inline script or inline style fails here too.
 //
-// Set WEB_ORIGIN to the origin the browser uses when it is not this server's
-// own URL, such as a proxy in front of it.
+// WEB_ORIGIN is the origin the browser uses, as in the spec. It defaults to
+// http://localhost:<PORT>; set it when a proxy is in front of the server.
 
+const port = Number(process.env.PORT ?? 5173);
 await build(["index.html", "dev/events.html"]);
-const fake = createFakeApi();
+const fake = createFakeApi({
+  webOrigin: process.env.WEB_ORIGIN ?? `http://localhost:${port}`,
+});
 
 async function staticFile(pathname: string): Promise<Response | null> {
   if (pathname.includes("..")) return null;
@@ -24,7 +27,7 @@ async function staticFile(pathname: string): Promise<Response | null> {
 }
 
 const server = Bun.serve<StreamData>({
-  port: Number(process.env.PORT ?? 5173),
+  port,
   async fetch(request, server) {
     const { pathname } = new URL(request.url);
     if (pathname.startsWith("/api/")) return fake.handle(request, server);
@@ -32,6 +35,7 @@ const server = Bun.serve<StreamData>({
       fake.expireRecentAuth();
       return new Response(null, { status: 204 });
     }
+    if (pathname === "/dev/github-approve") return fake.approveGithub(request);
     if (pathname === "/dev/events") {
       return (await staticFile("/dev/events.html")) ?? new Response(null);
     }

@@ -211,7 +211,11 @@ function str(body: Body, key: string): string | null {
   return typeof value === "string" ? value : null;
 }
 
-export function createFakeApi() {
+/**
+ * `webOrigin` is the spec's `WEB_ORIGIN`: the only `Origin` that requests
+ * which change data, and the stream WebSocket, may have.
+ */
+export function createFakeApi({ webOrigin }: { webOrigin: string }) {
   const users = new Map<string, FakeUser>();
   const sessions = new Map<string, FakeSession>();
   const preLoginCsrf = new Set<string>();
@@ -458,12 +462,7 @@ export function createFakeApi() {
   }
 
   function originOk(request: Request) {
-    const origin = request.headers.get("Origin");
-    if (origin === null) return false;
-    const allowed = [process.env.WEB_ORIGIN, new URL(request.url).origin];
-    const forwarded = request.headers.get("X-Forwarded-Host");
-    if (forwarded) allowed.push(`https://${forwarded}`);
-    return allowed.includes(origin);
+    return request.headers.get("Origin") === webOrigin;
   }
 
   function limited(key: string) {
@@ -1167,7 +1166,7 @@ export function createFakeApi() {
     "POST",
     "/api/admin/invites",
     active,
-    (c) => {
+    () => {
       const invite: FakeInvite = {
         id: newId("inv"),
         token: randomToken(),
@@ -1177,14 +1176,10 @@ export function createFakeApi() {
         usedByUserId: null,
       };
       invites.set(invite.id, invite);
-      const origin =
-        process.env.WEB_ORIGIN ??
-        c.request.headers.get("Origin") ??
-        c.url.origin;
       return json(201, {
         invite: {
           id: invite.id,
-          url: `${origin}/invite/${invite.token}`,
+          url: `${webOrigin}/invite/${invite.token}`,
           expiresAt: iso(invite.expiresAt),
         },
       });
@@ -1214,10 +1209,10 @@ export function createFakeApi() {
   route("POST", "/api/github/connect", active, (c) => {
     const { session } = c.me();
     session.githubState = randomToken(16);
-    // The real server sends GitHub's authorize page. The fake skips it and
-    // goes straight to the callback, as if the user approved.
+    // A URL shaped like GitHub's authorize page. The dev server answers
+    // `/dev/github-approve` in its place, as if the user approved.
     return json(200, {
-      url: `/api/github/callback?code=fake-code&state=${session.githubState}`,
+      url: `https://github.com/login/oauth/authorize?client_id=fake&state=${session.githubState}`,
     });
   });
   route("GET", "/api/github/callback", active, (c) => {
@@ -1234,7 +1229,7 @@ export function createFakeApi() {
         ...SECURITY_HEADERS,
         Location: ok
           ? "/settings/github?connected=1"
-          : "/settings/github?error=state-invalid",
+          : "/settings/github?error=csrf-invalid",
       },
     });
   });
@@ -1294,6 +1289,22 @@ export function createFakeApi() {
   route("GET", "/api/projects/:id", active, (c) => {
     const project = ownProject(c);
     return project ? json(200, { project }) : notFound();
+  });
+  route("PATCH", "/api/projects/:id", active, (c) => {
+    const project = ownProject(c);
+    if (!project) return notFound();
+    const baseBranch = str(c.body, "baseBranch");
+    if (baseBranch) project.baseBranch = baseBranch;
+    if (c.body.huskSize) {
+      project.huskSize = c.body.huskSize as FakeProject["huskSize"];
+    }
+    if (
+      c.body.githubIdentity === "bot" ||
+      c.body.githubIdentity === "creator"
+    ) {
+      project.githubIdentity = c.body.githubIdentity;
+    }
+    return json(200, { project });
   });
   route("DELETE", "/api/projects/:id", active, (c) => {
     const project = ownProject(c);
@@ -1595,6 +1606,19 @@ export function createFakeApi() {
     /** Ends the recent authentication of every session, to test reauth. */
     expireRecentAuth() {
       for (const session of sessions.values()) session.reauthUntil = 0;
+    },
+    /**
+     * Stands in for GitHub's authorize page: sends the browser to the
+     * callback with its session's `state`, as if the user approved.
+     */
+    approveGithub(request: Request) {
+      const state = sessionFrom(request)?.githubState ?? "none";
+      return new Response(null, {
+        status: 303,
+        headers: {
+          Location: `/api/github/callback?code=fake-code&state=${state}`,
+        },
+      });
     },
   };
 }
