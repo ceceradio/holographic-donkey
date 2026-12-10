@@ -3,3 +3,29 @@
 The React web UI: thread list, live agent output, reply box, sharing, login, connecting GitHub, and creating projects. Later it gains the terminal and portal tabs.
 
 Owned by the **web UI** track (`track:web`). See [PLAN.md](../../PLAN.md#phase-2-core-four-tracks).
+
+## Run it
+
+`bun run dev` in this directory builds the UI and serves it on port 5173 with an in-memory fake of the [browser API spec](https://github.com/ceceradio/holographic-donkey/issues/24#issuecomment-7574320717). The server sends the spec's strict Content-Security-Policy, so an inline script or inline style fails here too. Set `WEB_ORIGIN` when the browser reaches the server through a proxy.
+
+The fake has three accounts, each with the password `periwinkle-notes-2026`:
+
+| Username | Has |
+| --- | --- |
+| `alice` | Admin, an authenticator app and a passkey, GitHub, an Anthropic credential, and the recorded thread shared with Bob |
+| `bob` | An authenticator app and an Anthropic credential, no GitHub |
+| `carol` | No second factor, so login goes to setup |
+
+The fake accepts any 6-digit authenticator code except `000000`, one time in each 30 seconds. `POST /dev/expire-reauth` ends the recent authentication of every session, to try the reauthentication prompt. `/dev/events` replays the recorded agent events without logging in.
+
+`bun run build` writes the production files to `dist/`.
+
+## Layout
+
+| Path | Holds |
+| --- | --- |
+| `src/api.ts` | The API client: the CSRF token in memory, the reauthentication prompt and retry, and error texts |
+| `src/thread/timeline.ts` | Turns agent events, each checked with `AgentEventSchema`, into the turns the thread view shows |
+| `src/thread/useThreadStream.tsx` | The thread stream WebSocket, with reconnects from the last `seq` |
+| `src/pages/` | The screens |
+| `dev/fake-api.ts` | The fake API, for the dev server and the tests |

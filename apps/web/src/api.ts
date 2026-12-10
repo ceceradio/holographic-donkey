@@ -1,0 +1,314 @@
+import type {
+  PublicKeyCredentialCreationOptionsJSON,
+  PublicKeyCredentialRequestOptionsJSON,
+} from "@simplewebauthn/browser";
+
+// Types and a client for the browser ↔ thread server API spec on #24
+// (https://github.com/ceceradio/holographic-donkey/issues/24#issuecomment-7574320717).
+//
+// The client keeps the CSRF token in memory only. It never reads cookies and
+// never puts a token in browser storage: the session lives in the server's
+// HttpOnly `__Host-hd_session` cookie.
+
+export type Stage = "second-factor" | "enroll" | "active";
+export type User = {
+  id: string;
+  username: string;
+  displayName: string;
+  isAdmin: boolean;
+};
+export type Session = { user: User; stage: Stage };
+export type AuthResult = Session & { csrfToken: string };
+
+export type HuskSize = { cpus: number; memoryMiB: number; diskGiB: number };
+export type Project = {
+  id: string;
+  repo: string;
+  baseBranch: string;
+  huskSize: HuskSize;
+  githubIdentity: "creator" | "bot";
+  ownerUserId: string;
+  createdAt: string;
+};
+export type Usage = {
+  inputTokens: number;
+  outputTokens: number;
+  cacheCreationInputTokens: number;
+  cacheReadInputTokens: number;
+};
+export type ApiTurn = {
+  id: string;
+  threadId: string;
+  senderUserId: string;
+  text: string;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  reason: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  endedAt: string | null;
+  usage: Usage;
+};
+export type HuskState =
+  | "pending"
+  | "creating"
+  | "running"
+  | "paused"
+  | "stopped"
+  | "deleted"
+  | "failed";
+export type Thread = {
+  id: string;
+  projectId: string;
+  repo: string;
+  title: string;
+  creatorUserId: string;
+  members: User[];
+  husk: { state: HuskState } | null;
+  activeTurnId: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+export type Passkey = {
+  id: string;
+  name: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+};
+export type SecondFactors = {
+  totp: boolean;
+  passkeys: Passkey[];
+  recoveryCodesLeft: number;
+};
+/** The response to adding a TOTP app or a passkey. */
+export type FactorAdded = {
+  recoveryCodes?: string[];
+  stage: Stage;
+  csrfToken: string;
+};
+export type SessionInfo = {
+  id: string;
+  current: boolean;
+  stage: Stage;
+  createdAt: string;
+  lastUsedAt: string;
+  expiresAt: string;
+  userAgent: string;
+  ip: string;
+};
+export type AnthropicCredential = {
+  kind: "api-key" | "subscription";
+  last4: string;
+  updatedAt: string;
+};
+export type AdminUser = User & { hasSecondFactor: boolean; createdAt: string };
+export type InviteInfo = {
+  id: string;
+  createdAt: string;
+  expiresAt: string;
+  usedAt: string | null;
+  usedByUserId: string | null;
+};
+export type Repo = { repo: string; private: boolean; defaultBranch: string };
+export type PasskeyRequestOptions = PublicKeyCredentialRequestOptionsJSON;
+export type PasskeyCreationOptions = PublicKeyCredentialCreationOptionsJSON;
+
+/** One text frame on the thread stream WebSocket. */
+export type StreamFrame =
+  | { type: "agent-event"; seq: number; event: unknown }
+  | { type: "turn"; turn: ApiTurn }
+  | { type: "thread"; thread: Thread };
+
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly retryAfterSeconds: number | null = null,
+  ) {
+    super(message);
+  }
+}
+
+const CHANGES_DATA = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+export class Api {
+  private csrfToken: string | null = null;
+  /** When the session's recent authentication ends, from the server. */
+  private reauthUntil: number | null = null;
+  private reauthPending: Promise<boolean> | null = null;
+  /**
+   * Asks the user to authenticate again after a 403 `reauth-required`.
+   * Resolves true when they did, so the request is sent once more.
+   */
+  onReauthRequired: (() => Promise<boolean>) | null = null;
+  /** Called on 401 `unauthenticated`, such as when the session expired. */
+  onUnauthenticated: (() => void) | null = null;
+
+  constructor(
+    private readonly base = "",
+    private readonly fetchFn: (
+      url: string,
+      init: RequestInit,
+    ) => Promise<Response> = (url, init) => fetch(url, init),
+  ) {}
+
+  /** Forgets the CSRF token and recent authentication, such as after logout. */
+  forgetSession() {
+    this.csrfToken = null;
+    this.reauthUntil = null;
+  }
+
+  get<T>(path: string) {
+    return this.request<T>("GET", path);
+  }
+  post<T>(path: string, body: unknown = {}) {
+    return this.request<T>("POST", path, body);
+  }
+  put<T>(path: string, body: unknown) {
+    return this.request<T>("PUT", path, body);
+  }
+  patch<T>(path: string, body: unknown) {
+    return this.request<T>("PATCH", path, body);
+  }
+  delete<T = void>(path: string) {
+    return this.request<T>("DELETE", path);
+  }
+
+  async request<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    retried = false,
+  ): Promise<T> {
+    const headers: Record<string, string> = {};
+    if (CHANGES_DATA.has(method)) {
+      // With no session, the server checks the token against the
+      // `__Host-hd_csrf` cookie that `GET /api/auth/csrf` sets.
+      if (this.csrfToken === null) await this.get("/api/auth/csrf");
+      headers["X-CSRF-Token"] = this.csrfToken ?? "";
+    }
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const response = await this.fetchFn(this.base + path, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      credentials: "same-origin",
+    });
+    const data: unknown =
+      response.status === 204 ? null : await response.json().catch(() => null);
+    if (!response.ok) {
+      const error = toApiError(response, data);
+      if (error.code === "reauth-required" && !retried) {
+        if (await this.reauthenticate()) {
+          return this.request<T>(method, path, body, true);
+        }
+      }
+      if (error.code === "unauthenticated") this.onUnauthenticated?.();
+      throw error;
+    }
+    if (isRecord(data) && typeof data.csrfToken === "string") {
+      this.csrfToken = data.csrfToken;
+    }
+    if (isRecord(data) && "reauthUntil" in data) {
+      this.reauthUntil =
+        typeof data.reauthUntil === "string"
+          ? Date.parse(data.reauthUntil)
+          : null;
+    }
+    return data as T;
+  }
+
+  /**
+   * Runs a sensitive action, the ones marked (reauth) in the spec. If the
+   * session has no recent authentication, it asks for it first. The server
+   * still decides: a 403 `reauth-required` asks again and retries once.
+   */
+  async sensitive<T>(action: () => Promise<T>): Promise<T> {
+    const fresh = this.reauthUntil !== null && this.reauthUntil > Date.now();
+    if (!fresh && !(await this.reauthenticate())) {
+      throw new ApiError(403, "reauth-required", "Reauthentication cancelled.");
+    }
+    return action();
+  }
+
+  /** Shares one prompt between requests that need it at the same time. */
+  private reauthenticate(): Promise<boolean> {
+    if (!this.onReauthRequired) return Promise.resolve(false);
+    this.reauthPending ??= this.onReauthRequired().finally(() => {
+      this.reauthPending = null;
+    });
+    return this.reauthPending;
+  }
+}
+
+function toApiError(response: Response, data: unknown): ApiError {
+  const error = isRecord(data) && isRecord(data.error) ? data.error : {};
+  const header = Number(response.headers.get("Retry-After"));
+  const retryAfter =
+    typeof error.retryAfterSeconds === "number"
+      ? error.retryAfterSeconds
+      : Number.isFinite(header) && header > 0
+        ? header
+        : null;
+  return new ApiError(
+    response.status,
+    typeof error.code === "string" ? error.code : `http-${response.status}`,
+    typeof error.message === "string" ? error.message : response.statusText,
+    retryAfter,
+  );
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+/** The client the web UI uses: same origin, the browser's own fetch. */
+export const api = new Api();
+
+const errorTexts: Record<string, string> = {
+  "invalid-credentials": "The username, password, or code is not correct.",
+  "weak-password":
+    "That password is on the list of common passwords. Choose another one.",
+  "username-taken": "That username is taken.",
+  "invite-invalid":
+    "This invite link does not work. It was used, it expired, or an admin deleted it.",
+  "github-not-connected": "Connect GitHub first.",
+  "repo-not-reachable": "The GitHub App cannot reach this repository.",
+  "anthropic-credential-missing":
+    "Add your Anthropic credential in Account settings before you send a message.",
+  "last-second-factor":
+    "You cannot remove your last second factor. Add another one first.",
+  "turn-ended": "This turn already ended.",
+  "project-has-threads": "Delete the threads of this project first.",
+  "reauth-required": "You must confirm your identity to do this.",
+  "user-not-found": "No user has that username.",
+  "not-found": "It does not exist, or you do not have access to it.",
+  forbidden: "You do not have access to this.",
+  "second-factor-required": "Verify your second factor first.",
+  unauthenticated: "Your session ended. Log in again.",
+};
+
+/**
+ * A message for a failed authenticator code. The server rejects a code the
+ * account already used in its time window with the same error as a wrong one.
+ */
+export function totpErrorText(error: unknown): string {
+  if (error instanceof ApiError && error.code === "invalid-credentials") {
+    return "That code is not correct, or it was used already. Each code works one time: wait for the next code in your authenticator app, then try again.";
+  }
+  return errorText(error);
+}
+
+/** A message for the user about a failed request. */
+export function errorText(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.code === "rate-limited") {
+      return error.retryAfterSeconds === null
+        ? "Too many attempts. Wait, then try again."
+        : `Too many attempts. Try again in ${error.retryAfterSeconds} seconds.`;
+    }
+    return errorTexts[error.code] ?? error.message;
+  }
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
