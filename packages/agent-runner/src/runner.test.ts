@@ -665,16 +665,16 @@ test.skipIf(!canDropPrivileges)(
 );
 
 test("a Claude Code that cannot start fails the turn", async () => {
-  // Bun reports a missing executable after spawn, and a missing working
-  // directory from spawn itself.
-  const cases = [
-    { claudePath: join(dir, "missing") },
-    { cwd: join(dir, "gone") },
+  // Bun 1.4.4 reports a missing executable after spawn, through `error` and
+  // `close`. It throws from spawn itself for an argument with a NUL byte.
+  const cases: [Partial<AgentRunnerOptions>, string | null][] = [
+    [{ claudePath: join(dir, "missing") }, null],
+    [{}, "session\0with-nul"],
   ];
-  for (const options of cases) {
+  for (const [options, resumeSessionId] of cases) {
     const runner = makeRunner(options);
     const conn = connectTo(runner);
-    conn.send(start("turn-m"));
+    conn.send(start("turn-m", "hello", resumeSessionId));
     await until(() => conn.ended("turn-m").length === 1);
     await runner.shutdown();
     runners = [];

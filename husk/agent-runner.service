@@ -25,6 +25,16 @@ Group=hd-runner
 AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_SETPCAP
 CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP
 NoNewPrivileges=yes
+# With CAP_SETUID the runner could become uid 0 and write root-owned files,
+# so the file system is read-only for this unit, which includes Claude Code.
+# ProtectSystem=strict does not cover /home and /root; ProtectHome does.
+# Claude Code must write only these: the repo, its home (~/.claude holds the
+# sessions that --resume needs), and /tmp (it fails at start without
+# /tmp/claude-<uid>). /tmp stays shared with the terminal, not private.
+# StateDirectory= is writable on its own.
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/workspace/repo /home/husk /tmp
 StateDirectory=hd-runner
 StateDirectoryMode=0700
 Environment=HD_AGENT_RUNNER_STATE_DIR=/var/lib/hd-runner
