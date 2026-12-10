@@ -3,10 +3,11 @@ import {
   TurnTokenSchema,
   type Usage,
 } from "@holographic-donkey/protocol";
-import type {
-  AnthropicCredential,
-  CredentialRejection,
-  ModelProxyStore,
+import {
+  type AnthropicCredential,
+  type CredentialRejection,
+  type ModelProxyStore,
+  USAGE_FIELDS,
 } from "./store.ts";
 
 /** The beta flag Anthropic needs with a subscription OAuth token (spike #3). */
@@ -43,8 +44,8 @@ const DROPPED_RESPONSE_HEADERS = new Set([
   "set-cookie",
 ]);
 
-/** Only Messages API paths reach Anthropic with a user's credential. */
-const FORWARDED_PATH = /^\/v1\/[A-Za-z0-9_-]+(\/[A-Za-z0-9_-]+)*$/;
+/** Only these calls reach Anthropic with a user's credential, all as POST. */
+const FORWARDED_PATHS = new Set(["/v1/messages", "/v1/messages/count_tokens"]);
 
 /** One line of the proxy's log. It never holds a token or a credential. */
 export interface ProxyLogEntry {
@@ -123,7 +124,7 @@ export function createModelProxy(
       senderUserId: turn.senderUserId,
     };
 
-    if (!FORWARDED_PATH.test(path)) {
+    if (request.method !== "POST" || !FORWARDED_PATHS.has(path)) {
       log({ ...logTurn, status: 404, reason: "path is not forwarded" });
       return notFound();
     }
@@ -140,35 +141,27 @@ export function createModelProxy(
     const target = new URL(upstream);
     target.pathname = path;
     target.search = url.search;
-    const body = ["GET", "HEAD"].includes(request.method)
-      ? undefined
-      : await request.arrayBuffer();
+    const requestBody = await request.arrayBuffer();
 
     let response: Response;
     try {
       response = await doFetch(target, {
         method: request.method,
         headers: upstreamHeaders(request.headers, credential),
-        body,
+        body: requestBody,
         redirect: "manual",
       });
     } catch {
       log({ ...logTurn, status: 502, reason: "upstream unreachable" });
-      return new Response(
-        JSON.stringify({
-          type: "error",
-          error: {
-            type: "api_error",
-            message: "The model proxy could not reach Anthropic.",
-          },
-        }),
-        { status: 502, headers: { "content-type": "application/json" } },
+      return errorResponse(
+        502,
+        "api_error",
+        "The model proxy could not reach Anthropic.",
       );
     }
 
-    if (response.status === 401 || response.status === 403) {
-      // Do not pass Anthropic's body back: the husk needs only the outcome.
-      await response.body?.cancel();
+    if (await isCredentialRejection(response)) {
+      // Anthropic's body is not passed back: the husk needs only the outcome.
       const reason = `Anthropic rejected the sender's credential (HTTP ${response.status}). Update it in settings.`;
       log({ ...logTurn, status: response.status, reason });
       await options.onCredentialRejected({
@@ -179,6 +172,8 @@ export function createModelProxy(
       return authError(reason, response.status);
     }
 
+    // Any other error, such as a 403 for another reason or a 429, goes back
+    // to Claude Code unchanged, so the turn ends with Anthropic's error.
     log({ ...logTurn, status: response.status });
     const headers = new Headers();
     response.headers.forEach((value, name) => {
@@ -188,31 +183,76 @@ export function createModelProxy(
       return new Response(response.body, { status: response.status, headers });
     }
 
-    // Pass the body through as it arrives, and read usage from a copy.
+    // Pass the body through as it arrives, and read usage from a copy. The
+    // usage is recorded when the stream ends, fails, or is cancelled, such as
+    // when `turn.stop` kills Claude Code partway, so input tokens Anthropic
+    // bills are never lost.
     const reader = new UsageReader();
     const decoder = new TextDecoder();
-    const tap = new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
-        controller.enqueue(chunk);
-        reader.push(decoder.decode(chunk, { stream: true }));
+    const upstreamBody = response.body.getReader();
+    let recorded = false;
+    const record = async () => {
+      if (recorded) return;
+      recorded = true;
+      reader.push(decoder.decode());
+      const usage = reader.finish();
+      if (!usage) return;
+      await options.store.recordUsage({
+        ...turn,
+        model: reader.model,
+        usage,
+        at: now().toISOString(),
+      });
+    };
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        let chunk: Awaited<ReturnType<typeof upstreamBody.read>>;
+        try {
+          chunk = await upstreamBody.read();
+        } catch (error) {
+          await record();
+          controller.error(error);
+          return;
+        }
+        if (chunk.done) {
+          await record();
+          controller.close();
+          return;
+        }
+        reader.push(decoder.decode(chunk.value, { stream: true }));
+        controller.enqueue(chunk.value);
       },
-      async flush() {
-        reader.push(decoder.decode());
-        const usage = reader.finish();
-        if (!usage) return;
-        await options.store.recordUsage({
-          ...turn,
-          model: reader.model,
-          usage,
-          at: now().toISOString(),
-        });
+      async cancel(reason) {
+        await record();
+        await upstreamBody.cancel(reason);
       },
     });
-    return new Response(response.body.pipeThrough(tap), {
-      status: response.status,
-      headers,
-    });
+    return new Response(body, { status: response.status, headers });
   };
+}
+
+/**
+ * True for a 401, and for a 403 whose error type says the credential is not
+ * allowed. A 403 for another reason is not about the credential.
+ */
+async function isCredentialRejection(response: Response): Promise<boolean> {
+  if (response.status === 401) {
+    await response.body?.cancel();
+    return true;
+  }
+  if (response.status !== 403) return false;
+  const text = await response.clone().text();
+  let type: unknown;
+  try {
+    type = (JSON.parse(text) as { error?: { type?: unknown } }).error?.type;
+  } catch {
+    return false;
+  }
+  if (type !== "authentication_error" && type !== "permission_error") {
+    return false;
+  }
+  await response.body?.cancel();
+  return true;
 }
 
 type TokenCheck =
@@ -269,36 +309,29 @@ function upstreamHeaders(
   return headers;
 }
 
-/** The same error shape Anthropic sends, so Claude Code reports it as an auth error. */
-function authError(message: string, status = 401): Response {
+/** An error in the shape Anthropic sends, so Claude Code reports it the same way. */
+function errorResponse(
+  status: number,
+  type: string,
+  message: string,
+): Response {
   return new Response(
-    JSON.stringify({
-      type: "error",
-      error: {
-        type: status === 403 ? "permission_error" : "authentication_error",
-        message,
-      },
-    }),
-    { status, headers: { "content-type": "application/json" } },
+    JSON.stringify({ type: "error", error: { type, message } }),
+    {
+      status,
+      headers: { "content-type": "application/json" },
+    },
   );
+}
+
+function authError(message: string, status = 401): Response {
+  const type = status === 403 ? "permission_error" : "authentication_error";
+  return errorResponse(status, type, message);
 }
 
 function notFound(): Response {
-  return new Response(
-    JSON.stringify({
-      type: "error",
-      error: { type: "not_found_error", message: "Not found." },
-    }),
-    { status: 404, headers: { "content-type": "application/json" } },
-  );
+  return errorResponse(404, "not_found_error", "Not found.");
 }
-
-const USAGE_FIELDS = [
-  "input_tokens",
-  "output_tokens",
-  "cache_creation_input_tokens",
-  "cache_read_input_tokens",
-] as const;
 
 /**
  * Reads a Messages API response's usage from its JSON body or its SSE events.

@@ -8,6 +8,11 @@ import { type CredentialRejection, MemoryModelProxyStore } from "./store.ts";
 
 const OAUTH = "sk-ant-oat01-test-subscription-token";
 const API_KEY = "sk-ant-api03-test-api-key";
+/** Each kind of sender, with the credential the proxy must never leak. */
+const SENDERS = [
+  ["user-oauth", OAUTH],
+  ["user-key", API_KEY],
+] as const;
 
 const claims = (
   turnId: string,
@@ -31,23 +36,36 @@ const sse = [
 
 interface UpstreamCall {
   url: string;
+  method: string;
   headers: Headers;
   body: string;
 }
 
+/** How the fake Anthropic answers the next calls. */
+type Upstream =
+  | { kind: "ok" }
+  | { kind: "error"; status: number; type: string }
+  | { kind: "unreachable" }
+  /** Sends `message_start`, then nothing more until the reader cancels. */
+  | { kind: "stalls" };
+
 let store: MemoryModelProxyStore;
 let upstreamCalls: UpstreamCall[];
-let upstreamStatus: number;
+let upstream: Upstream;
 let rejections: CredentialRejection[];
 let logs: ProxyLogEntry[];
 let proxy: (request: Request) => Promise<Response>;
+
+/** The credential the fake Anthropic received, which it echoes in errors. */
+const received = (headers: Headers) =>
+  headers.get("x-api-key") ?? headers.get("authorization") ?? "";
 
 beforeEach(() => {
   store = new MemoryModelProxyStore();
   store.credentials.set("user-oauth", { kind: "oauth", accessToken: OAUTH });
   store.credentials.set("user-key", { kind: "api-key", apiKey: API_KEY });
   upstreamCalls = [];
-  upstreamStatus = 200;
+  upstream = { kind: "ok" };
   rejections = [];
   logs = [];
   proxy = createModelProxy({
@@ -58,24 +76,35 @@ beforeEach(() => {
     },
     log: (entry) => logs.push(entry),
     fetch: (async (input: URL, init: RequestInit) => {
+      const headers = new Headers(init.headers);
       upstreamCalls.push({
         url: String(input),
-        headers: new Headers(init.headers),
+        method: String(init.method),
+        headers,
         body: new TextDecoder().decode(init.body as ArrayBuffer),
       });
-      if (upstreamStatus !== 200) {
+      if (upstream.kind === "unreachable") {
+        throw new Error(`connect failed for ${received(headers)}`);
+      }
+      if (upstream.kind === "error") {
         return new Response(
-          `{"type":"error","error":{"type":"authentication_error","message":"invalid ${OAUTH}"}}`,
-          {
-            status: upstreamStatus,
-          },
+          JSON.stringify({
+            type: "error",
+            error: {
+              type: upstream.type,
+              message: `refused ${received(headers)}`,
+            },
+          }),
+          { status: upstream.status },
         );
       }
       const encoder = new TextEncoder();
+      const stalls = upstream.kind === "stalls";
       const body = new ReadableStream({
         start(controller) {
-          for (const chunk of sse) controller.enqueue(encoder.encode(chunk));
-          controller.close();
+          const chunks = stalls ? sse.slice(0, 1) : sse;
+          for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+          if (!stalls) controller.close();
         },
       });
       return new Response(body, {
@@ -93,7 +122,11 @@ beforeEach(() => {
 /** A call as Claude Code makes it with `apiKeyHelper`: the token as both headers. */
 function call(
   token: string | null,
-  init: { path?: string; headers?: Record<string, string> } = {},
+  init: {
+    path?: string;
+    method?: string;
+    headers?: Record<string, string>;
+  } = {},
 ) {
   const headers: Record<string, string> = {
     "content-type": "application/json",
@@ -104,13 +137,23 @@ function call(
     ...(token ? { "x-api-key": token, authorization: `Bearer ${token}` } : {}),
     ...init.headers,
   };
+  const method = init.method ?? "POST";
   return proxy(
     new Request(`http://cp.lan/model${init.path ?? "/v1/messages?beta=true"}`, {
-      method: "POST",
+      method,
       headers,
-      body: '{"model":"claude-sonnet-5-5","stream":true}',
+      body:
+        method === "GET" || method === "HEAD"
+          ? undefined
+          : '{"model":"claude-sonnet-5-5","stream":true}',
     }),
   );
+}
+
+function liveToken(turnId: string, senderUserId: string): string {
+  const token = generateTurnToken();
+  store.addToken(token, claims(turnId, senderUserId));
+  return token;
 }
 
 test("answers HEAD /api/hello without a token", async () => {
@@ -127,8 +170,7 @@ test("rejects a missing, malformed, unknown, ended, or expired token with 401 an
   store.revoke(ended);
   const expired = generateTurnToken();
   store.addToken(expired, claims("turn-expired", "user-oauth", -1));
-  const live = generateTurnToken();
-  store.addToken(live, claims("turn-live", "user-oauth"));
+  const live = liveToken("turn-live", "user-oauth");
 
   const cases: [string | null, Record<string, string>, string][] = [
     [null, {}, "The request has no turn token."],
@@ -156,8 +198,7 @@ test("rejects a missing, malformed, unknown, ended, or expired token with 401 an
 });
 
 test("forwards with the sender's subscription token and the OAuth beta, never the turn token", async () => {
-  const token = generateTurnToken();
-  store.addToken(token, claims("turn-1", "user-oauth"));
+  const token = liveToken("turn-1", "user-oauth");
   const response = await call(token);
   expect(response.status).toBe(200);
   expect(await response.text()).toBe(sse.join(""));
@@ -183,8 +224,7 @@ test("forwards with the sender's subscription token and the OAuth beta, never th
 });
 
 test("forwards an API key as x-api-key, without the OAuth beta", async () => {
-  const token = generateTurnToken();
-  store.addToken(token, claims("turn-1", "user-key"));
+  const token = liveToken("turn-1", "user-key");
   await (await call(token)).text();
   const [sent] = upstreamCalls;
   expect(sent?.headers.get("x-api-key")).toBe(API_KEY);
@@ -195,10 +235,8 @@ test("forwards an API key as x-api-key, without the OAuth beta", async () => {
 });
 
 test("records each call's usage from the SSE stream against its turn and sender", async () => {
-  const first = generateTurnToken();
-  store.addToken(first, claims("turn-1", "user-oauth"));
-  const second = generateTurnToken();
-  store.addToken(second, claims("turn-2", "user-key"));
+  const first = liveToken("turn-1", "user-oauth");
+  const second = liveToken("turn-2", "user-key");
   await (await call(first)).text();
   await (await call(first)).text();
   await (await call(second)).text();
@@ -225,68 +263,128 @@ test("records each call's usage from the SSE stream against its turn and sender"
   expect(store.totals("senderUserId").get("user-key")?.output_tokens).toBe(105);
 });
 
-test("a rejected sender credential tells the control plane, and the husk never sees the credential", async () => {
-  for (const status of [401, 403]) {
-    upstreamStatus = status;
-    const token = generateTurnToken();
-    store.addToken(token, claims(`turn-${status}`, "user-oauth"));
-    const response = await call(token);
-    expect(response.status).toBe(status);
-    expect(await response.text()).not.toContain(OAUTH);
+test("records the usage seen so far when the husk cancels a stream partway", async () => {
+  upstream = { kind: "stalls" };
+  const token = liveToken("turn-1", "user-oauth");
+  const response = await call(token);
+  const reader = response.body?.getReader();
+  await reader?.read();
+  // As when turn.stop kills Claude Code during the call.
+  await reader?.cancel();
+  expect(store.calls).toHaveLength(1);
+  expect(store.calls[0]).toMatchObject({
+    turnId: "turn-1",
+    senderUserId: "user-oauth",
+    usage: {
+      input_tokens: 2,
+      output_tokens: 1,
+      cache_creation_input_tokens: 18039,
+    },
+  });
+});
+
+for (const [sender, secret] of SENDERS) {
+  test(`${sender}: a rejected credential tells the control plane, and nothing the husk or the turn sees holds it`, async () => {
+    const cases = [
+      { status: 401, type: "authentication_error" },
+      { status: 403, type: "permission_error" },
+    ];
+    for (const { status, type } of cases) {
+      upstream = { kind: "error", status, type };
+      const response = await call(liveToken(`turn-${status}`, sender));
+      expect(response.status).toBe(status);
+      const body = await response.text();
+      expect(body).not.toContain(secret);
+      expect(body).toContain("Anthropic rejected the sender's credential");
+    }
+    expect(rejections).toEqual(
+      cases.map(({ status }) => ({
+        turnId: `turn-${status}`,
+        threadId: "thread-1",
+        senderUserId: sender,
+        status,
+        reason: `Anthropic rejected the sender's credential (HTTP ${status}). Update it in settings.`,
+      })),
+    );
+    expect(JSON.stringify(rejections)).not.toContain(secret);
+    expect(store.calls).toHaveLength(0);
+  });
+
+  test(`${sender}: an unreachable Anthropic gets 502 without the credential`, async () => {
+    upstream = { kind: "unreachable" };
+    const response = await call(liveToken("turn-1", sender));
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({
+      type: "error",
+      error: {
+        type: "api_error",
+        message: "The model proxy could not reach Anthropic.",
+      },
+    });
+    expect(rejections).toHaveLength(0);
+    expect(JSON.stringify(logs)).not.toContain(secret);
+  });
+
+  test(`${sender}: the log never holds a token or a credential`, async () => {
+    const token = liveToken("turn-1", sender);
+    await (await call(token)).text();
+    await call(generateTurnToken());
+    upstream = { kind: "error", status: 401, type: "authentication_error" };
+    await call(token);
+    upstream = { kind: "unreachable" };
+    await call(token);
+    const text = JSON.stringify(logs);
+    expect(logs.map((entry) => entry.status)).toEqual([200, 401, 401, 502]);
+    expect(text).not.toContain("hdt_");
+    expect(text).not.toContain(secret);
+  });
+}
+
+test("a 403 that is not about the credential goes back unchanged and fails nothing", async () => {
+  for (const type of ["rate_limit_error", "invalid_request_error"]) {
+    upstream = { kind: "error", status: 403, type };
+    const response = await call(liveToken(`turn-${type}`, "user-oauth"));
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ error: { type } });
   }
-  expect(rejections).toEqual([
-    {
-      turnId: "turn-401",
-      threadId: "thread-1",
-      senderUserId: "user-oauth",
-      status: 401,
-      reason:
-        "Anthropic rejected the sender's credential (HTTP 401). Update it in settings.",
-    },
-    {
-      turnId: "turn-403",
-      threadId: "thread-1",
-      senderUserId: "user-oauth",
-      status: 403,
-      reason:
-        "Anthropic rejected the sender's credential (HTTP 403). Update it in settings.",
-    },
-  ]);
-  expect(store.calls).toHaveLength(0);
+  expect(rejections).toHaveLength(0);
 });
 
 test("a sender with no credential fails the turn without a call to Anthropic", async () => {
-  const token = generateTurnToken();
-  store.addToken(token, claims("turn-1", "user-none"));
+  const token = liveToken("turn-1", "user-none");
   expect((await call(token)).status).toBe(401);
   expect(upstreamCalls).toHaveLength(0);
   expect(rejections[0]).toMatchObject({ turnId: "turn-1", status: null });
 });
 
-test("forwards only /v1 API paths, and only under the mount path", async () => {
-  const token = generateTurnToken();
-  store.addToken(token, claims("turn-1", "user-oauth"));
-  for (const path of ["/v1/../admin", "/oauth/token", "/v1/messages/%2e%2e"]) {
-    expect((await call(token, { path })).status).toBe(404);
+test("forwards only POST /v1/messages and /v1/messages/count_tokens, under the mount path", async () => {
+  const token = liveToken("turn-1", "user-oauth");
+  const refused: { path: string; method?: string }[] = [
+    { path: "/v1/messages/batches" },
+    { path: "/v1/files" },
+    { path: "/v1/models" },
+    { path: "/v1/messages", method: "GET" },
+    { path: "/v1/messages/count_tokens", method: "PUT" },
+    { path: "/v1/../admin" },
+    { path: "/oauth/token" },
+    { path: "/v1/messages/%2e%2e" },
+  ];
+  for (const init of refused) {
+    expect((await call(token, init)).status).toBe(404);
   }
   const outside = await proxy(
     new Request("http://cp.lan/other/v1/messages", { method: "POST" }),
   );
   expect(outside.status).toBe(404);
   expect(upstreamCalls).toHaveLength(0);
-});
 
-test("the log never holds a token or a credential", async () => {
-  const token = generateTurnToken();
-  store.addToken(token, claims("turn-1", "user-oauth"));
-  await (await call(token)).text();
-  await call(generateTurnToken());
-  upstreamStatus = 401;
-  await call(token);
-  const text = JSON.stringify(logs);
-  expect(logs.map((entry) => entry.status)).toEqual([200, 401, 401]);
-  expect(text).not.toContain("hdt_");
-  expect(text).not.toContain(OAUTH);
+  for (const path of ["/v1/messages?beta=true", "/v1/messages/count_tokens"]) {
+    await (await call(token, { path })).text();
+  }
+  expect(upstreamCalls.map((c) => `${c.method} ${c.url}`)).toEqual([
+    "POST https://api.anthropic.com/v1/messages?beta=true",
+    "POST https://api.anthropic.com/v1/messages/count_tokens",
+  ]);
 });
 
 test("UsageReader reads a JSON body", () => {

@@ -87,7 +87,8 @@ export class MemoryModelProxyStore implements ModelProxyStore {
   }
 }
 
-const usageFields = [
+/** The usage fields the proxy reads and adds up. */
+export const USAGE_FIELDS = [
   "input_tokens",
   "output_tokens",
   "cache_creation_input_tokens",
@@ -97,7 +98,7 @@ const usageFields = [
 /** Adds two usages field by field. A missing field counts as 0. */
 export function addUsage(a: Usage | undefined, b: Usage): Usage {
   const sum: Usage = { input_tokens: 0, output_tokens: 0 };
-  for (const field of usageFields) {
+  for (const field of USAGE_FIELDS) {
     sum[field] = (a?.[field] ?? 0) + (b[field] ?? 0);
   }
   return sum;
