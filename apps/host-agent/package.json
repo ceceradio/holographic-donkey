@@ -2,5 +2,9 @@
   "name": "@holographic-donkey/host-agent",
   "private": true,
   "type": "module",
-  "module": "src/index.ts"
+  "module": "src/index.ts",
+  "scripts": {
+    "build": "bun build --compile src/index.ts --outfile dist/host-agent",
+    "test:incus": "HD_INCUS_TEST=1 bun test src/incus.test.ts"
+  }
 }

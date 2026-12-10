@@ -3,3 +3,12 @@
 Files baked into the husk image, such as the git credential helper that asks the control plane for short-lived GitHub tokens, and the `apiKeyHelper` script that fetches the current turn's model token.
 
 Owned by the **host** track (`track:host`), except the `apiKeyHelper` script, which the **agent** track (`track:agent`) owns.
+
+| File | Does |
+| --- | --- |
+| `build-base.sh` | Builds the stopped base VM: Ubuntu 24.04, git, Node 22, tmux, Claude Code 2.1.337, the `husk` and `hd-runner` users, and the agent runner with its unit |
+| `relay-bridge.mjs` | The token relay endpoint on `/run/holographic-donkey/relay.sock`. The host agent runs it and answers its requests. |
+| `git-credential-holographic-donkey.mjs` | The git credential helper for github.com. It asks the relay for a token for the repo in each command. |
+| `connect.mjs` | Joins stdin and stdout to the agent runner's socket, for one `agent-events` channel |
+
+The host agent's binary carries `relay-bridge.mjs`, `connect.mjs`, and the credential helper, and installs them in `/opt/holographic-donkey` in each new husk, so a husk always runs the scripts that match its host agent.

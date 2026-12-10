@@ -3,3 +3,46 @@
 Runs on each husk host, connects out to the control plane, and drives Incus there: creating, pausing, waking, and deleting husk VMs, cloning the project's repo, and carrying terminal, portal, and agent event streams back. Compiled to one binary with Bun.
 
 Owned by the **host** track (`track:host`). See [PLAN.md](../../PLAN.md#phase-2-core-four-tracks).
+
+## Commands
+
+```sh
+bun run build                     # dist/host-agent, one binary with the husk scripts inside
+host-agent run --url wss://<control plane>/hosts --host-id chocolate --project ci-vms
+host-agent build-template --base husk-base --template tpl-<project> --repo owner/name --branch main
+```
+
+`run` keeps job IDs and unacked results in `--state-dir` (default `/var/lib/holographic-donkey`), so a restart never runs a job twice. `build-template` copies the base VM, clones the repo, runs `.agents/setup`, stops the VM, and keeps it as a template that spawn jobs copy. It reads a clone token from `HD_CLONE_TOKEN`. Nothing in the protocol asks a host to build a template yet; #29 adds a job kind for it.
+
+Build the base VM with [`husk/build-base.sh`](../../husk/build-base.sh).
+
+## Modules
+
+| File | Does |
+| --- | --- |
+| `agent.ts` | The protocol side: register, capacity, heartbeats, jobs run once per job ID, husk state reports, the token relay, and `agent-events` channels |
+| `connection.ts` | The WebSocket transport, and reconnecting with backoff |
+| `job-store.ts` | Job IDs and results on disk, kept 24 hours after `job.ack` |
+| `incus.ts` | The Incus driver: `incus copy` of a stopped template, waiting for `incus exec`, pause, resume, `delete -f`, and API calls with `?project=` |
+| `husk-files.ts` | Installs the scripts from `husk/` in each new husk, and clones the repo with a throwaway token |
+| `fake-driver.ts` | A driver whose husks live in memory, for tests |
+
+## In-husk interface
+
+Agreed on #25:
+
+- The token relay is HTTP on `/run/holographic-donkey/relay.sock`, owned by `husk`, mode 0600. `POST /token` takes the `request` field of `TokenRequestSchema` without a `huskId`, and answers with the `response` field of `TokenResponseSchema`: 200 when `ok`, 403 for `no-active-turn` and `repo-not-allowed`, 503 for `unavailable`, 400 for a bad request. The host agent runs `husk/relay-bridge.mjs` in each running husk as root, so it adds the husk's ID itself.
+- The agent runner listens on `/run/holographic-donkey/agent-runner.sock`, owned by `hd-runner`. The host agent connects to it as root, one connection per `agent-events` channel, and passes bytes through unchanged. It takes the runner's output only as fast as the control plane grants credit.
+- The repo is cloned to `/workspace/repo`, owned by `husk`. `exec` jobs run there as `husk`.
+
+## Tests
+
+`bun test` runs the host agent against `FakeControlPlane` with the fake driver. The real Incus test is opt-in:
+
+```sh
+HD_MODEL_PROXY_URL=http://<control plane>:<HUSK_LISTEN port> husk/build-base.sh husk-base
+cd apps/host-agent
+HD_INCUS_PROJECT=ci-vms HD_INCUS_TEMPLATE=husk-base HD_TEST_GITHUB_TOKEN=<token> bun run test:incus
+```
+
+It spawns a husk from the template, runs `exec`, checks the git credential helper and the socket owners, opens an `agent-events` channel to the runner, pauses and wakes the husk with a tmux process running, and deletes it.
