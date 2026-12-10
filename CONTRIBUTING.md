@@ -24,6 +24,8 @@ A code review agent skill reviews every pull request. The author addresses its f
 
 The skill records approval as a `review/agent` commit status on the pull request's head commit, not as a GitHub review. Agents push as the person who created their thread, and GitHub does not let an account approve its own pull request. A new push moves the head to a commit without the status, so every push needs a new review.
 
+The skill is `pr-review`, in [.agents/skills/pr-review](.agents/skills/pr-review/SKILL.md), so every agent thread on this repo has it. The orchestrator invokes it in a thread on this repo by asking, for example, "Use the pr-review skill on pull request #42", and again after each push. The skill reviews the pull request against the issue it closes, posts one review comment with its findings, and sets `review/agent` to `success` or to `failure` with a one-line reason. It sets the status with the `HD_REVIEW_STATUS_TOKEN` Amp secret, a fine-grained token limited to this repo with only *Commit statuses: write*, because Amp's own GitHub token cannot write statuses. If the secret is missing, the review comment says so.
+
 ## Merge
 
 The orchestrator merges with a squash merge once CI passes and `review/agent` is green. Branch protection on `main` requires both, so nothing merges without them.
