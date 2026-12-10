@@ -1,8 +1,8 @@
-# Self-hosted orbs on the LAN — build plan
+# Holographic Donkey — build plan
 
-Dec 9, 2026 · @cece · [Live doc](https://claude.ai/artifact/WEVAgDoX9qpZooxe16277v)
+Dec 9, 2026 · @cece
 
-We are building an open-source control plane that runs agent threads in orb-style sandboxes on our own LAN, with Claude Code as the agent on a personal Claude subscription. It is a new, standalone project, not part of Atlas. Expect a usable version in about 5 weeks and close to Amp's orb feature set in about 8.
+Holographic Donkey is an open-source control plane that runs agent threads in sandboxes we call husks, our version of Amp's orbs, on our own LAN, with Claude Code as the agent. The web UI and portals are reachable only on the LAN. Several people share threads, and each person's own Anthropic credentials pay for the turns they start. It is a new, standalone project, not part of Atlas.
 
 ## Goal and scope
 
@@ -10,22 +10,24 @@ Amp already runs self-hosted orbs and accepts a Claude subscription. What it sti
 
 **In scope**
 
-- One sandbox ("orb") per thread, created from a prepared snapshot of the repo, running on a host on the LAN
-- Claude Code running headless inside each orb, logged in with a personal subscription token
+- Users connect their GitHub accounts and create projects from the repos they can reach
+- One sandbox (a husk) per thread, created from a prepared snapshot of the project's repo
+- A control plane that runs the web UI and orchestrates, and separate husk hosts that run the husks. One machine can be both, and more hosts join as a cluster.
+- Claude Code running headless inside each husk
+- Several users from the start: threads can be shared, and each turn is billed to the Anthropic credentials of the person whose message started it
 - A web UI to start threads, follow the agent's output, reply, and open a shared terminal
-- Portals: authenticated links to dev servers running inside an orb
+- Portals: authenticated links to dev servers running inside a husk
 - Pause when idle, wake on a new message, without losing running processes
-- The work leaves the orb as a git branch
+- The work leaves the husk as a git branch
 - Read Amp's repo files (`.agents/setup`, `.agents/resume`, `.amp/services.yaml`) as they are, so one repo works in both systems
 
 **Not in scope (for now)**
 
 - Our own agent loop. Claude Code is the agent.
 - Several people sharing one Claude subscription
-- Hosting outside the LAN. Remote access goes through Tailscale.
 - An editor extension
 
-## How orbs run today
+## How Amp's orbs run today
 
 The machines are already ours. Everything that decides what runs on them, and how we reach them, runs on ampcode.com.
 
@@ -49,87 +51,183 @@ Sources: [Orbs overview](https://ampcode.com/manual/orbs), [Self-hosted orbs](ht
 
 ## Architecture
 
-The control plane is the only new software. It runs next to the orb host on the LAN, and the orbs only reach out to Anthropic and the git server.
+The control plane runs the web UI and decides what runs where, but runs no husks itself. Each husk host runs a host agent that connects out to the control plane and drives Incus on that host. One machine can run both, and adding a machine means installing the host agent and pointing it at the control plane.
 
 ```mermaid
 flowchart TB
     browser["Browser<br/>Web UI, terminal, portal links"]
 
-    subgraph cp["Control plane (this project)"]
+    subgraph cp["Control plane"]
         ts["Thread server<br/>API + WebSocket"]
-        q["Job queue<br/>Redis"]
-        px["Reverse proxy<br/>Portals, terminal"]
-        db["Postgres<br/>Threads, secrets"]
+        q["Job queue and scheduler<br/>Redis"]
+        hub["Host hub<br/>Host connections, terminal and portal streams"]
+        db["Postgres<br/>Users, projects, threads, hosts, secrets"]
+        mp["Model proxy<br/>Swaps turn tokens for the sender's key, records usage"]
     end
 
-    subgraph host["Orb host: Incus + ZFS"]
-        a["Orb, thread A (running)<br/>Repo, copied from a snapshot<br/>Claude Code, headless<br/>Services from services.yaml<br/>tmux shared with the terminal"]
-        b["Orb, thread B (paused)<br/>Frozen with incus pause<br/>Memory and processes kept"]
+    subgraph h1["Husk host 1: Incus + ZFS"]
+        ha1["Host agent"]
+        a["Husk, thread A (running)<br/>Incus VM from a snapshot<br/>Claude Code, headless<br/>Services from services.yaml<br/>tmux shared with the terminal"]
+        b["Husk, thread B (paused)<br/>Memory and processes kept"]
     end
 
-    anthropic["Anthropic<br/>Claude subscription"]
-    git["Git server<br/>Forgejo or GitHub"]
+    subgraph h2["Husk host 2: Incus + ZFS, GPUs"]
+        ha2["Host agent"]
+        c["Husk, thread C (running)<br/>GPU passed through"]
+    end
 
-    browser -- "HTTPS; Tailscale when off the LAN" --> cp
-    q -- "spawn, pause, wake" --> host
-    px -- "ports, tmux, agent events" --> host
-    host --> anthropic
-    host --> git
+    anthropic["Anthropic"]
+    git["GitHub"]
+
+    browser -- "HTTPS" --> cp
+    ha1 -- "outbound WebSocket" --> hub
+    ha2 -- "outbound WebSocket" --> hub
+    ha1 --> a
+    ha1 --> b
+    ha2 --> c
+    a --> mp
+    a --> git
+    c --> mp
+    mp --> anthropic
+    c --> git
 ```
 
-A message from the browser goes to the thread server, which wakes the orb if needed and passes the message to Claude Code inside it. The agent's events stream back the same way. The reverse proxy carries the terminal and portal traffic straight to the orb.
+A message from the browser goes to the thread server. If the thread has no husk, the scheduler picks a host that has room and the resources the thread asks for, such as a GPU, and sends that host's agent a job over its connection. The host agent creates or wakes the husk and passes the message to Claude Code inside it. The agent's events, the terminal, and portal traffic all travel back over the same outbound connection, so the control plane never needs to reach a host directly and hosts can sit behind NAT.
 
-## Components and effort
+No Anthropic key ever enters a husk. When a message starts a turn, the control plane mints a turn token that names the turn and its sender. Claude Code in the husk gets that token through its `apiKeyHelper` script, which asks the host agent for the current one, and sends every model call in the turn to the control plane's model proxy with it. The proxy forwards each call with the sender's key or subscription, records the usage against them, and rejects the token once the turn ends. The turn ID doubles as an idempotency key: a message sent twice or a retried wake job starts one turn, not two.
 
-The total is about 25–40 working days for one developer. The thread server and web UI are the largest piece; everything on the orb host reuses tools that already exist.
+GitHub works like Amp's. The control plane is registered as a GitHub App, each user connects their GitHub account through it, and a project is one of the repos their connection can reach. No long-lived GitHub token enters a husk either. The clone at spawn uses a token that is thrown away afterwards. After that, git and `gh` in the husk use a credential helper that asks the control plane for a short-lived token each time they contact GitHub. Two identities apply on a shared thread: GitHub actions run as the thread's creator, or as the app's bot account if the project chooses it, while model calls are billed to whoever sent the message that started the turn. Because the control plane is LAN only, GitHub cannot send it webhooks, so it polls for base branch moves and CI results.
 
-| Component | What we build | Built on | Effort (days) |
-| --- | --- | --- | --- |
-| Thread server | Threads, messages and orb records in Postgres; a job queue that spawns, pauses and wakes orbs; WebSocket stream to the browser | Node/TypeScript or Go, Postgres, Redis | 5–8 |
-| Web UI | Thread list, live agent output, reply box, terminal and portal tabs | React + xterm.js | 5–7 |
-| Orb host driver | Create a container from a snapshot, start, pause, resume, delete, run a command in it | Incus or LXD, ZFS or btrfs for instant copies | 2–4 |
-| Agent runner | Start Claude Code in the orb, send it messages, stream its events back, resume after a wake | `claude -p --input-format stream-json --output-format stream-json`, `--resume <session>` | 2–4 |
-| Setup snapshots | Run `.agents/setup` in a base container, snapshot it, rebuild when the base branch moves | Incus snapshots | 2–3 |
-| Pause and wake | Idle timers, freeze and unfreeze, run `.agents/resume` after a wake | `incus pause` keeps memory and processes | 1–2 |
-| Terminal | Browser terminal on a tmux session the agent also uses | xterm.js over WebSocket to `incus exec <orb> -- tmux attach` | 2–3 |
-| Portals | `<thread>-<port>.orbs.<domain>` links to ports inside an orb, behind login | Caddy or NGINX, wildcard DNS from dnsmasq or Pi-hole | 2–3 |
-| Services | Read `.amp/services.yaml`, run each entry as a systemd unit, report health | systemd in the orb | 1–2 |
-| Secrets | Store encrypted, write `~/.env` at spawn, keep them out of snapshots | Postgres + a key on the host | 1 |
-| Git out | Agent pushes a branch; the UI links it | Forgejo/Gitea on the LAN, or GitHub | 1 |
-| Auth | Login for the web UI and portals | One user to start; Tailscale identity or a simple session login | 1–2 |
+## Components
 
-## Milestones
+The thread server and web UI are the largest pieces. The host agent is new work, but what it drives on each host is Incus, which already exists.
 
-The project is usable after the Threads phase; the last two phases bring it to Amp's orb feature set.
+| Component | What we build | Built on |
+| --- | --- | --- |
+| Thread server | Threads, messages and husk records in Postgres; a job queue that spawns, pauses and wakes husks; WebSocket stream to the browser | TypeScript, Postgres, Redis |
+| Web UI | Thread list, live agent output, reply box, terminal and portal tabs | React + xterm.js |
+| Host agent | Runs on each husk host and connects out to the control plane; reports capacity and GPUs; creates VMs from snapshots, starts, pauses, resumes, deletes, runs commands; carries terminal and portal streams back; reconnects after drops | TypeScript compiled to one binary with Bun, Incus VMs, ZFS or btrfs for instant copies |
+| Scheduler | Picks a host for each new husk by free memory, CPU and GPU; keeps a woken husk on the host that has it | Part of the thread server |
+| Agent runner | Start Claude Code in the husk, send it messages, stream its events back, resume after a wake | `claude -p --input-format stream-json --output-format stream-json`, `--resume <session>` |
+| Setup snapshots | Run `.agents/setup` in a base VM, snapshot it, rebuild when the base branch moves; each host builds or fetches its own copy | Incus snapshots |
+| Pause and wake | Idle timers, freeze and unfreeze, run `.agents/resume` after a wake | `incus pause` keeps memory and processes |
+| Terminal | Browser terminal on a tmux session the agent also uses | xterm.js over WebSocket, through the host agent to `incus exec <husk> -- tmux attach` |
+| Portals | `<thread>-<port>.husks.<domain>` links to ports inside a husk, behind login; traffic goes through the host agent | Caddy or NGINX in front of the host hub, wildcard DNS from dnsmasq or Pi-hole |
+| Services | Read `.amp/services.yaml`, run each entry as a systemd unit, report health | systemd in the husk |
+| Secrets | Store encrypted, write `~/.env` at spawn, keep them out of snapshots | Postgres + a key on the control plane |
+| Model proxy | Mint one token per turn, naming the turn and its sender; accept it for every call in that turn, including retries, and reject it once the turn ends; forward each call with the sender's key; record usage per user and per turn; start one turn per turn ID | `ANTHROPIC_BASE_URL` pointed at the control plane, `apiKeyHelper` in Claude Code's settings that fetches the current turn's token from the host agent |
+| GitHub | GitHub App registration; each user connects their account; projects from the repos they can reach; clone at spawn; a credential helper for git and `gh` that fetches a short-lived token per command, as the thread's creator or the project's bot; polling for base branch moves and CI; the UI links pushed branches and pull requests | GitHub App, git credential helpers |
+| Users and auth | Accounts, login for the web UI and portals, thread sharing, each user's Anthropic credentials, usage per user | Session login |
 
-| Phase | When | Work | Gate that ends it |
-| --- | --- | --- | --- |
-| Spike | Week 1 | One orb by hand; Incus copy of a snapshot; Claude Code headless; stream-json round trip | Agent finishes a task in an orb |
-| Threads | Weeks 2–5 | Thread server + queue; web UI with live output; agent runner with resume; git branch out, login | **Used for a real task from the web UI** |
-| Inside the orb | Weeks 6–7 | Browser terminal; portals with wildcard DNS; services.yaml units; secrets into `~/.env` | Dev server opens through a portal |
-| Lifecycle | Week 8 | Setup snapshots; pause and wake; idle stop and cleanup; cap on concurrent agents | A week of work off ampcode.com |
+## Build order
 
-The spike answers the riskiest question first: whether Claude Code runs reliably headless inside an Incus container on a subscription token. Amp keeps running the current orbs until the last gate passes.
+Agent threads do the building, run by an orchestrator agent, so the order is set to let as many threads work at once as possible. Repo tooling and the shared contracts come before any parallel building. After that, each track is one thread that owns its own directory and tests against fakes of the other tracks, so the tracks meet only at the gates. The project is usable after phase 2; phase 3 brings it to the feature set of Amp's orbs.
 
-## Risks and open questions
+```mermaid
+flowchart LR
+    s1["Spike: Incus"] --> c["Contracts and specs"]
+    s3["Repo tooling and CI"] --> c
+    s2["Spike: Claude Code"] --> c
+    c --> cp["Control plane"]
+    c --> ho["Host"]
+    c --> ag["Agent"]
+    c --> ui["Web UI"]
+    cp --> g2["Gate: real task<br/>from the web UI"]
+    ho --> g2
+    ag --> g2
+    ui --> g2
+    g2 --> t["Terminal"]
+    g2 --> p["Portals"]
+    g2 --> sv["Services"]
+    g2 --> se["Secrets"]
+    g2 --> lc["Lifecycle"]
+    t --> g3["Gate: a week of work<br/>off ampcode.com"]
+    p --> g3
+    sv --> g3
+    se --> g3
+    lc --> g3
+```
+
+### Phase 0: Spike and tooling, three tracks
+
+| Track | Work | Gate |
+| --- | --- | --- |
+| Incus | Create an Incus VM by hand, copy it from a snapshot, run a command in it, pause and resume it with processes intact | A copied VM boots and resumes with its processes running |
+| Claude Code | Run Claude Code headless with stream-json in and out; `--resume` a session; point `ANTHROPIC_BASE_URL` at a stub proxy and check that `apiKeyHelper` reruns after the proxy rejects a token | A multi-turn task finishes, with a token switch between turns |
+| Repo tooling | Bun workspace with one directory per track; TypeScript in strict mode; Biome for linting and formatting; `bun test` for tests; GitHub Actions running lint, typecheck and tests on every pull request, required before merging; `.agents/setup` so agent threads start with dependencies installed; an `AGENTS.md` with the commands every thread runs before it finishes | A pull request with a lint error fails CI, and a fresh agent thread runs every check without setup |
+
+The Claude Code and tooling tracks need no Incus host. The two spike tracks answer the riskiest question: whether Claude Code runs reliably headless inside an Incus VM.
+
+### Phase 1: Contracts and specs, one thread
+
+| Contract | Defines |
+| --- | --- |
+| Projects and identities | The project record (repo, base branch, husk size, GitHub identity: thread creator or bot) and how the credential helper and `apiKeyHelper` ask the control plane for tokens |
+| Host protocol | Messages between the control plane and a host agent: register, capacity and GPUs, spawn, pause, wake, delete, exec, and stream channels for the terminal, portals and agent events. Pause, wake and streams are in it from the start, even though they are built later. |
+| Agent event schema | How one turn's events reach the browser: Claude Code's stream-json wrapped with the turn ID and sender; how a turn starts and ends; how a turn's token is minted and fetched |
+
+All three live in one shared package, with types and a fake of each side. After this phase, only the orchestrator changes them, and every track updates in the same change.
+
+The same thread writes a spec for each phase 2 track in `docs/specs/`. A spec says what the track owns, which contract it implements, what it must not touch, and the tests that show it is done. Each phase 2 thread starts from its spec, so the orchestrator hands out a link instead of re-explaining the plan.
+
+### Rules for every track
+
+- Each track works in its own directory and opens pull requests to `main`. CI must pass before merging.
+- Each pull request adds or updates tests for the behavior it changes. Tests that need a real Incus host run in a separate CI job on a self-hosted runner on the LAN, so the main checks stay fast.
+- A change that needs a contract change goes to the orchestrator; a track never edits the shared package on its own.
+- Phase 3 specs are written at the end of phase 2, once the core has settled.
+
+### Phase 2: Core, four tracks
+
+| Track | Builds | Tests against |
+| --- | --- | --- |
+| Control plane | Thread server, Postgres schema with users and projects from the start, queue, scheduler, host hub, GitHub App connections and token minting | A fake host agent, a test GitHub App on a scratch repo |
+| Host | Host agent, Incus VM driver, clone at spawn, git credential helper, setup snapshots, pause and wake | A fake control plane and a real Incus host |
+| Agent | Agent runner around Claude Code, model proxy with per-turn tokens | Claude Code on any machine; no husk needed |
+| Web UI | Thread list, live output, reply box, sharing, login screens, connecting GitHub, creating projects | Recorded agent events |
+
+Gate: **used for a real task from the web UI**, by two users on one shared thread, with each user's turns billed to them and the branch pushed as the thread's creator.
+
+### Phase 3: Inside the husk and lifecycle, five tracks
+
+| Track | Builds |
+| --- | --- |
+| Terminal | Browser terminal over a stream channel to the husk's shared tmux session |
+| Portals | `<thread>-<port>.husks.<domain>` links over stream channels, behind login; wildcard DNS |
+| Services | `.amp/services.yaml` entries as systemd units in the husk, with health reported |
+| Secrets | Encrypted storage, written to `~/.env` at spawn, kept out of snapshots |
+| Lifecycle | Idle timers, stopping long-idle husks and cleanup, a cap on concurrent agents per user, rebuilding snapshots when polling sees the base branch move |
+
+Gates: a dev server opens through a portal, then **a week of work off ampcode.com**. Amp keeps running the current orbs until that last gate passes.
+
+## Risks and decisions
 
 **Risks**
 
 | Risk | Effect | Mitigation |
 | --- | --- | --- |
-| Subscription usage limits | Several orbs working at once use up a Max plan's limits much faster than one interactive session | Cap concurrent agents; queue the rest |
-| Subscription terms | A subscription covers Claude Code used by its owner; sharing one account across people is not allowed | One user per subscription; an API key if others join |
-| Docker inside orbs | Repos that need Docker or Compose fail in a plain container | `security.nesting=true` on the orb's Incus profile, or VM-based orbs |
-| Pause is not stop | `incus pause` keeps memory in RAM, so paused orbs still use host memory | Stop orbs after a longer idle period; keep only the git state and a small backup folder |
-| Claude Code headless interface changes | Its stream-json events and flags can change between releases | Pin the Claude Code version in the orb image; one adapter module |
-| Wildcard DNS on the LAN | mDNS cannot serve `*.orbs.<domain>` | dnsmasq or Pi-hole, or path-based portals as a fallback |
+| GitHub access through a shared thread | Anyone with a terminal in the husk can use the credential helper to act on GitHub as the thread's creator, on any repo the creator's connection reaches | The helper only serves tokens for the project's repos; the project can act as the bot instead; sharing a thread means trusting its members with this |
+| Turn token used by someone else | Anyone with a terminal in the husk can read the current turn's token and make model calls billed to that turn's sender until the turn ends | The token dies with the turn; the proxy caps tokens per turn; usage shows per turn so misuse is visible |
+| Token switch between turns | If Claude Code keeps a cached token after the proxy rejects it, the next turn fails | Checked in the spike; fallback is restarting the Claude Code process per turn with `--resume` |
+| Subscription usage limits | Several husks working at once use up a Max plan's limits much faster than one interactive session | Cap concurrent agents per user; queue the rest |
+| Subscription terms | A subscription covers Claude Code used by its owner; sharing one account across people is not allowed | Each turn runs on the credentials of the person who sent the message, so nobody's subscription answers someone else |
+| GPUs in VM husks | PCI passthrough gives a whole GPU to one VM, so a host with two GPUs serves two GPU husks at a time | Request a GPU per thread and queue the rest; look at SR-IOV or vGPU on cards that support it |
+| VM overhead | Each VM holds its full memory allocation and boots in seconds, not instantly | Size husks per project; keep a few booted VMs warm if wake time hurts |
+| Pause is not stop | `incus pause` keeps memory in RAM, so paused husks still use host memory | Stop husks after a longer idle period; keep only the git state and a small backup folder |
+| Claude Code headless interface changes | Its stream-json events and flags can change between releases | Pin the Claude Code version in the husk image; one adapter module |
+| Wildcard DNS on the LAN | mDNS cannot serve `*.husks.<domain>` | dnsmasq or Pi-hole, or path-based portals as a fallback |
 
-**Open questions**
+**Decided**
 
-- [ ] Project name and licence
-- [ ] Language for the thread server: TypeScript (matches Atlas) or Go (one static binary on the host)
-- [ ] Incus or stay on LXD (this machine already runs LXD)
-- [ ] Containers or VMs for orbs
-- [ ] Where branches land: a git server on the LAN or straight to GitHub
-- [ ] Single user only, or plan for a second person from the start
-- [ ] Is remote access through Tailscale enough, or do we need a public tunnel
+- [x] The project is called Holographic Donkey.
+- [x] Licence: Apache-2.0.
+- [x] The web UI and portals are LAN only. Nobody needs to reach them from outside for now.
+- [x] Husks are Incus VMs. Containers may come later as a per-host or per-project option.
+- [x] The thread server is TypeScript, shared with the React web UI.
+- [x] Husk hosts run Incus from the start, so nothing migrates off LXD later.
+- [x] GitHub works like Amp's: a GitHub App, each user connects their account, projects come from their repos, and a credential helper fetches short-lived tokens. Agents push branches straight to GitHub.
+- [x] On a shared thread, GitHub actions run as the thread's creator (or the project's bot), and model calls are billed to whoever sent the message.
+- [x] Each husk host runs a host agent that connects out to the control plane. Hosts are not joined into an Incus cluster.
+- [x] Several users from the start, each paying for their own turns with their own Anthropic credentials.
+- [x] Anthropic keys stay in the control plane. Husks get a token per turn that names the sender and stops working when the turn ends; the model proxy bills each call to that sender.
+- [x] Tailscale is not required. It was mainly a way to lend our GPUs to Amp-hosted orbs; husk hosts can expose their GPUs directly.
