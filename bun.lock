@@ -12,6 +12,9 @@
     },
     "apps/host-agent": {
       "name": "@holographic-donkey/host-agent",
+      "dependencies": {
+        "@holographic-donkey/protocol": "workspace:*",
+      },
     },
     "apps/server": {
       "name": "@holographic-donkey/server",

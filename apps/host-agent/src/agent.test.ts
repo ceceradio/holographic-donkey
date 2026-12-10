@@ -1,0 +1,738 @@
+import { afterEach, expect, test } from "bun:test";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  createTransportPair,
+  decodeControlPlaneMessage,
+  decodeHostMessage,
+  decodeStreamFrame,
+  FakeControlPlane,
+  type Frame,
+  type Job,
+  STREAM_INITIAL_WINDOW,
+  type TokenRequest,
+  type TokenResponse,
+  type Transport,
+} from "@holographic-donkey/protocol";
+import { HostAgent, NOT_SUPPORTED_REASON } from "./agent.ts";
+import { keepConnected } from "./connection.ts";
+import { spawnProcess } from "./driver.ts";
+import { FakeDriver, FakeProcess } from "./fake-driver.ts";
+import { cloneRepo, HUSK_FILES, REPO_DIR } from "./husk-files.ts";
+import { JobStore } from "./job-store.ts";
+
+const HUSK_DIR = join(import.meta.dir, "../../../husk");
+
+/** Lets every queued frame and job step run. */
+const settle = async () => {
+  for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
+};
+
+const project = {
+  id: "project-1",
+  repo: "ceceradio/holographic-donkey",
+  baseBranch: "main",
+  huskSize: { cpus: 2, memoryMiB: 2048, diskGiB: 10 },
+  githubIdentity: "creator" as const,
+};
+const spawn: Job = {
+  kind: "spawn",
+  huskId: "husk-1",
+  project,
+  template: "template-project-1",
+  size: project.huskSize,
+  gpus: 0,
+};
+
+/** Grants GitHub tokens only for the project's repo, as the control plane does. */
+function projectTokens(request: TokenRequest): TokenResponse["response"] {
+  const expiresAt = new Date(Date.now() + 3600_000).toISOString();
+  if (request.request.kind === "turn") {
+    return {
+      ok: true,
+      kind: "turn",
+      token: `hdt_${"a".repeat(43)}`,
+      expiresAt,
+    };
+  }
+  if (request.request.repo !== project.repo) {
+    return {
+      ok: false,
+      error: { code: "repo-not-allowed", message: "not this project's repo" },
+    };
+  }
+  return {
+    ok: true,
+    kind: "github",
+    token: `ghs_for_${request.huskId}`,
+    expiresAt,
+    identity: { kind: "creator", login: "cece" },
+  };
+}
+
+/**
+ * Connects the host agent to the control plane through a middle link that
+ * checks every frame in both directions with the protocol's validators. The
+ * link can hold back `stream.credit` messages, to test the credit window.
+ */
+function link(cp: FakeControlPlane) {
+  const [hostEnd, toHost] = createTransportPair();
+  const [toCp, cpEnd] = createTransportPair();
+  cp.accept(cpEnd);
+  const invalid: string[] = [];
+  const held: Frame[] = [];
+  const state = {
+    holdCredit: false,
+    dropAcks: false,
+    framesFromHost: [] as Frame[],
+  };
+  const check = (frame: Frame, decode: (text: string) => unknown) => {
+    try {
+      if (typeof frame === "string") decode(frame);
+      else decodeStreamFrame(frame);
+    } catch (error) {
+      invalid.push(String(error));
+    }
+  };
+  toHost.onFrame = (frame) => {
+    check(frame, decodeHostMessage);
+    state.framesFromHost.push(frame);
+    if (!toCp.closed) toCp.send(frame);
+  };
+  toCp.onFrame = (frame) => {
+    check(frame, decodeControlPlaneMessage);
+    if (
+      state.dropAcks &&
+      typeof frame === "string" &&
+      frame.includes('"job.ack"')
+    ) {
+      return;
+    }
+    if (
+      state.holdCredit &&
+      typeof frame === "string" &&
+      frame.includes('"stream.credit"')
+    ) {
+      held.push(frame);
+      return;
+    }
+    if (!toHost.closed) toHost.send(frame);
+  };
+  toHost.onClose = () => toCp.close();
+  toCp.onClose = () => toHost.close();
+  return {
+    hostEnd,
+    invalid,
+    state,
+    drop: () => toHost.close(),
+    releaseCredit: () => {
+      state.holdCredit = false;
+      for (const frame of held.splice(0)) toHost.send(frame);
+    },
+  };
+}
+
+const agents: HostAgent[] = [];
+const tempDirs: string[] = [];
+afterEach(() => {
+  for (const agent of agents.splice(0)) agent.stop();
+  for (const dir of tempDirs.splice(0))
+    rmSync(dir, { recursive: true, force: true });
+});
+
+async function setup(
+  options: {
+    driver?: FakeDriver;
+    store?: JobStore;
+    cp?: FakeControlPlane;
+  } = {},
+) {
+  const driver = options.driver ?? new FakeDriver();
+  const agent = new HostAgent({
+    hostId: "chocolate",
+    hostAgentVersion: "test",
+    driver,
+    store: options.store,
+    log: () => {},
+  });
+  agents.push(agent);
+  await agent.init();
+  const cp = options.cp ?? new FakeControlPlane({ tokens: projectTokens });
+  const wire = link(cp);
+  expect((await agent.connect(wire.hostEnd)).type).toBe("register.accepted");
+  await settle();
+  return { driver, agent, cp, wire };
+}
+
+test("a husk goes through spawn, exec, pause, wake, and delete", async () => {
+  const driver = new FakeDriver({
+    exec: (_husk, command) => ({
+      exitCode: 0,
+      stdout: `${command.join(" ")}\n`,
+      stderr: "",
+    }),
+  });
+  const { cp, wire } = await setup({ driver });
+  expect(cp.capacity.get("chocolate")?.memoryMiB.free).toBe(32768);
+
+  expect(await cp.sendJob("chocolate", spawn)).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-1" },
+  });
+  // The clone used a token the control plane gave for this husk's repo.
+  const clone = driver.execs.find((e) => e.command.includes(REPO_DIR));
+  expect(clone?.command).toContain(project.repo);
+  // It reaches the clone on stdin, never in the command's arguments.
+  expect(clone?.options.stdin).toBe(
+    `${btoa("x-access-token:ghs_for_husk-1")}\n`,
+  );
+  expect(JSON.stringify(clone?.command)).not.toContain("ghs_for_husk-1");
+  // The token relay runs in the new husk.
+  expect(
+    driver.processes.some((p) =>
+      (p as FakeProcess).command.includes(HUSK_FILES.relayBridge),
+    ),
+  ).toBe(true);
+
+  const exec = await cp.sendJob("chocolate", {
+    kind: "exec",
+    huskId: "husk-1",
+    command: ["echo", "hi"],
+  });
+  expect(exec).toEqual({
+    ok: true,
+    output: {
+      kind: "exec",
+      huskId: "husk-1",
+      exitCode: 0,
+      stdout: "echo hi\n",
+      stderr: "",
+    },
+  });
+  expect(driver.execs.at(-1)?.options).toMatchObject({
+    user: "husk",
+    cwd: REPO_DIR,
+  });
+
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  await settle();
+  // A paused husk still holds its memory.
+  expect(cp.capacity.get("chocolate")?.memoryMiB.free).toBe(32768 - 2048);
+  const execPaused = await cp.sendJob("chocolate", {
+    kind: "exec",
+    huskId: "husk-1",
+    command: ["true"],
+  });
+  expect(execPaused.ok ? undefined : execPaused.error.code).toBe(
+    "invalid-state",
+  );
+
+  await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" });
+  await cp.sendJob("chocolate", { kind: "delete", huskId: "husk-1" });
+  await settle();
+  expect(cp.capacity.get("chocolate")?.memoryMiB.free).toBe(32768);
+  expect(cp.stateReports.map((r) => r.state)).toEqual([
+    "creating",
+    "running",
+    "paused",
+    "running",
+    "deleted",
+  ]);
+  const missing = await cp.sendJob("chocolate", {
+    kind: "wake",
+    huskId: "husk-1",
+  });
+  expect(missing.ok ? undefined : missing.error.code).toBe("husk-not-found");
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a failed spawn reports the husk as failed with a reason", async () => {
+  const driver = new FakeDriver({
+    exec: (_husk, command) =>
+      command.includes(REPO_DIR)
+        ? { exitCode: 128, stdout: "", stderr: "repository not found" }
+        : { exitCode: 0, stdout: "", stderr: "" },
+  });
+  const { cp, wire } = await setup({ driver });
+  const result = await cp.sendJob("chocolate", spawn);
+  expect(result.ok).toBe(false);
+  const failed = cp.stateReports.at(-1);
+  expect(failed?.state).toBe("failed");
+  expect(failed?.reason).toContain("repository not found");
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a base branch that looks like a git option fails the spawn before any clone", async () => {
+  const driver = new FakeDriver();
+  const { cp, wire } = await setup({ driver });
+  const result = await cp.sendJob("chocolate", {
+    ...spawn,
+    project: { ...project, baseBranch: "--upload-pack=x" },
+  });
+  expect(result.ok).toBe(false);
+  expect(cp.stateReports.at(-1)?.state).toBe("failed");
+  expect(driver.execs.some((e) => e.command.includes(REPO_DIR))).toBe(false);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("the clone script puts -- before the repo and ref in git clone and git fetch", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "clone-"));
+  tempDirs.push(dir);
+  // A stub git that logs its arguments, one call per line.
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  const log = join(dir, "git.log");
+  writeFileSync(join(bin, "git"), `#!/bin/sh\necho "$*" >> '${log}'\n`);
+  chmodSync(join(bin, "git"), 0o755);
+  const repoDir = join(dir, "repo");
+  // Run the clone script on this machine, in a scratch directory.
+  const driver = new FakeDriver({
+    exec: async (_husk, command, options) => {
+      const argv = command.map((arg) => (arg === REPO_DIR ? repoDir : arg));
+      const child = Bun.spawn(argv, {
+        stdin: new TextEncoder().encode(options.stdin ?? ""),
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      return { exitCode, stdout, stderr };
+    },
+  });
+  const target = { repo: project.repo, baseBranch: "main" };
+
+  await cloneRepo(driver, "husk-1", target, "ghs_x");
+  expect(readFileSync(log, "utf8").trim()).toBe(
+    `clone --quiet --branch=main -- https://github.com/${project.repo}.git ${repoDir}`,
+  );
+
+  // A template already has a clone, so the script fetches instead.
+  mkdirSync(join(repoDir, ".git"), { recursive: true });
+  writeFileSync(log, "");
+  await cloneRepo(driver, "husk-1", target, "ghs_x");
+  expect(readFileSync(log, "utf8").trim().split("\n")).toEqual([
+    "fetch --quiet -- origin main",
+    "checkout --quiet --force -B main FETCH_HEAD --",
+  ]);
+});
+
+test("a retried job ID runs once, and a dropped connection mid-job loses nothing", async () => {
+  let release!: () => void;
+  const slow = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const driver = new FakeDriver({
+    before: (action) => (action === "spawn" ? slow : undefined),
+  });
+  const { agent, cp, wire } = await setup({ driver });
+
+  const result = cp.sendJob("chocolate", spawn, "job-spawn");
+  await settle();
+  cp.sendJob("chocolate", spawn, "job-spawn");
+  await settle();
+  // The connection drops while the spawn runs.
+  wire.drop();
+  await settle();
+  expect(cp.isConnected("chocolate")).toBe(false);
+  release();
+  await settle();
+  expect(cp.results).toEqual([]);
+
+  // On reconnect the control plane resends the job; the host agent sends the
+  // result it kept instead of running the job again.
+  const wire2 = link(cp);
+  expect((await agent.connect(wire2.hostEnd)).type).toBe("register.accepted");
+  expect(await result).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-1" },
+  });
+  await settle();
+  expect(driver.calls.get("spawn:husk-1")).toBe(1);
+
+  // Once acked, a retry still gets the stored result and runs nothing.
+  const again = await cp.sendJob("chocolate", spawn, "job-spawn");
+  expect(again.ok).toBe(true);
+  expect(driver.calls.get("spawn:husk-1")).toBe(1);
+  expect([...wire.invalid, ...wire2.invalid]).toEqual([]);
+});
+
+test("unacked results are resent after a reconnect and after a restart", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "host-agent-"));
+  tempDirs.push(dir);
+  const path = join(dir, "jobs.json");
+  const { agent, cp, wire } = await setup({ store: new JobStore(path) });
+  wire.state.dropAcks = true;
+  await cp.sendJob("chocolate", spawn, "job-unacked");
+  await settle();
+
+  // The same process reconnects and resends the result.
+  wire.drop();
+  await settle();
+  const cp2 = new FakeControlPlane({ tokens: projectTokens });
+  const wire2 = link(cp2);
+  wire2.state.dropAcks = true;
+  await agent.connect(wire2.hostEnd);
+  await settle();
+  expect(cp2.results.map((r) => r.jobId)).toEqual(["job-unacked"]);
+  agent.stop();
+
+  // A new host agent process reads the store from disk and resends it too.
+  const restarted = await setup({ store: new JobStore(path) });
+  expect(restarted.cp.results.map((r) => r.jobId)).toEqual(["job-unacked"]);
+  expect([
+    ...wire.invalid,
+    ...wire2.invalid,
+    ...restarted.wire.invalid,
+  ]).toEqual([]);
+});
+
+test("a job running when the host agent stopped fails instead of running twice", () => {
+  const dir = mkdtempSync(join(tmpdir(), "host-agent-"));
+  tempDirs.push(dir);
+  const path = join(dir, "jobs.json");
+  new JobStore(path).start("job-1");
+  const store = new JobStore(path);
+  expect(store.result("job-1")?.ok).toBe(false);
+  expect(store.unacked().map(([jobId]) => jobId)).toEqual(["job-1"]);
+});
+
+test("acked job IDs are kept for the retention window, then forgotten", () => {
+  const day = 24 * 60 * 60 * 1000;
+  let now = 0;
+  const store = new JobStore(undefined, () => now);
+  const done = (jobId: string) => {
+    store.start(jobId);
+    store.finish(jobId, { ok: true, output: { kind: "pause", huskId: "h" } });
+    store.ack(jobId);
+  };
+  done("job-1");
+  now = day;
+  done("job-2");
+  expect(store.has("job-1")).toBe(true);
+  now = day + 1;
+  done("job-3");
+  expect(store.has("job-1")).toBe(false);
+  expect(store.has("job-2")).toBe(true);
+});
+
+/** A driver whose agent runner connections are FakeProcesses the test drives. */
+function runnerDriver() {
+  const runners: FakeProcess[] = [];
+  const driver = new FakeDriver({
+    open: (huskId, command) => {
+      const process = new FakeProcess(huskId, command);
+      if (command.includes(HUSK_FILES.connect)) runners.push(process);
+      return process;
+    },
+  });
+  return { driver, runners };
+}
+
+test("two agent-events channels on one connection keep their data apart", async () => {
+  const { driver, runners } = runnerDriver();
+  const { cp, wire } = await setup({ driver });
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { ...spawn, huskId: "husk-2" });
+
+  const one = cp.openStream("chocolate", {
+    kind: "agent-events",
+    huskId: "husk-1",
+  });
+  const two = cp.openStream("chocolate", {
+    kind: "agent-events",
+    huskId: "husk-2",
+  });
+  const got = { one: "", two: "" };
+  const text = new TextDecoder();
+  one.onData = (data) => {
+    got.one += text.decode(data);
+  };
+  two.onData = (data) => {
+    got.two += text.decode(data);
+  };
+  await settle();
+  const [r1, r2] = runners;
+  expect([r1?.huskId, r2?.huskId]).toEqual(["husk-1", "husk-2"]);
+  // The runner socket belongs to hd-runner, so the host agent connects as root.
+  expect(driver.processUsers.at(-1)).toBe("root");
+
+  one.write(new TextEncoder().encode("to one\n"));
+  two.write(new TextEncoder().encode("to two\n"));
+  for (let i = 0; i < 3; i++) {
+    r1?.emit(`from one ${i}\n`);
+    r2?.emit(`from two ${i}\n`);
+  }
+  await settle();
+  expect(got.one).toBe("from one 0\nfrom one 1\nfrom one 2\n");
+  expect(got.two).toBe("from two 0\nfrom two 1\nfrom two 2\n");
+  const written = (p?: FakeProcess) =>
+    p?.written.map((b) => text.decode(b)).join("");
+  expect(written(r1)).toBe("to one\n");
+  expect(written(r2)).toBe("to two\n");
+
+  // Closing a channel ends its runner connection only.
+  one.close();
+  await settle();
+  expect(r1?.killed).toBe(true);
+  expect(r2?.killed).toBe(false);
+  // A runner that exits closes its channel.
+  let closed: string | undefined;
+  two.onClose = (reason) => {
+    closed = reason;
+  };
+  r2?.end();
+  await settle();
+  expect(closed).toBe("The agent runner closed the connection.");
+  expect(wire.invalid).toEqual([]);
+});
+
+test("the host agent stops sending at the credit window", async () => {
+  const { driver, runners } = runnerDriver();
+  const { cp, wire } = await setup({ driver });
+  await cp.sendJob("chocolate", spawn);
+  const channel = cp.openStream("chocolate", {
+    kind: "agent-events",
+    huskId: "husk-1",
+  });
+  let received = 0;
+  channel.onData = (data) => {
+    received += data.length;
+  };
+  await settle();
+  wire.state.holdCredit = true;
+
+  const total = STREAM_INITIAL_WINDOW + 100_000;
+  const chunk = new Uint8Array(50_000);
+  for (let sent = 0; sent < total; sent += chunk.length) {
+    runners[0]?.emit(chunk.subarray(0, Math.min(chunk.length, total - sent)));
+  }
+  await settle();
+  const streamBytes = () =>
+    wire.state.framesFromHost
+      .filter((f): f is Uint8Array => f instanceof Uint8Array)
+      .reduce((sum, f) => sum + decodeStreamFrame(f).payload.length, 0);
+  expect(streamBytes()).toBe(STREAM_INITIAL_WINDOW);
+  expect(received).toBe(STREAM_INITIAL_WINDOW);
+  // It also stops reading from the runner, so the runner waits too.
+  expect(runners[0]?.unread).toBeGreaterThan(0);
+
+  wire.releaseCredit();
+  await settle();
+  expect(received).toBe(total);
+  expect(runners[0]?.unread).toBe(0);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("terminal and portal channels close as not supported, and a reused ID is refused", async () => {
+  const { cp, wire } = await setup();
+  await cp.sendJob("chocolate", spawn);
+  const reasons: (string | undefined)[] = [];
+  const terminal = cp.openStream("chocolate", {
+    kind: "terminal",
+    huskId: "husk-1",
+    session: "main",
+    cols: 80,
+    rows: 24,
+  });
+  terminal.onClose = (reason) => reasons.push(reason);
+  const portal = cp.openStream("chocolate", {
+    kind: "portal",
+    huskId: "husk-1",
+    port: 3000,
+  });
+  portal.onClose = (reason) => reasons.push(reason);
+  await settle();
+  expect(reasons).toEqual([NOT_SUPPORTED_REASON, NOT_SUPPORTED_REASON]);
+
+  // FakeControlPlane never reuses an ID, so send the open by hand.
+  const before = wire.state.framesFromHost.length;
+  wire.hostEnd.onFrame?.(
+    JSON.stringify({
+      type: "stream.open",
+      kind: "agent-events",
+      channelId: 1,
+      huskId: "husk-1",
+    }),
+  );
+  await settle();
+  const replies = wire.state.framesFromHost.slice(before).map(String);
+  expect(
+    replies.some(
+      (f) => f.includes('"stream.close"') && f.includes("already used"),
+    ),
+  ).toBe(true);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("the git credential helper gets a read token for the project's repo and is refused for another", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-"));
+  tempDirs.push(dir);
+  const socket = join(dir, "relay.sock");
+  // The relay bridge runs for real, on this machine, as if in the husk.
+  const driver = new FakeDriver({
+    open: (huskId, command) =>
+      command.includes(HUSK_FILES.relayBridge)
+        ? spawnProcess(["node", join(HUSK_DIR, "relay-bridge.mjs"), socket])
+        : new FakeProcess(huskId, command),
+  });
+  const asked: TokenRequest[] = [];
+  const cp = new FakeControlPlane({
+    tokens: (request) => {
+      asked.push(request);
+      return projectTokens(request);
+    },
+  });
+  const { wire } = await setup({ driver, cp });
+  await cp.sendJob("chocolate", spawn);
+  for (let i = 0; i < 100 && !(await Bun.file(socket).exists()); i++) {
+    await Bun.sleep(20);
+  }
+
+  const askGit = async (path: string) => {
+    const child = Bun.spawn(
+      ["node", join(HUSK_DIR, "git-credential-holographic-donkey.mjs"), "get"],
+      {
+        stdin: new TextEncoder().encode(
+          `protocol=https\nhost=github.com\npath=${path}\n\n`,
+        ),
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, HD_RELAY_SOCKET: socket },
+      },
+    );
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    return { stdout, stderr, code };
+  };
+
+  const allowed = await askGit(`${project.repo}.git`);
+  expect(allowed.code).toBe(0);
+  // The host agent filled in the husk's ID; the helper never sent one.
+  expect(allowed.stdout).toContain("password=ghs_for_husk-1\n");
+  expect(allowed.stdout).toContain("username=x-access-token\n");
+  // Not started by `git push`, so it asked for read only.
+  expect(asked.at(-1)?.request).toEqual({
+    kind: "github",
+    repo: project.repo,
+    permission: "read",
+  });
+
+  const refused = await askGit("someone-else/secrets.git");
+  expect(refused.code).toBe(1);
+  expect(refused.stdout).toBe("");
+  expect(refused.stderr).toContain("not this project's repo");
+
+  // Without a connection the relay answers at once, not after a timeout.
+  wire.drop();
+  await settle();
+  const started = Date.now();
+  const offline = await askGit(`${project.repo}.git`);
+  expect(offline.code).toBe(1);
+  expect(offline.stderr).toContain("not connected");
+  expect(Date.now() - started).toBeLessThan(5000);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("the host agent drops a connection after three missed heartbeats", async () => {
+  // FakeControlPlane accepts with this interval but never sends a heartbeat.
+  const cp = new FakeControlPlane({ heartbeatIntervalMs: 100 });
+  const { wire } = await setup({ cp });
+  expect(cp.isConnected("chocolate")).toBe(true);
+  await Bun.sleep(250);
+  // Two intervals of silence: still connected, and sending heartbeats.
+  expect(cp.isConnected("chocolate")).toBe(true);
+  const sent = wire.state.framesFromHost.filter(
+    (f) => typeof f === "string" && f.includes('"heartbeat"'),
+  );
+  expect(sent.length).toBeGreaterThan(0);
+  await Bun.sleep(300);
+  expect(cp.isConnected("chocolate")).toBe(false);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("heartbeats from the control plane keep the connection open", async () => {
+  const cp = new FakeControlPlane({ heartbeatIntervalMs: 100 });
+  const { wire } = await setup({ cp });
+  const timer = setInterval(() => {
+    if (!wire.hostEnd.closed) {
+      wire.hostEnd.onFrame?.(
+        JSON.stringify({ type: "heartbeat", sentAt: new Date().toISOString() }),
+      );
+    }
+  }, 50);
+  await Bun.sleep(600);
+  clearInterval(timer);
+  expect(cp.isConnected("chocolate")).toBe(true);
+});
+
+test("keepConnected reconnects after a drop and the host agent registers again", async () => {
+  const cp = new FakeControlPlane({ tokens: projectTokens });
+  const agent = new HostAgent({
+    hostId: "chocolate",
+    hostAgentVersion: "test",
+    driver: new FakeDriver(),
+    log: () => {},
+  });
+  agents.push(agent);
+  const links: ReturnType<typeof link>[] = [];
+  let opens = 0;
+  const connection = keepConnected(agent, {
+    minDelayMs: 1,
+    log: () => {},
+    open: async (): Promise<Transport> => {
+      opens++;
+      if (opens === 2) throw new Error("refused");
+      const wire = link(cp);
+      links.push(wire);
+      return wire.hostEnd;
+    },
+  });
+  await settle();
+  expect(cp.isConnected("chocolate")).toBe(true);
+  links[0]?.drop();
+  for (let i = 0; i < 50 && links.length < 2; i++) await Bun.sleep(5);
+  await settle();
+  expect(opens).toBe(3);
+  expect(cp.isConnected("chocolate")).toBe(true);
+  expect(links.flatMap((l) => l.invalid)).toEqual([]);
+  connection.stop();
+  await connection.done;
+});
+
+test("keepConnected stops when the control plane rejects the protocol version", async () => {
+  const cp = new FakeControlPlane({ protocolVersion: 99 });
+  const agent = new HostAgent({
+    hostId: "chocolate",
+    hostAgentVersion: "test",
+    driver: new FakeDriver(),
+    log: () => {},
+  });
+  agents.push(agent);
+  let opens = 0;
+  const connection = keepConnected(agent, {
+    minDelayMs: 1,
+    log: () => {},
+    open: async () => {
+      opens++;
+      return link(cp).hostEnd;
+    },
+  });
+  await connection.done;
+  expect(opens).toBe(1);
+  expect(cp.rejections[0]?.requiredProtocolVersion).toBe(99);
+});
