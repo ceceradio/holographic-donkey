@@ -29,6 +29,11 @@ import {
   TokenResponseSchema,
 } from "./host-protocol.ts";
 import {
+  RelayTokenRequestSchema,
+  RelayTokenResponseSchema,
+  relayTokenStatus,
+} from "./husk.ts";
+import {
   GithubTokenRequestSchema,
   GithubTokenResponseSchema,
   generateTurnToken,
@@ -184,6 +189,57 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
       type: "job",
       jobId: "job-5",
       job: { kind: "exec", huskId: "husk-1", command: "git status" },
+    },
+  ],
+  [
+    "job (build-template)",
+    JobMessageSchema,
+    {
+      type: "job",
+      jobId: "job-6",
+      job: { kind: "build-template", project, baseCommit: "a".repeat(40) },
+    },
+    {
+      type: "job",
+      jobId: "job-6",
+      job: { kind: "build-template", project, baseCommit: "main" },
+    },
+  ],
+  [
+    "job.result (build-template)",
+    JobResultMessageSchema,
+    {
+      type: "job.result",
+      jobId: "job-6",
+      result: {
+        ok: true,
+        output: { kind: "build-template", template: "template-project-1" },
+      },
+    },
+    {
+      type: "job.result",
+      jobId: "job-6",
+      result: { ok: true, output: { kind: "build-template" } },
+    },
+  ],
+  [
+    "job.result (failed build-template)",
+    JobResultMessageSchema,
+    {
+      type: "job.result",
+      jobId: "job-6",
+      result: {
+        ok: false,
+        error: {
+          code: "internal",
+          message: ".agents/setup failed with exit code 1",
+        },
+      },
+    },
+    {
+      type: "job.result",
+      jobId: "job-6",
+      result: { ok: false, error: { code: "internal", message: "" } },
     },
   ],
   [
@@ -419,6 +475,29 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
     },
     { type: "turn.ended", turnId: "turn-1", outcome: { status: "failed" } },
   ],
+  // In-husk relay endpoint
+  [
+    "relay POST /token body (turn)",
+    RelayTokenRequestSchema,
+    { kind: "turn" },
+    { kind: "turn", huskId: "husk-2" },
+  ],
+  [
+    "relay POST /token body (github)",
+    RelayTokenRequestSchema,
+    {
+      kind: "github",
+      repo: "ceceradio/holographic-donkey",
+      permission: "read",
+    },
+    { kind: "github", repo: "holographic-donkey", permission: "read" },
+  ],
+  [
+    "relay POST /token response",
+    RelayTokenResponseSchema,
+    { ok: true, kind: "turn", token, expiresAt: at },
+    { ok: true, kind: "turn", token: "not-a-turn-token", expiresAt: at },
+  ],
   // Projects and identities
   ["project", ProjectSchema, project, { ...project, githubIdentity: "app" }],
   ["turn token", TurnTokenSchema, token, "eyJhbGciOiJIUzI1NiJ9.e30.sig"],
@@ -486,6 +565,43 @@ test("control messages reject unknown fields, so a typo fails loudly", () => {
   expect(
     JobAckSchema.safeParse({ type: "job.ack", jobId: "j", jobID: "j" }).success,
   ).toBe(false);
+});
+
+describe("the relay rejects malformed POST /token bodies", () => {
+  const malformed: [string, unknown][] = [
+    [
+      "a token.request message",
+      { type: "token.request", request: { kind: "turn" } },
+    ],
+    ["no kind", {}],
+    ["an unknown kind", { kind: "ssh" }],
+    ["a github request without a repo", { kind: "github", permission: "read" }],
+    [
+      "a github request with an unknown permission",
+      {
+        kind: "github",
+        repo: "ceceradio/holographic-donkey",
+        permission: "admin",
+      },
+    ],
+    ["a JSON string", "turn"],
+  ];
+  for (const [name, body] of malformed) {
+    test(name, () => {
+      expect(RelayTokenRequestSchema.safeParse(body).success).toBe(false);
+    });
+  }
+});
+
+test("the relay status follows the token response", () => {
+  const error = (code: "no-active-turn" | "repo-not-allowed" | "unavailable") =>
+    relayTokenStatus({ ok: false, error: { code, message: "no" } });
+  expect(
+    relayTokenStatus({ ok: true, kind: "turn", token, expiresAt: at }),
+  ).toBe(200);
+  expect(error("no-active-turn")).toBe(403);
+  expect(error("repo-not-allowed")).toBe(403);
+  expect(error("unavailable")).toBe(503);
 });
 
 test("turn tokens are random and opaque", () => {
