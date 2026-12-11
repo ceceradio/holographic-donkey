@@ -128,7 +128,7 @@ async function until(check: () => boolean, ms = 5000): Promise<void> {
   }
 }
 
-/** The PID of the `sleep` child a "hang" or "stubborn" fake started. */
+/** The PID of the `sleep` child a "hang", "stubborn", or "tough" fake started. */
 async function childOf(pid: number): Promise<number> {
   const file = join(dir, `claude.jsonl.child-${pid}`);
   await until(() => existsSync(file) && readFileSync(file, "utf8").length > 0);
@@ -433,7 +433,9 @@ test("a Claude Code process that ignores SIGTERM gets SIGKILL after killGraceMs"
 });
 
 test("a tool that ignores SIGTERM gets SIGKILL after killGraceMs, though Claude Code exited", async () => {
-  const runner = makeRunner({ killGraceMs: 400 });
+  // Claude Code exits in about 30 ms. A long grace time makes sure that the
+  // check below runs before the SIGKILL, even on a slow CI runner.
+  const runner = makeRunner({ killGraceMs: 2000 });
   const conn = connectTo(runner);
   conn.send(start("turn-t", "tough"));
   await until(() => claudeRuns().length === 1);
@@ -447,7 +449,7 @@ test("a tool that ignores SIGTERM gets SIGKILL after killGraceMs, though Claude 
   await until(() => runner.runningTurnIds.length === 0);
   expect(alive(pid)).toBe(false);
   expect(alive(child)).toBe(true);
-  await until(() => !alive(child), 3000);
+  await until(() => !alive(child), 4000);
 });
 
 // A test can switch users if it runs as root, or with passwordless sudo, as
