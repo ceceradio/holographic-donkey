@@ -48,6 +48,8 @@ Options:
                          Default: hd-<this host's name>.local.
   --lan-address <ip>     This machine's LAN address. Default: the address of
                          the default route.
+  --lan-subnet <cidr>    The LAN that may reach the web UI (and port 8443 with
+                         --remote-hosts). Default: the subnet of the LAN address.
   --net <a.b>            The first two parts of the two /24 networks, a.b.0.0/24
                          and a.b.1.0/24. Default: 10.77.
   --husk-cpu <n>, --husk-memory <size>, --husk-instances <n>, --husk-disk <size>
@@ -80,6 +82,12 @@ die() {
 # Records an object that hd-setup made, one line each, in the order made.
 made() { grep -qxF -- "$*" "$state" 2>/dev/null || printf '%s\n' "$*" >>"$state"; }
 ours() { grep -qxF -- "$*" "$state" 2>/dev/null; }
+# Removes a record of an object that hd-setup removed.
+unmade() {
+  local rest
+  rest=$(grep -vxF -- "$*" "$state" || true)
+  printf '%s\n' "$rest" | sed '/^$/d' >"$state"
+}
 setting() {
   if [[ -f $state ]]; then sed -n "s/^set $1=//p" "$state" | tail -n 1; fi
 }
@@ -268,12 +276,23 @@ ensure_api() {
   say "Incus API for hd-host: $api_url"
 }
 
+# True if UFW has the rule, in the words that `ufw show added` prints.
+ufw_has() { ufw show added 2>/dev/null | grep -qxF "ufw $*"; }
+
+# Deletes one UFW rule. Route rules use `ufw route delete`.
+ufw_delete() {
+  local rule="$*"
+  # shellcheck disable=SC2086 # the rule is words for ufw
+  if [[ $rule == "route "* ]]; then ufw route delete ${rule#route } >/dev/null; else ufw delete $rule >/dev/null; fi
+}
+
 # Adds one UFW rule. The words must be in the form that `ufw show added`
 # prints, so a second run finds the rule. A rule that was there before
 # hd-setup is not recorded, so uninstall keeps it.
 ufw_rule() {
   local rule="$*"
-  if ufw show added | grep -qxF "ufw $rule"; then
+  ufw_wanted+=("ufw $rule")
+  if ufw_has "$rule"; then
     ours "ufw $rule" || say "UFW already had: $rule"
     return
   fi
@@ -285,12 +304,15 @@ ufw_rule() {
 
 # UFW denies incoming traffic by default, and often routed traffic too.
 # The bridges need DHCP and DNS to the machine's dnsmasq, and routed traffic
-# out to the internet; hd-host needs the Incus API; and the LAN needs the
-# proxy devices, which route to hd-control. Husks get nothing on the machine
-# beyond DHCP and DNS, the same as husk-input.nft lets through.
+# out (hdctl0 egress is open; the hd-husks ACL filters hdhusk0); hd-host needs
+# the Incus API; and LAN clients need the proxy devices, which route to
+# hd-control. Only traffic in on the LAN interface may use the proxy rules, so
+# other bridges on this machine get no path to hd-control. Husks get nothing
+# on the machine beyond DHCP and DNS, the same as husk-input.nft lets through.
 ensure_ufw() {
   if ! command -v ufw >/dev/null || ! ufw status | grep -qx 'Status: active'; then return; fi
   step "UFW"
+  ufw_wanted=()
   local bridge gw
   for bridge in hdctl0 hdhusk0; do
     gw=$net.0.1
@@ -302,17 +324,28 @@ ensure_ufw() {
   done
   ufw_rule allow in on hdctl0 to "$api_host" port "$api_port" proto tcp
   if [[ $role == control ]]; then
-    ufw_rule route allow out on hdctl0 to "$control_ip" port 443 proto tcp
+    ufw_rule route allow in on "$lan_if" out on hdctl0 to "$control_ip" port 443 proto tcp
     if [[ $remote_hosts == 1 ]]; then
-      ufw_rule route allow out on hdctl0 to "$control_ip" port 8443 proto tcp
+      ufw_rule route allow in on "$lan_if" out on hdctl0 to "$control_ip" port 8443 proto tcp
     fi
   fi
+  # Remove a rule that an earlier run or version recorded but this run does
+  # not want, such as the proxy rules without `in on` from 8af52e2.
+  local line
+  while read -r line; do
+    printf '%s\n' "${ufw_wanted[@]}" | grep -qxF -- "$line" && continue
+    if ufw_has "${line#ufw }"; then
+      ufw_delete "${line#ufw }"
+      change "UFW: removed ${line#ufw }"
+    fi
+    unmade "$line"
+  done < <(grep '^ufw ' "$state" || true)
 }
 
 ensure_acl() {
   local name=$1 file=$2 rendered sum
   claim acl "$name" network acl show "$name"
-  rendered=$(render "$file" HD_CONTROL_IP)
+  rendered=$(render "$file" HD_CONTROL_IP HD_HUSK_SUBNET HD_LAN_SUBNET HD_REMOTE_SOURCES)
   made "acl $name"
   if ! exists network acl show "$name"; then
     incus network acl create "$name"
@@ -350,6 +383,10 @@ ensure_networks() {
     [[ -z $route ]] || die "$subnet.0/24 is in use ($route). Choose other networks with --net."
   done
   HD_CONTROL_IP=$control_ip
+  HD_HUSK_SUBNET=$net.1.0/24
+  HD_LAN_SUBNET=$lan_subnet
+  HD_REMOTE_SOURCES=
+  if [[ $remote_hosts == 1 ]]; then HD_REMOTE_SOURCES=,$lan_subnet; fi
   ensure_acl hd-control "$deploy/control-acl.yaml"
   ensure_acl hd-husks "$deploy/husks-acl.yaml"
   ensure_bridge hdctl0 "$net.0" allow hd-control
@@ -681,6 +718,16 @@ common_settings() {
   lan_address=${lan_address:-$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')}
   [[ -n $lan_address ]] || die "give the LAN address with --lan-address."
   save_setting LAN_ADDRESS "$lan_address"
+  # The interface that holds the LAN address, and its subnet. UFW lets only
+  # traffic in on this interface use the proxy devices, and the hd-control
+  # ACL lets only this subnet reach them.
+  lan_if=$(ip -4 -o addr show | awk -v a="$lan_address" '{ split($4, p, "/"); if (p[1] == a) { print $2; exit } }')
+  [[ -n $lan_if ]] || die "no interface has the LAN address $lan_address."
+  save_setting LAN_IF "$lan_if"
+  lan_subnet=${lan_subnet:-$(setting LAN_SUBNET)}
+  lan_subnet=${lan_subnet:-$(ip -4 route show dev "$lan_if" proto kernel scope link | awk -v a="$lan_address" '$0 ~ "src " a "( |$)" { print $1; exit }')}
+  [[ $lan_subnet =~ ^[0-9.]+/[0-9]+$ ]] || die "give the LAN subnet with --lan-subnet, such as 192.168.1.0/24."
+  save_setting LAN_SUBNET "$lan_subnet"
   host_id=${host_id:-$(setting HOST_ID)}
   host_id=${host_id:-$(hostname -s)}
   [[ $host_id =~ ^[A-Za-z0-9._-]{1,128}$ ]] || die "the host ID may have only letters, digits, ., _, and -."
@@ -811,7 +858,7 @@ cmd_status() {
     trust) exists config trust show "$name" && say "ok  trusted certificate ${name:0:12}" || say "MISSING certificate ${name:0:12}" ;;
     instance) exists --project "${name%%/*}" info "${name#*/}" && say "ok  container ${name#*/}" || say "MISSING container ${name#*/}" ;;
     unit) say "$(systemctl is-active "$name")  unit $name" ;;
-    ufw) ufw show added | grep -qxF "ufw $name" && say "ok  UFW rule $name" || say "MISSING UFW rule $name" ;;
+    ufw) ufw_has "$name" && say "ok  UFW rule $name" || say "MISSING UFW rule $name" ;;
     esac
   done <"$state"
   step "Instances"
@@ -912,9 +959,8 @@ cmd_uninstall() {
       fi
       ;;
     ufw)
-      if ufw show added 2>/dev/null | grep -qxF "ufw $name"; then
-        # shellcheck disable=SC2086 # the rule is words for ufw
-        if [[ $name == "route "* ]]; then ufw route delete ${name#route } >/dev/null; else ufw delete $name >/dev/null; fi
+      if ufw_has "$name"; then
+        ufw_delete "$name"
         say "  - UFW rule: $name"
       fi
       ;;
@@ -953,7 +999,7 @@ command=${1:-}
 [[ -n $command ]] || usage
 shift
 assume_yes=0 remote_hosts=0 purge=0
-commit='' web_host='' lan_address='' net='' host_id='' control_address='' ca_file=''
+commit='' web_host='' lan_address='' lan_subnet='' net='' host_id='' control_address='' ca_file=''
 husk_cpu='' husk_memory='' husk_instances='' husk_disk=''
 while (($#)); do
   case "$1" in
@@ -963,6 +1009,7 @@ while (($#)); do
   --commit) commit=${2:?} && shift ;;
   --web-host) web_host=${2:?} && shift ;;
   --lan-address) lan_address=${2:?} && shift ;;
+  --lan-subnet) lan_subnet=${2:?} && shift ;;
   --net) net=${2:?} && shift ;;
   --host-id) host_id=${2:?} && shift ;;
   --control-address) control_address=${2:?} && shift ;;

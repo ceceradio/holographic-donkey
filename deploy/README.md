@@ -24,7 +24,7 @@ It does these steps. Each step first checks the current state, and makes no chan
 
 1. Installs Incus from the Zabbly packages, if it is missing. It stops if the Zabbly signing key does not have the fingerprint in [`lib.sh`](lib.sh). If Incus has no storage pool, it makes the pool `hd` (driver `dir`).
 2. Makes two network ACLs and two bridges: `hdctl0` (`10.77.0.0/24`) for the containers, and `hdhusk0` (`10.77.1.0/24`) for the husks. Give `--net 10.78` if these networks are in use. It also adds a small nftables rule, so husks reach nothing on the machine itself except DHCP and DNS on their own bridge.
-3. Lets the Incus API listen on `10.77.0.1:8443`, if it does not listen yet.
+3. Lets the Incus API listen on `10.77.0.1:8443`, if it does not listen yet. If UFW is active, it adds the UFW rules that the bridges need; see [UFW](#ufw).
 4. Makes two restricted Incus projects: `hd` for the containers, and `husks` for the husk VMs, with the limits you chose. The husks' network device has port isolation, so husks do not reach each other.
 5. Makes two unprivileged Ubuntu 24.04 containers in `hd`: `hd-control` (`10.77.0.10`, 2 CPU, 6 GiB) and `hd-host` (`10.77.0.11`, 1 CPU, 1 GiB). A proxy device sends port 443 of the LAN address to Caddy in `hd-control`.
 6. In `hd-control`: Postgres and Redis on localhost only, Bun at the version in `package.json` (checked against [`bun.sha256`](bun.sha256)), the server from a checkout of `main`, the web UI, and Caddy with its own certificate authority (`tls internal`). It makes the credential key and runs `migrate`.
@@ -65,7 +65,7 @@ At the end, it prints the next steps:
 | `add-host` | On a second machine: only `hd-host` and the project `husks`, for an existing control plane |
 | `update [--commit <c>]` | Moves both containers to a newer commit on `main` (default: the newest), runs `migrate`, and restarts. It dumps the database first. If `husk/` or `packages/agent-runner/` changed, it rebuilds the template. It refuses an older commit. |
 | `status` | Shows the objects that `hd-setup` made, the containers, the services, and for each host agent its last connect or disconnect and its last capacity report |
-| `uninstall` | Removes every container, project, network, ACL, trusted certificate, and service that `hd-setup` made, and nothing else. It keeps a final database dump in `/var/backups/holographic-donkey` and the credential key in `/var/backups/holographic-donkey-key`. Give `--purge` to delete those too. Incus stays installed. |
+| `uninstall` | Removes every container, project, network, ACL, trusted certificate, UFW rule, and service that `hd-setup` made, and nothing else. It keeps a final database dump in `/var/backups/holographic-donkey` and the credential key in `/var/backups/holographic-donkey-key`. Give `--purge` to delete those too. Incus stays installed. |
 
 Run `hd-setup` with no command to see every option.
 
@@ -112,7 +112,7 @@ Caddy in `hd-control` serves two sites with `tls internal`:
 The two network ACLs hold the network rules:
 
 - [`husks-acl.yaml`](husks-acl.yaml) on `hdhusk0`: husks reach the husk listener, the bridge's DNS, and public IPv4 addresses. All other traffic is rejected, so husks do not reach the web listener, the machine, the LAN, or other bridges.
-- [`control-acl.yaml`](control-acl.yaml) on `hdctl0`: from outside the bridge, only ports 443 and 8443 of `hd-control` take connections. Bridge ACLs do not filter traffic between `hd-control` and `hd-host`, because they are on the same bridge.
+- [`control-acl.yaml`](control-acl.yaml) on `hdctl0`: from outside the bridge, only two connections reach `hd-control`. Port 443 takes connections only from the LAN subnet, through the proxy device, which keeps the client's address. Port 8443 takes them only from `hdhusk0`, and also from the LAN subnet with `--remote-hosts`. Other bridges on the machine reach neither port. Bridge ACLs do not filter traffic between `hd-control` and `hd-host`, because they are on the same bridge. The LAN subnet is the subnet of the LAN address; give `--lan-subnet` for another one.
 
 The ACL cannot keep husks away from the machine itself: it allows public IPv4, which includes a public address of the machine, and Incus lets DNS reach every address of the machine before the ACLs run. [`husk-input.nft`](husk-input.nft), loaded by `hd-husk-input.service`, lets traffic from `hdhusk0` to the machine through only for DHCP and for DNS to the bridge's own gateway, and drops the rest.
 
@@ -159,11 +159,11 @@ Docker sets the iptables `FORWARD` policy to `DROP`, which stops the traffic of 
 
 If UFW is active when `install` or `add-host` runs, `hd-setup` adds the rules that the two bridges need, and records each one, so `uninstall` removes only those:
 
-- On `hdctl0` and `hdhusk0`: DHCP in, DNS in to the bridge's own gateway, and routed traffic in from the bridge (to the internet and to the husk listener). The network ACLs still filter that traffic.
+- On `hdctl0` and `hdhusk0`: DHCP in, DNS in to the bridge's own gateway, and routed traffic in from the bridge. On `hdhusk0`, the `hd-husks` ACL still filters that traffic, so husks reach only the husk listener and the internet. On `hdctl0`, the ACL lets all outgoing traffic through, so `hd-control` and `hd-host` reach the internet, the LAN, and other bridges, the same as without UFW.
 - On `hdctl0` only: the Incus API port, so `hd-host` reaches Incus.
-- On the control plane's machine: routed traffic out on `hdctl0` to port 443 of `hd-control` (and 8443 with `--remote-hosts`), for the proxy devices.
+- On the control plane's machine: routed traffic in on the LAN interface and out on `hdctl0` to port 443 of `hd-control` (and 8443 with `--remote-hosts`), for the proxy devices. Traffic from other interfaces, such as the bridges of other Incus projects, does not get this path.
 
-Husks get nothing else on the machine: `husk-input.nft` drops all other traffic from `hdhusk0` to the machine before UFW sees it, also for a port that UFW opens to everyone. A rule that UFW already had stays yours, and `uninstall` keeps it. If you turn UFW on later, run `install` again.
+Husks get nothing else on the machine: `husk-input.nft` drops all other traffic from `hdhusk0` to the machine before UFW sees it, also for a port that UFW opens to everyone. A rule that UFW already had stays yours, and `uninstall` keeps it. If you turn UFW on later, run `install` again. `install` also removes a rule that an earlier version of `hd-setup` added and this version does not need.
 
 ## On chocolate
 
