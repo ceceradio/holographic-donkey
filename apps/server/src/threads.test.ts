@@ -486,6 +486,153 @@ describe("GitHub tokens", () => {
     });
   });
 
+  /** A thread whose first turn is queued while host-1 spawns its husk. */
+  async function creatingHusk() {
+    const shared = await sharedThread("creator");
+    const host = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+      runner: { autoComplete: false },
+    });
+    const turnId = crypto.randomUUID();
+    await shared.alice.client.req(
+      "POST",
+      `/api/threads/${shared.threadId}/messages`,
+      { turnId, text: "Clone it" },
+    );
+    await until(() => host.agent.runningJobIds.length === 1);
+    const [husk] = await h.db.query<{ id: string; state: string }>(
+      "SELECT id, state FROM husks WHERE thread_id = $1",
+      [shared.threadId],
+    );
+    expect(husk?.state).toBe("creating");
+    return { ...shared, host, turnId, huskId: husk?.id as string };
+  }
+
+  const readToken = (
+    agent: Awaited<ReturnType<typeof connectHost>>["agent"],
+    huskId: string,
+  ) => agent.requestGithubToken(huskId, { repo: REPO, permission: "read" });
+
+  test("a host gets no token and changes no state for a husk on another host", async () => {
+    const { alice, threadId, host, huskId } = await creatingHusk();
+    const other = await connectHost(h, "host-2");
+
+    const requests = [
+      { kind: "github", repo: REPO, permission: "read" },
+      { kind: "github", repo: REPO, permission: "write" },
+      { kind: "turn" },
+    ] as const;
+    /**
+     * host-2 asks for each kind of token, through its connection and straight
+     * to Turns, and gets the answer for an unknown husk.
+     */
+    const expectRefused = async () => {
+      const replies = [
+        await readToken(other.agent, huskId),
+        await other.agent.requestGithubToken(huskId, {
+          repo: REPO,
+          permission: "write",
+        }),
+        await other.agent.requestTurnToken(huskId),
+      ];
+      for (const request of requests) {
+        replies.push(
+          await h.app.services.turns.token("host-2", {
+            type: "token.request",
+            requestId: crypto.randomUUID(),
+            huskId,
+            request,
+          }),
+        );
+      }
+      for (const reply of replies) {
+        expect(reply).toEqual({
+          ok: false,
+          error: {
+            code: "no-active-turn",
+            message: "This host has no such husk.",
+          },
+        });
+      }
+    };
+
+    // While the husk is creating, host-1 gets a read token and host-2 gets none.
+    expect(await readToken(host.agent, huskId)).toMatchObject({ ok: true });
+    await expectRefused();
+    expect(h.github.scoped).toHaveLength(1);
+
+    host.agent.completeJobs();
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "running",
+    );
+    expect(await host.agent.requestTurnToken(huskId)).toMatchObject({
+      ok: true,
+    });
+    await expectRefused();
+    expect(h.github.scoped).toHaveLength(1);
+    expect(h.lines.join("\n")).toContain(
+      "token refused: the husk is on another host",
+    );
+
+    // A report from host-2 does not delete host-1's husk or end its turn.
+    await h.app.services.turns.huskState("host-2", {
+      type: "husk.state",
+      huskId,
+      state: "deleted",
+      at: new Date().toISOString(),
+    });
+    const [husk] = await h.db.query("SELECT state FROM husks WHERE id = $1", [
+      huskId,
+    ]);
+    expect(husk?.state).toBe("running");
+    expect((await turns(alice, threadId))[0]?.status).toBe("running");
+  });
+
+  test("a creating husk gets no read token after its spawn fails", async () => {
+    const { alice, threadId, host, huskId } = await creatingHusk();
+    // The fake host fails a spawn for a husk it already has.
+    host.agent.husks.set(huskId, "running");
+    host.agent.completeJobs();
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "failed",
+    );
+    expect(await readToken(host.agent, huskId)).toMatchObject({
+      ok: false,
+      error: { code: "no-active-turn" },
+    });
+  });
+
+  test("a creating husk gets no read token after its spawn times out", async () => {
+    await h.close();
+    h = await startServer({ jobTimeoutMs: 500 });
+    const { alice, threadId, host, huskId } = await creatingHusk();
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "failed",
+    );
+    expect((await turns(alice, threadId))[0].reason).toBe(HOST_TIMEOUT_REASON);
+    // The spawn may still finish, so the husk stays creating.
+    const [husk] = await h.db.query("SELECT state FROM husks WHERE id = $1", [
+      huskId,
+    ]);
+    expect(husk?.state).toBe("creating");
+    expect(await readToken(host.agent, huskId)).toMatchObject({
+      ok: false,
+      error: { code: "no-active-turn" },
+    });
+  });
+
+  test("a creating husk gets no read token after its thread is deleted", async () => {
+    const { alice, threadId, host, huskId } = await creatingHusk();
+    expect(await readToken(host.agent, huskId)).toMatchObject({ ok: true });
+    expect(
+      (await alice.client.req("DELETE", `/api/threads/${threadId}`)).status,
+    ).toBe(204);
+    expect(await readToken(host.agent, huskId)).toMatchObject({
+      ok: false,
+      error: { code: "no-active-turn" },
+    });
+  });
+
   test("a bot project gets a repo-scoped installation token", async () => {
     const { alice, threadId } = await sharedThread("bot");
     const host = await connectHost(h, "host-1", {

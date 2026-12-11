@@ -276,13 +276,22 @@ export class Turns {
     }
   }
 
-  /** Records a husk's state. A deleted husk fails its running turn. */
-  async huskState(_hostId: string, report: HuskStateReport): Promise<void> {
+  /**
+   * Records a husk's state. A deleted husk fails its running turn. A report
+   * from a host that does not own the husk changes nothing.
+   */
+  async huskState(hostId: string, report: HuskStateReport): Promise<void> {
     const row = await one(
       this.deps.db,
       `UPDATE husks SET state = $2, reason = $3, updated_at = $4
-       WHERE id = $1 AND state <> 'deleted' RETURNING thread_id`,
-      [report.huskId, report.state, report.reason ?? null, this.deps.now()],
+       WHERE id = $1 AND host_id = $5 AND state <> 'deleted' RETURNING thread_id`,
+      [
+        report.huskId,
+        report.state,
+        report.reason ?? null,
+        this.deps.now(),
+        hostId,
+      ],
     );
     if (!row) return;
     const threadId = row.thread_id as string;
@@ -323,7 +332,7 @@ export class Turns {
 
   /** Answers `token.request` from a husk's helpers. */
   async token(
-    _hostId: string,
+    hostId: string,
     request: TokenRequest,
   ): Promise<TokenResponse["response"]> {
     const refuse = (
@@ -332,12 +341,21 @@ export class Turns {
     ): TokenResponse["response"] => ({ ok: false, error: { code, message } });
     const husk = await one(
       this.deps.db,
-      `SELECT h.thread_id, h.state, t.creator_user_id, p.repo, p.github_identity, p.installation_id
+      `SELECT h.thread_id, h.state, h.host_id, t.creator_user_id, p.repo, p.github_identity, p.installation_id
        FROM husks h JOIN threads t ON t.id = h.thread_id JOIN projects p ON p.id = t.project_id
        WHERE h.id = $1 AND h.state <> 'deleted'`,
       [request.huskId],
     );
     if (!husk) return refuse("no-active-turn", "This husk has no thread.");
+    // A host gets tokens only for its own husks. The hub checks this too; the
+    // answer is the hub's, so a host cannot learn where other husks run.
+    if (husk.host_id !== hostId) {
+      this.deps.log.warn("token refused: the husk is on another host", {
+        hostId,
+        huskId: request.huskId,
+      });
+      return refuse("no-active-turn", "This host has no such husk.");
+    }
     if (request.request.kind === "turn") {
       const row = await one(
         this.deps.db,
