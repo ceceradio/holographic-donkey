@@ -248,7 +248,7 @@ ensure_incus() {
 }
 
 ensure_api() {
-  local address host port
+  local address
   address=$(incus config get core.https_address)
   if [[ -z $address ]]; then
     address=$gateway:8443
@@ -256,16 +256,57 @@ ensure_api() {
     incus config set core.https_address "$address"
     change "Incus API on $address"
   fi
-  port=${address##*:}
-  host=${address%:*}
-  host=${host#[}
-  host=${host%]}
-  case "$host" in
-  "" | "::" | 0.0.0.0) host=$gateway ;;
-  127.* | ::1) die "the Incus API listens only on $host. hd-host cannot reach it." ;;
+  api_port=${address##*:}
+  api_host=${address%:*}
+  api_host=${api_host#[}
+  api_host=${api_host%]}
+  case "$api_host" in
+  "" | "::" | 0.0.0.0) api_host=$gateway ;;
+  127.* | ::1) die "the Incus API listens only on $api_host. hd-host cannot reach it." ;;
   esac
-  api_url=https://$host:$port
+  api_url=https://$api_host:$api_port
   say "Incus API for hd-host: $api_url"
+}
+
+# Adds one UFW rule. The words must be in the form that `ufw show added`
+# prints, so a second run finds the rule. A rule that was there before
+# hd-setup is not recorded, so uninstall keeps it.
+ufw_rule() {
+  local rule="$*"
+  if ufw show added | grep -qxF "ufw $rule"; then
+    ours "ufw $rule" || say "UFW already had: $rule"
+    return
+  fi
+  made "ufw $rule"
+  # shellcheck disable=SC2086 # the rule is words for ufw
+  ufw $rule >/dev/null
+  change "UFW: $rule"
+}
+
+# UFW denies incoming traffic by default, and often routed traffic too.
+# The bridges need DHCP and DNS to the machine's dnsmasq, and routed traffic
+# out to the internet; hd-host needs the Incus API; and the LAN needs the
+# proxy devices, which route to hd-control. Husks get nothing on the machine
+# beyond DHCP and DNS, the same as husk-input.nft lets through.
+ensure_ufw() {
+  if ! command -v ufw >/dev/null || ! ufw status | grep -qx 'Status: active'; then return; fi
+  step "UFW"
+  local bridge gw
+  for bridge in hdctl0 hdhusk0; do
+    gw=$net.0.1
+    [[ $bridge == hdhusk0 ]] && gw=$net.1.1
+    ufw_rule allow in on "$bridge" to any port 67 proto udp
+    ufw_rule allow in on "$bridge" to "$gw" port 53 proto udp
+    ufw_rule allow in on "$bridge" to "$gw" port 53 proto tcp
+    ufw_rule route allow in on "$bridge"
+  done
+  ufw_rule allow in on hdctl0 to "$api_host" port "$api_port" proto tcp
+  if [[ $role == control ]]; then
+    ufw_rule route allow out on hdctl0 to "$control_ip" port 443 proto tcp
+    if [[ $remote_hosts == 1 ]]; then
+      ufw_rule route allow out on hdctl0 to "$control_ip" port 8443 proto tcp
+    fi
+  fi
 }
 
 ensure_acl() {
@@ -672,6 +713,7 @@ cmd_install() {
 
   ensure_incus
   ensure_networks
+  ensure_ufw
   ensure_projects
   ensure_docker_forward
   ensure_containers
@@ -723,6 +765,7 @@ cmd_add_host() {
 
   ensure_incus
   ensure_networks
+  ensure_ufw
   ensure_projects
   ensure_docker_forward
   ensure_containers
@@ -768,6 +811,7 @@ cmd_status() {
     trust) exists config trust show "$name" && say "ok  trusted certificate ${name:0:12}" || say "MISSING certificate ${name:0:12}" ;;
     instance) exists --project "${name%%/*}" info "${name#*/}" && say "ok  container ${name#*/}" || say "MISSING container ${name#*/}" ;;
     unit) say "$(systemctl is-active "$name")  unit $name" ;;
+    ufw) ufw show added | grep -qxF "ufw $name" && say "ok  UFW rule $name" || say "MISSING UFW rule $name" ;;
     esac
   done <"$state"
   step "Instances"
@@ -865,6 +909,13 @@ cmd_uninstall() {
       if exists network acl show "$name"; then
         incus network acl delete "$name" >/dev/null
         say "  - network ACL $name"
+      fi
+      ;;
+    ufw)
+      if ufw show added 2>/dev/null | grep -qxF "ufw $name"; then
+        # shellcheck disable=SC2086 # the rule is words for ufw
+        if [[ $name == "route "* ]]; then ufw route delete ${name#route } >/dev/null; else ufw delete $name >/dev/null; fi
+        say "  - UFW rule: $name"
       fi
       ;;
     config)

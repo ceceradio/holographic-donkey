@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Functions that hd-setup (on the machine) and install.sh (in the containers)
 # both use. Source it; it does not run on its own.
 
@@ -21,10 +22,15 @@ add_zabbly_repo() {
   local key fpr
   key=$(mktemp)
   curl -fsSL https://pkgs.zabbly.com/key.asc -o "$key"
-  fpr=$(gpg --show-keys --with-colons "$key" 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')
+  fpr=$(gpg --show-keys --with-colons "$key" 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }') || fpr=
+  if [[ -z $fpr ]]; then
+    rm -f "$key"
+    echo "The Zabbly key from https://pkgs.zabbly.com/key.asc is not a valid key. Stopped." >&2
+    exit 1
+  fi
   if [[ $fpr != "$ZABBLY_FINGERPRINT" ]]; then
     rm -f "$key"
-    echo "The Zabbly key has the fingerprint ${fpr:-none}, not $ZABBLY_FINGERPRINT. Stopped." >&2
+    echo "The Zabbly key has the fingerprint $fpr, not $ZABBLY_FINGERPRINT. Stopped." >&2
     exit 1
   fi
   install -d -m 0755 /etc/apt/keyrings

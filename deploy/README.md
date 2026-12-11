@@ -155,6 +155,16 @@ For a name that does not end in `.local`, add it to your DNS server.
 
 Docker sets the iptables `FORWARD` policy to `DROP`, which stops the traffic of the Incus bridges. If Docker runs on the machine, `hd-setup` installs `hd-docker-forward.service`, which lets `hdctl0` and `hdhusk0` through Docker's `DOCKER-USER` chain. The network ACLs still filter that traffic.
 
+## UFW
+
+If UFW is active when `install` or `add-host` runs, `hd-setup` adds the rules that the two bridges need, and records each one, so `uninstall` removes only those:
+
+- On `hdctl0` and `hdhusk0`: DHCP in, DNS in to the bridge's own gateway, and routed traffic in from the bridge (to the internet and to the husk listener). The network ACLs still filter that traffic.
+- On `hdctl0` only: the Incus API port, so `hd-host` reaches Incus.
+- On the control plane's machine: routed traffic out on `hdctl0` to port 443 of `hd-control` (and 8443 with `--remote-hosts`), for the proxy devices.
+
+Husks get nothing else on the machine: `husk-input.nft` drops all other traffic from `hdhusk0` to the machine before UFW sees it, also for a port that UFW opens to everyone. A rule that UFW already had stays yours, and `uninstall` keeps it. If you turn UFW on later, run `install` again.
+
 ## On chocolate
 
 `chocolate` already runs Incus for `orb-vms`, `ci-vms`, and other projects. Run `install` there with the names and limits from #51:
