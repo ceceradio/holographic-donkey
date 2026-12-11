@@ -57,6 +57,8 @@ export interface HuskDriver {
   pause(huskId: string): Promise<void>;
   /** Resumes a paused husk or starts a stopped one, and resolves once it runs commands. */
   wake(huskId: string): Promise<void>;
+  /** Stops the VM at once, as `incus stop --force` does. */
+  stop(huskId: string): Promise<void>;
   remove(huskId: string): Promise<void>;
   /** Runs a command to its end. Throws JobFailure `timeout` after `timeoutMs`. */
   exec(

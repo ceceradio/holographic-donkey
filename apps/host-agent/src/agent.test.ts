@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,8 +15,13 @@ import {
   decodeControlPlaneMessage,
   decodeHostMessage,
   decodeStreamFrame,
+  ENV_FILE_HEADER,
+  type EnvAnswer,
   FakeControlPlane,
   type Frame,
+  formatEnvFile,
+  HUSK_ENV_PATH,
+  type HuskState,
   type Job,
   type JobResult,
   STREAM_INITIAL_WINDOW,
@@ -29,7 +35,7 @@ import {
   NOT_SUPPORTED_REASON,
 } from "./agent.ts";
 import { keepConnected } from "./connection.ts";
-import { spawnProcess } from "./driver.ts";
+import { JobFailure, spawnProcess } from "./driver.ts";
 import { FakeDriver, FakeProcess } from "./fake-driver.ts";
 import { cloneRepo, HUSK_FILES, REPO_DIR } from "./husk-files.ts";
 import { JobStore } from "./job-store.ts";
@@ -158,6 +164,7 @@ async function setup(
     driver?: FakeDriver;
     store?: JobStore;
     cp?: FakeControlPlane;
+    log?: (message: string) => void;
   } = {},
 ) {
   const driver = options.driver ?? new FakeDriver();
@@ -166,7 +173,7 @@ async function setup(
     hostAgentVersion: "test",
     driver,
     store: options.store,
-    log: () => {},
+    log: options.log ?? (() => {}),
   });
   agents.push(agent);
   await agent.init();
@@ -357,6 +364,322 @@ test("the clone script puts -- before the repo and ref in git clone and git fetc
     "fetch --quiet -- origin main",
     "checkout --quiet --force -B main FETCH_HEAD --",
   ]);
+});
+
+test("spawn and wake write the husk's secrets to its env file, and no value leaks", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "env-"));
+  tempDirs.push(dir);
+  const envPath = join(dir, ".env");
+  // Values a shell or systemd could misread, and one that the file format escapes.
+  const first = [
+    { name: "PROBE_TOKEN", value: 'secret-not-real-1 $HOME `id` \\ "q"' },
+    { name: "PROBE_KEY", value: "line1\nline2 'single'" },
+    // The control plane never sends a reserved name; the host agent skips it too.
+    { name: "ANTHROPIC_BASE_URL", value: "http://secret-not-real-proxy" },
+  ];
+  let entries = first;
+  const cp = new FakeControlPlane({
+    tokens: projectTokens,
+    env: (request): EnvAnswer =>
+      request.huskId === "husk-1"
+        ? { ok: true, entries }
+        : { ok: false, error: { code: "husk-not-found", message: "no husk" } },
+  });
+  // Run the env file script on this machine, with the env file in a scratch
+  // directory; the other commands only succeed.
+  const order: string[] = [];
+  const driver = new FakeDriver({
+    exec: async (_husk, command, options) => {
+      if (!command.includes(HUSK_ENV_PATH)) {
+        if (command.includes(REPO_DIR)) order.push("clone");
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      order.push("env");
+      const child = Bun.spawn(
+        command.map((arg) => (arg === HUSK_ENV_PATH ? envPath : arg)),
+        {
+          stdin: new TextEncoder().encode(options.stdin ?? ""),
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      return { exitCode, stdout, stderr };
+    },
+    open: (huskId, command) => {
+      if (command.includes(HUSK_FILES.relayBridge)) order.push("relay");
+      return new FakeProcess(huskId, command);
+    },
+  });
+  const storePath = join(dir, "jobs.json");
+  const log: string[] = [];
+  const { wire } = await setup({
+    driver,
+    cp,
+    store: new JobStore(storePath),
+    log: (message) => log.push(message),
+  });
+
+  expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
+  // After the clone and before the relay starts.
+  expect(order).toEqual(["clone", "env", "relay"]);
+  const write = driver.execs.find((e) => e.command.includes(HUSK_ENV_PATH));
+  expect(write?.options.user).toBe("husk");
+  // The values reach the husk on stdin only.
+  expect(JSON.stringify(write?.command)).not.toContain("secret-not-real");
+  const expected = formatEnvFile(first.slice(0, 2));
+  expect(readFileSync(envPath, "utf8")).toBe(expected);
+  expect(statSync(envPath).mode & 0o777).toBe(0o600);
+  // The temporary file was renamed, so only the env file and the store are left.
+  expect(
+    Bun.spawnSync(["ls", "-A", dir]).stdout.toString().trim().split("\n"),
+  ).toEqual([".env", "jobs.json"]);
+  // bash reads each value back exactly.
+  const read = Bun.spawnSync(
+    [
+      "bash",
+      "-c",
+      'set -a; . "$1"; set +a; printf "%s\\0" "$PROBE_TOKEN" "$PROBE_KEY"',
+      "bash",
+      envPath,
+    ],
+    { env: {} },
+  );
+  expect(read.stdout.toString().split("\0").slice(0, 2)).toEqual(
+    first.slice(0, 2).map((e) => e.value),
+  );
+
+  // A removed secret leaves the husk at the next wake.
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  entries = [{ name: "PROBE_TOKEN", value: "secret-not-real-2" }];
+  expect(
+    (await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  expect(readFileSync(envPath, "utf8")).toBe(
+    `${ENV_FILE_HEADER}\nPROBE_TOKEN="secret-not-real-2"\n`,
+  );
+  // With no entries, the file has only its header.
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  entries = [];
+  await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" });
+  expect(readFileSync(envPath, "utf8")).toBe(`${ENV_FILE_HEADER}\n`);
+
+  // No value is in a job result, a frame from the host other than through
+  // the husk, the job store file, or the log.
+  await settle();
+  const sent = [
+    JSON.stringify(cp.results),
+    JSON.stringify(cp.stateReports),
+    ...wire.state.framesFromHost.map(String),
+    readFileSync(storePath, "utf8"),
+    ...log,
+  ].join("\n");
+  expect(sent).not.toContain("secret-not-real");
+  expect(log.join("\n")).toContain("ANTHROPIC_BASE_URL");
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a wake whose env.request fails leaves the husk paused, with a reason and no value", async () => {
+  let answer: EnvAnswer = {
+    ok: true,
+    entries: [{ name: "PROBE_TOKEN", value: "secret-not-real" }],
+  };
+  const cp = new FakeControlPlane({ tokens: projectTokens, env: () => answer });
+  const { driver, wire } = await setup({ cp });
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  await settle();
+  const reports = cp.stateReports.length;
+
+  answer = {
+    ok: false,
+    error: { code: "unavailable", message: "the database is down" },
+  };
+  const result = await cp.sendJob("chocolate", {
+    kind: "wake",
+    huskId: "husk-1",
+  });
+  expect(result.ok).toBe(false);
+  if (result.ok) return;
+  expect(result.error.message).toContain("the database is down");
+  expect(result.error.message).not.toContain("secret-not-real");
+  // The VM never started, and its state did not change.
+  expect(driver.calls.get("wake:husk-1")).toBeUndefined();
+  expect(driver.husks.get("husk-1")?.state).toBe("paused");
+  await settle();
+  expect(cp.stateReports.length).toBe(reports);
+
+  // A later wake with an answer works.
+  answer = { ok: true, entries: [] };
+  expect(
+    (await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a wake whose env file write fails removes the old file, or pauses or stops the VM", async () => {
+  // What fails after the write fails, and what the host agent then does.
+  const cases: { fail: string[]; state: HuskState; reason: string }[] = [
+    { fail: [], state: "running", reason: "removed the old" },
+    { fail: ["rm"], state: "paused", reason: "so paused the VM" },
+    { fail: ["rm", "pause"], state: "stopped", reason: "so stopped the VM" },
+    {
+      fail: ["rm", "pause", "stop"],
+      state: "running",
+      reason: "can run with the old file",
+    },
+  ];
+  for (const { fail, state, reason } of cases) {
+    let failWrite = false;
+    const driver = new FakeDriver({
+      exec: (_husk, command) => {
+        if (failWrite && command.includes(HUSK_ENV_PATH)) {
+          if (command[0] !== "rm" || fail.includes("rm")) {
+            return { exitCode: 1, stdout: "", stderr: "disk full" };
+          }
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+      before: (action) => {
+        if (failWrite && fail.includes(action))
+          throw new Error(`${action} broke`);
+      },
+    });
+    const cp = new FakeControlPlane({
+      tokens: projectTokens,
+      env: () => ({
+        ok: true,
+        entries: [{ name: "PROBE_TOKEN", value: "secret-not-real" }],
+      }),
+    });
+    const { wire } = await setup({ driver, cp });
+    await cp.sendJob("chocolate", spawn);
+    await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+    failWrite = true;
+    const result = await cp.sendJob("chocolate", {
+      kind: "wake",
+      huskId: "husk-1",
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.message).toContain(HUSK_ENV_PATH);
+    expect(result.error.message).not.toContain("secret-not-real");
+    // The state reason says what happened to the old file and the VM.
+    await settle();
+    const report = cp.stateReports.at(-1);
+    expect(report?.state).toBe("failed");
+    expect(report?.reason).toContain(reason);
+    // The old file is removed as root, after the failed write.
+    const remove = driver.execs.find((e) => e.command[0] === "rm");
+    expect(remove?.command).toEqual(["rm", "-f", "--", HUSK_ENV_PATH]);
+    expect(remove?.options.user).toBe("root");
+    expect(driver.husks.get("husk-1")?.state).toBe(state);
+    expect(wire.invalid).toEqual([]);
+    for (const agent of agents.splice(0)) agent.stop();
+  }
+});
+
+test("the env file write and remove have a timeout, and a timed-out write fails the wake", async () => {
+  let hang = false;
+  const driver = new FakeDriver({
+    exec: (_husk, command, options) => {
+      // The fake driver plays the Incus driver's timeout.
+      if (hang && command[0] === "bash" && command.includes(HUSK_ENV_PATH)) {
+        throw new JobFailure(
+          "timeout",
+          `bash ran longer than ${options.timeoutMs} ms`,
+        );
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+  const { cp, wire } = await setup({ driver });
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  hang = true;
+  const result = await cp.sendJob("chocolate", {
+    kind: "wake",
+    huskId: "husk-1",
+  });
+  expect(result.ok ? undefined : result.error.code).toBe("timeout");
+  const envExecs = driver.execs.filter((e) =>
+    e.command.includes(HUSK_ENV_PATH),
+  );
+  expect(envExecs.map((e) => e.command[0])).toEqual(["bash", "bash", "rm"]);
+  for (const e of envExecs) expect(e.options.timeoutMs).toBe(30_000);
+  // The lock is free: the next job for the husk runs.
+  expect(
+    (await cp.sendJob("chocolate", { kind: "delete", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a wake of a husk that already runs writes the env file again without a new start", async () => {
+  // A host agent that restarted during a wake finds the VM running.
+  let answer: EnvAnswer = {
+    ok: true,
+    entries: [{ name: "PROBE_TOKEN", value: "secret-not-real" }],
+  };
+  const driver = new FakeDriver();
+  driver.husks.set("husk-1", {
+    state: "running",
+    template: spawn.template,
+    size: project.huskSize,
+  });
+  const cp = new FakeControlPlane({ tokens: projectTokens, env: () => answer });
+  const { wire } = await setup({ driver, cp });
+  expect(
+    (await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  expect(driver.calls.get("wake:husk-1")).toBeUndefined();
+  const write = driver.execs.at(-1);
+  expect(write?.command).toContain(HUSK_ENV_PATH);
+  expect(write?.options.stdin).toContain("PROBE_TOKEN");
+
+  // If the env.request fails, the running VM loses its old file.
+  answer = {
+    ok: false,
+    error: { code: "unavailable", message: "the database is down" },
+  };
+  const failed = await cp.sendJob("chocolate", {
+    kind: "wake",
+    huskId: "husk-1",
+  });
+  expect(failed.ok).toBe(false);
+  expect(driver.execs.at(-1)?.command).toEqual([
+    "rm",
+    "-f",
+    "--",
+    HUSK_ENV_PATH,
+  ]);
+  await settle();
+  expect(cp.stateReports.at(-1)?.state).toBe("failed");
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a spawn whose env.request fails fails the husk", async () => {
+  const cp = new FakeControlPlane({
+    tokens: projectTokens,
+    env: () => ({
+      ok: false,
+      error: { code: "husk-not-found", message: "no such husk" },
+    }),
+  });
+  const { driver, wire } = await setup({ cp });
+  const result = await cp.sendJob("chocolate", spawn);
+  expect(result.ok).toBe(false);
+  expect(cp.stateReports.at(-1)?.state).toBe("failed");
+  expect(cp.stateReports.at(-1)?.reason).toContain("no such husk");
+  // No env file and no relay.
+  expect(driver.execs.some((e) => e.command.includes(HUSK_ENV_PATH))).toBe(
+    false,
+  );
+  expect(driver.processes).toEqual([]);
+  expect(wire.invalid).toEqual([]);
 });
 
 test("a retried job ID runs once, and a dropped connection mid-job loses nothing", async () => {

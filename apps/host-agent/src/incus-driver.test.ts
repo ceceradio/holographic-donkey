@@ -92,3 +92,40 @@ test("VM names for husk IDs are valid Incus instance names", () => {
     expect(vmName(id)).toMatch(/^[a-z][a-z0-9-]{0,61}[a-z0-9]$/);
   }
 });
+
+test("an exec whose process never reads a large stdin times out, and the next exec runs", async () => {
+  // A stub incus whose exec of `hang` never reads stdin, as a husk process
+  // that stops `cat` with SIGSTOP. Other commands log their arguments.
+  const path = join(dir, "incus-hang");
+  writeFileSync(
+    path,
+    `#!/bin/sh
+case "$*" in
+  *" hang"*) exec sleep 60 ;;
+esac
+printf '%s\\n' "$*" >> '${log}'
+`,
+  );
+  chmodSync(path, 0o755);
+  const driver = new IncusDriver({ project: "p", incus: path });
+  writeFileSync(log, "");
+  const started = Date.now();
+  const error = await driver
+    .exec("husk-1", ["hang"], {
+      user: "husk",
+      // About as large as the biggest env file: 100 values of 64 KiB, escaped.
+      stdin: "x".repeat(13 * 1024 * 1024),
+      timeoutMs: 500,
+    })
+    .catch((e) => e);
+  expect(error).toBeInstanceOf(JobFailure);
+  expect(error.code).toBe("timeout");
+  expect(Date.now() - started).toBeLessThan(5000);
+  // The driver is not stuck: the next command, such as the remove, runs.
+  const remove = await driver.exec("husk-1", ["rm", "-f", "--", "/x"], {
+    user: "root",
+    timeoutMs: 500,
+  });
+  expect(remove.exitCode).toBe(0);
+  expect(readFileSync(log, "utf8")).toContain("-- rm -f -- /x");
+}, 15_000);

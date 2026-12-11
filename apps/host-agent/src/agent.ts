@@ -2,10 +2,15 @@ import {
   type ControlPlaneMessage,
   decodeControlPlaneMessage,
   decodeStreamFrame,
+  type EnvEntry,
+  type EnvError,
+  type EnvRequest,
   encodeControl,
   type Frame,
   type HostMessage,
+  HUSK_ENV_PATH,
   type HuskState,
+  isReservedEnvName,
   type Job,
   type JobMessage,
   type JobOutput,
@@ -24,9 +29,11 @@ import {
 import { type HuskDriver, type HuskProcess, JobFailure } from "./driver.ts";
 import {
   cloneRepo,
+  ENV_FILE_TIMEOUT_MS,
   HUSK_FILES,
   installHuskFiles,
   REPO_DIR,
+  writeEnvFile,
 } from "./husk-files.ts";
 import { JobStore } from "./job-store.ts";
 
@@ -48,6 +55,10 @@ export const NOT_SUPPORTED_REASON =
 
 type TokenAnswer = TokenResponse["response"];
 type TokenAsk = TokenRequest["request"];
+/** The body of `env.response`, without `type` and `requestId`. */
+type EnvAnswer =
+  | { ok: true; entries: EnvEntry[] }
+  | { ok: false; error: EnvError };
 type RegisterReply = RegisterAccepted | RegisterRejected;
 
 const TokenAskSchema = TokenRequestSchema.shape.request;
@@ -60,15 +71,15 @@ export interface HostAgentOptions {
   store?: JobStore;
   relaySocket?: string;
   runnerSocket?: string;
-  /** How long a token request waits for an answer, across reconnects. Default 30 s. */
+  /** How long a token or env request waits for an answer, across reconnects. Default 30 s. */
   tokenTimeoutMs?: number;
   log?: (message: string) => void;
 }
 
-interface PendingToken {
-  huskId: string;
-  request: TokenAsk;
-  resolve: (answer: TokenAnswer) => void;
+/** A `token.request` or `env.request` that waits for its answer. */
+interface PendingRequest {
+  message: TokenRequest | EnvRequest;
+  resolve: (answer: TokenAnswer | EnvAnswer) => void;
 }
 
 /**
@@ -87,7 +98,7 @@ export class HostAgent {
   private registerReply?: (reply: RegisterReply) => void;
   private channels = new Map<number, StreamChannel>();
   private usedChannelIds = new Set<number>();
-  private readonly pendingTokens = new Map<string, PendingToken>();
+  private readonly pendingRequests = new Map<string, PendingRequest>();
   private nextRequestId = 1;
   private readonly relays = new Map<string, HuskProcess>();
   private readonly locks = new Map<string, Promise<unknown>>();
@@ -148,8 +159,8 @@ export class HostAgent {
     this.stopped = true;
     this.transport?.close();
     for (const huskId of [...this.relays.keys()]) this.stopRelay(huskId);
-    for (const [requestId, pending] of this.pendingTokens) {
-      this.pendingTokens.delete(requestId);
+    for (const [requestId, pending] of this.pendingRequests) {
+      this.pendingRequests.delete(requestId);
       pending.resolve(unavailable("The host agent is stopping."));
     }
   }
@@ -202,8 +213,8 @@ export class HostAgent {
         for (const [jobId, result] of this.store.unacked()) {
           this.sendResult(jobId, result);
         }
-        for (const [requestId, pending] of this.pendingTokens) {
-          this.sendTokenRequest(requestId, pending);
+        for (const pending of this.pendingRequests.values()) {
+          this.send(pending.message);
         }
         this.registerReply?.(message);
         return;
@@ -231,10 +242,12 @@ export class HostAgent {
       case "stream.credit":
         this.channels.get(message.channelId)?.granted(message.bytes);
         return;
-      case "token.response": {
-        const pending = this.pendingTokens.get(message.requestId);
-        this.pendingTokens.delete(message.requestId);
-        pending?.resolve(message.response);
+      case "token.response":
+        this.answered("token.request", message.requestId, message.response);
+        return;
+      case "env.response": {
+        const { type: _, requestId, ...answer } = message;
+        this.answered("env.request", requestId, answer);
         return;
       }
       case "heartbeat":
@@ -321,14 +334,26 @@ export class HostAgent {
         });
       case "wake":
         return this.withLock(huskId, async () => {
-          this.expectState(huskId, ["paused", "stopped"]);
+          this.expectState(huskId, ["paused", "stopped", "running"]);
+          // A husk that runs already had its wake cut short, such as by a
+          // host agent restart, so its env file can be old. Do not start
+          // the VM again, but write the file again.
+          const running = this.husks.get(huskId) === "running";
+          // Get the secrets before the VM runs: if this fails, the husk
+          // stays paused or stopped.
+          const entries = running ? undefined : await this.huskEnv(huskId);
           try {
-            await this.driver.wake(huskId);
+            if (!running) await this.driver.wake(huskId);
+            await this.writeEnv(
+              huskId,
+              entries ?? (await this.huskEnv(huskId)),
+            );
           } catch (error) {
+            const outcome = await this.dropOldEnv(huskId);
             this.setState(
               huskId,
               "failed",
-              `wake failed: ${errorMessage(error)}`,
+              `wake failed: ${errorMessage(error)}; ${outcome}`,
             );
             throw error;
           }
@@ -391,6 +416,7 @@ export class HostAgent {
         );
       }
       await cloneRepo(this.driver, huskId, job.project, answer.token);
+      await this.writeEnv(huskId, await this.huskEnv(huskId));
       this.startRelay(huskId);
     } catch (error) {
       this.setState(huskId, "failed", `spawn failed: ${errorMessage(error)}`);
@@ -400,6 +426,47 @@ export class HostAgent {
     this.setState(huskId, "running");
     void this.sendCapacity();
     return { kind: "spawn", huskId };
+  }
+
+  /**
+   * After a failed wake, the VM can run with its old env file, which can
+   * still hold a removed secret. Remove the file as root; if that fails,
+   * pause the VM, and if that fails too, stop it, so it does not run with
+   * the old file. Returns what it did, for the husk's state reason.
+   */
+  private async dropOldEnv(huskId: string): Promise<string> {
+    try {
+      const output = await this.driver.exec(
+        huskId,
+        ["rm", "-f", "--", HUSK_ENV_PATH],
+        { user: "root", timeoutMs: ENV_FILE_TIMEOUT_MS },
+      );
+      if (output.exitCode === 0) return `removed the old ${HUSK_ENV_PATH}`;
+      this.log(
+        `removing ${HUSK_ENV_PATH} in husk ${huskId} failed: exit code ${output.exitCode}`,
+      );
+    } catch (error) {
+      this.log(
+        `removing ${HUSK_ENV_PATH} in husk ${huskId} failed: ${errorMessage(error)}`,
+      );
+    }
+    try {
+      await this.driver.pause(huskId);
+      return `could not remove the old ${HUSK_ENV_PATH}, so paused the VM`;
+    } catch (error) {
+      this.log(
+        `pausing husk ${huskId} after a failed wake failed: ${errorMessage(error)}`,
+      );
+    }
+    try {
+      await this.driver.stop(huskId);
+      return `could not remove the old ${HUSK_ENV_PATH} or pause the VM, so stopped the VM`;
+    } catch (error) {
+      this.log(
+        `stopping husk ${huskId} after a failed wake failed: ${errorMessage(error)}`,
+      );
+    }
+    return `could not remove the old ${HUSK_ENV_PATH}, pause the VM, or stop the VM, so the VM can run with the old file`;
   }
 
   /** Throws unless the husk exists and, when `states` is given, is in one of them. */
@@ -444,32 +511,78 @@ export class HostAgent {
     huskId: string,
     request: TokenAsk,
   ): Promise<TokenAnswer> {
-    const requestId = `token-${this.nextRequestId++}`;
+    return this.ask<TokenAnswer>((requestId) => ({
+      type: "token.request",
+      requestId,
+      huskId,
+      request,
+    }));
+  }
+
+  /**
+   * Gets the entries for a husk's env file with `env.request`, without
+   * reserved names. It throws if the control plane refuses or does not answer.
+   * The error has the control plane's message, which never contains a value.
+   */
+  private async huskEnv(huskId: string): Promise<EnvEntry[]> {
+    const answer = await this.ask<EnvAnswer>((requestId) => ({
+      type: "env.request",
+      requestId,
+      huskId,
+    }));
+    if (!answer.ok) {
+      throw new Error(`cannot get the husk's secrets: ${answer.error.message}`);
+    }
+    // The control plane never sends reserved names; skip them again here.
+    const skipped = answer.entries.filter((e) => isReservedEnvName(e.name));
+    if (skipped.length > 0) {
+      this.log(
+        `skipped reserved names for husk ${huskId}: ${skipped.map((e) => e.name).join(", ")}`,
+      );
+    }
+    return answer.entries.filter((e) => !isReservedEnvName(e.name));
+  }
+
+  private writeEnv(huskId: string, entries: EnvEntry[]): Promise<void> {
+    return writeEnvFile(this.driver, huskId, entries);
+  }
+
+  /**
+   * Sends a request now, or once the connection is back, until
+   * `tokenTimeoutMs`. `A` is the answer type of the request's message type;
+   * `answered()` resolves only a request of the answered type.
+   */
+  private ask<A extends TokenAnswer | EnvAnswer>(
+    message: (requestId: string) => TokenRequest | EnvRequest,
+  ): Promise<A> {
+    const requestId = `request-${this.nextRequestId++}`;
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
-        this.pendingTokens.delete(requestId);
-        resolve(unavailable("The control plane did not answer in time."));
+        this.pendingRequests.delete(requestId);
+        resolve(unavailable("The control plane did not answer in time.") as A);
       }, this.options.tokenTimeoutMs ?? 30_000);
-      const pending: PendingToken = {
-        huskId,
-        request,
+      const pending: PendingRequest = {
+        message: message(requestId),
         resolve: (answer) => {
           clearTimeout(timer);
-          resolve(answer);
+          resolve(answer as A);
         },
       };
-      this.pendingTokens.set(requestId, pending);
-      if (this.accepted) this.sendTokenRequest(requestId, pending);
+      this.pendingRequests.set(requestId, pending);
+      if (this.accepted) this.send(pending.message);
     });
   }
 
-  private sendTokenRequest(requestId: string, pending: PendingToken): void {
-    this.send({
-      type: "token.request",
-      requestId,
-      huskId: pending.huskId,
-      request: pending.request,
-    });
+  /** Resolves the pending request with this ID if it is of the answered type. */
+  private answered(
+    type: PendingRequest["message"]["type"],
+    requestId: string,
+    answer: TokenAnswer | EnvAnswer,
+  ): void {
+    const pending = this.pendingRequests.get(requestId);
+    if (pending?.message.type !== type) return;
+    this.pendingRequests.delete(requestId);
+    pending.resolve(answer);
   }
 
   /** Runs the relay bridge in a husk and answers its requests, as that husk. */
@@ -664,7 +777,10 @@ export class HostAgent {
   }
 }
 
-function unavailable(message: string): TokenAnswer {
+function unavailable(message: string): {
+  ok: false;
+  error: { code: "unavailable"; message: string };
+} {
   return { ok: false, error: { code: "unavailable", message } };
 }
 
