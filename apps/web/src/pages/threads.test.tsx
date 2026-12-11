@@ -396,6 +396,42 @@ describe("share warning", () => {
     expect(button(page, "Share").disabled).toBe(false);
   });
 
+  test("shows when the secrets check fails", async () => {
+    net.answer("GET /api/me/secrets", {
+      status: 500,
+      body: { error: { code: "internal", message: "Server error." } },
+    });
+    net.answer("GET /api/projects/proj-1/secrets", secretsAnswer());
+    const { page } = await openThread();
+    await settle();
+    expect(note(page)).toBe(warning);
+    expect(button(page, "Share").disabled).toBe(false);
+  });
+
+  test("keeps Share disabled until the secrets check answers", async () => {
+    net.answer("GET /api/me/secrets", secretsAnswer("NPM_TOKEN"));
+    net.answer("GET /api/projects/proj-1/secrets", secretsAnswer());
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const fakeFetch = net.fetch;
+    Object.assign(globalThis, {
+      fetch: async (input: string, init?: RequestInit) => {
+        if (String(input).endsWith("/api/me/secrets")) await held;
+        return fakeFetch(input, init);
+      },
+    });
+    const { page } = await openThread();
+    await settle();
+    expect(button(page, "Share").disabled).toBe(true);
+    expect(note(page)).toBeUndefined();
+    await step(() => release());
+    await settle();
+    expect(button(page, "Share").disabled).toBe(false);
+    expect(note(page)).toBe(warning);
+  });
+
   test("does not check secrets for a member who is not the creator", async () => {
     const { page } = await openThread(thread({ creatorUserId: mallory.id }));
     await settle();

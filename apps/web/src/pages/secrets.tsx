@@ -21,14 +21,15 @@ export function SecretsEditor({
   const valueInput = useRef<HTMLInputElement>(null);
   const action = useAction();
   const secrets = list.data?.secrets ?? [];
-  const item = (secret: string) => `${path}/${encodeURIComponent(secret)}`;
+  const secretPath = (secret: string) =>
+    `${path}/${encodeURIComponent(secret)}`;
 
   const save = (event: FormEvent) => {
     event.preventDefault();
     setSaved(null);
     const target = name.trim();
     action.run(async () => {
-      await api.sensitive(() => api.put(item(target), { value }));
+      await api.sensitive(() => api.put(secretPath(target), { value }));
       // The value is never shown again, so drop it from the page too.
       setValue("");
       setName("");
@@ -45,7 +46,7 @@ export function SecretsEditor({
   const remove = (secret: string) => {
     setSaved(null);
     action.run(async () => {
-      await api.sensitive(() => api.delete(item(secret)));
+      await api.sensitive(() => api.delete(secretPath(secret)));
       list.reload();
     });
   };
@@ -104,7 +105,7 @@ export function SecretsEditor({
           <input
             ref={valueInput}
             type="password"
-            autoComplete="new-password"
+            autoComplete="off"
             required
             value={value}
             onChange={(event) => setValue(event.target.value)}

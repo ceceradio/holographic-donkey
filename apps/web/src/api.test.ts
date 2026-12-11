@@ -128,6 +128,13 @@ describe("Api", () => {
 });
 
 describe("fake API secrets", () => {
+  /** null if the request worked, else "<status> <code>". */
+  const outcome = (request: Promise<unknown>) =>
+    request.then(
+      () => null,
+      (error: ApiError) => `${error.status} ${error.code}`,
+    );
+
   test("adds, replaces, and deletes secrets, and never sends a value back", async () => {
     const { api, received } = setup();
     await logIn(api);
@@ -145,14 +152,23 @@ describe("fake API secrets", () => {
     expect(received.join("\n")).not.toContain("not-real");
   });
 
-  test("refuses names and values as the spec says, and hides other users' projects", async () => {
+  test("lists names in code point order, as ORDER BY name on the server", async () => {
+    const { api } = setup();
+    await logIn(api);
+    for (const name of ["b", "B", "_a"]) {
+      await api.put(`/api/me/secrets/${name}`, { value: "v-not-real" });
+    }
+    const { secrets } = await api.get<{ secrets: { name: string }[] }>(
+      "/api/me/secrets",
+    );
+    expect(secrets.map((s) => s.name)).toEqual(["B", "_a", "b"]);
+  });
+
+  test("refuses names and values as the spec says", async () => {
     const { api } = setup();
     await logIn(api);
     const code = (path: string, value: unknown = "value-not-real") =>
-      api.put(path, { value }).then(
-        () => null,
-        (error: ApiError) => `${error.status} ${error.code}`,
-      );
+      outcome(api.put(path, { value }));
     expect(await code("/api/me/secrets/1BAD")).toBe("400 invalid-name");
     expect(await code("/api/me/secrets/ANTHROPIC_API_KEY")).toBe(
       "400 reserved-name",
@@ -170,17 +186,14 @@ describe("fake API secrets", () => {
   test("answers 404 to a user who does not own the project", async () => {
     const { api } = setup();
     await logIn(api, "bob");
-    const status = (request: Promise<unknown>) =>
-      request.then(
-        () => null,
-        (error: ApiError) => `${error.status} ${error.code}`,
-      );
     const base = "/api/projects/proj-1/secrets";
-    expect(await status(api.get(base))).toBe("404 not-found");
-    expect(await status(api.put(`${base}/OK`, { value: "v-not-real" }))).toBe(
+    expect(await outcome(api.get(base))).toBe("404 not-found");
+    expect(await outcome(api.put(`${base}/OK`, { value: "v-not-real" }))).toBe(
       "404 not-found",
     );
-    expect(await status(api.delete(`${base}/NPM_TOKEN`))).toBe("404 not-found");
+    expect(await outcome(api.delete(`${base}/NPM_TOKEN`))).toBe(
+      "404 not-found",
+    );
   });
 });
 

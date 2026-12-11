@@ -358,7 +358,7 @@ function ReplyBox({ threadId, busy }: { threadId: string; busy: boolean }) {
   );
 }
 
-const nothing = Promise.resolve(false);
+const noSecrets = Promise.resolve(false);
 
 /**
  * True if the user has a personal secret or the project has a secret. The
@@ -387,7 +387,7 @@ function SharePanel({ thread, me }: { thread: Thread; me: User }) {
   const isCreator = thread.creatorUserId === me.id;
   const base = `/api/threads/${encodeURIComponent(thread.id)}/members`;
   const secrets = useLoad(
-    () => (isCreator ? creatorHasSecrets(thread.projectId) : nothing),
+    () => (isCreator ? creatorHasSecrets(thread.projectId) : noSecrets),
     [isCreator, thread.projectId],
   );
   // If the check fails, warn: a missing warning is worse than an extra one.

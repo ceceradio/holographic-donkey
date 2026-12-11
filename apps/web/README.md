@@ -27,5 +27,5 @@ The fake accepts any 6-digit authenticator code except `000000`, one time in eac
 | `src/api.ts` | The API client: the CSRF token in memory, the reauthentication prompt and retry, and error texts |
 | `src/thread/timeline.ts` | Turns agent events, each checked with `AgentEventSchema`, into the turns the thread view shows |
 | `src/thread/useThreadStream.tsx` | The thread stream WebSocket, with reconnects from the last `seq` |
-| `src/pages/` | The screens |
+| `src/pages/` | The screens, and `secrets.tsx`, the secrets editor that Account settings and each project card share |
 | `dev/fake-api.ts` | The fake API, for the dev server and the tests |

@@ -33,9 +33,9 @@ beforeEach(() => {
 });
 
 function inputs(page: Element) {
-  const [name, value] = [...page.querySelectorAll("form input")];
+  const [name, value] = page.querySelectorAll<HTMLInputElement>("form input");
   if (!name || !value) throw new Error("no secret form");
-  return { name: name as HTMLInputElement, value: value as HTMLInputElement };
+  return { name, value };
 }
 
 /** The page's text and the value of each of its fields. */

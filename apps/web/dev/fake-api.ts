@@ -146,6 +146,9 @@ type Route = {
 const DAY = 24 * 60 * 60 * 1000;
 /** The most secrets in one scope (#80 D7). */
 const MAX_SECRETS = 100;
+/** The key of a secrets scope in the fake's store. */
+const secretScope = (scope: "user" | "project", ownerId: string) =>
+  `${scope}:${ownerId}`;
 const REAUTH_MS = 10 * 60 * 1000;
 const COMMON_PASSWORDS = new Set([
   "password1234",
@@ -312,7 +315,7 @@ export function createFakeApi({
     createdAt: created,
   });
   secrets.set(
-    "project:proj-1",
+    secretScope("project", "proj-1"),
     new Map([
       ["NPM_TOKEN", { value: "npm-token-not-real", updatedAt: created }],
     ]),
@@ -696,7 +699,7 @@ export function createFakeApi({
   };
   const notFound = () => fail(404, "not-found", "Not found.");
 
-  /** The secrets of one scope, by `user:<id>` or `project:<id>`. */
+  /** The secrets of one scope, by its key from `secretScope()`. */
   const scopeSecrets = (scope: string) => {
     const found = secrets.get(scope) ?? new Map<string, FakeSecret>();
     secrets.set(scope, found);
@@ -709,7 +712,8 @@ export function createFakeApi({
   const listSecrets = (scope: string) =>
     json(200, {
       secrets: [...scopeSecrets(scope)]
-        .sort(([a], [b]) => a.localeCompare(b))
+        // Code point order, as `ORDER BY name` on the server.
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
         .map(([name, secret]) => secretView(name, secret)),
     });
   /** Adds or replaces a secret. Like the server, it never returns the value. */
@@ -1154,20 +1158,20 @@ export function createFakeApi({
     { reauth: true },
   );
   route("GET", "/api/me/secrets", active, (c) =>
-    listSecrets(`user:${c.me().user.id}`),
+    listSecrets(secretScope("user", c.me().user.id)),
   );
   route(
     "PUT",
     "/api/me/secrets/:name",
     active,
-    (c) => putSecret(c, `user:${c.me().user.id}`, c.params[0]),
+    (c) => putSecret(c, secretScope("user", c.me().user.id), c.params[0]),
     { reauth: true },
   );
   route(
     "DELETE",
     "/api/me/secrets/:name",
     active,
-    (c) => deleteSecret(`user:${c.me().user.id}`, c.params[0]),
+    (c) => deleteSecret(secretScope("user", c.me().user.id), c.params[0]),
     { reauth: true },
   );
   route("GET", "/api/me/usage", active, (c) => {
@@ -1394,12 +1398,14 @@ export function createFakeApi({
       return fail(409, "project-has-threads", "Project has threads.");
     }
     projects.delete(project.id);
-    secrets.delete(`project:${project.id}`);
+    secrets.delete(secretScope("project", project.id));
     return json(204, null);
   });
   route("GET", "/api/projects/:id/secrets", active, (c) => {
     const project = ownProject(c);
-    return project ? listSecrets(`project:${project.id}`) : notFound();
+    return project
+      ? listSecrets(secretScope("project", project.id))
+      : notFound();
   });
   route(
     "PUT",
@@ -1408,7 +1414,7 @@ export function createFakeApi({
     (c) => {
       const project = ownProject(c);
       if (!project) return notFound();
-      return putSecret(c, `project:${project.id}`, c.params[1]);
+      return putSecret(c, secretScope("project", project.id), c.params[1]);
     },
     { reauth: true },
   );
@@ -1419,7 +1425,7 @@ export function createFakeApi({
     (c) => {
       const project = ownProject(c);
       if (!project) return notFound();
-      return deleteSecret(`project:${project.id}`, c.params[1]);
+      return deleteSecret(secretScope("project", project.id), c.params[1]);
     },
     { reauth: true },
   );
