@@ -64,7 +64,7 @@ At the end, it prints the next steps:
 | `install` | Sets up everything above, or repairs what is not correct |
 | `add-host` | On a second machine: only `hd-host` and the project `husks`, for an existing control plane |
 | `update [--commit <c>]` | Moves both containers to a newer commit on the branch (default: the newest), runs `migrate`, and restarts. It dumps the database first, and keeps the 5 newest pre-update dumps. If `husk/` or `packages/agent-runner/` changed, it rebuilds the template. It refuses an older commit. |
-| `auto-update on` \| `off` | Turns on or off the timer that updates by itself when CI passes on the branch. Off by default; see [Auto-update](#auto-update). |
+| `auto-update on --approvers <ids>` \| `off` | Turns on or off the timer that updates by itself to the newest commit on the branch that a person approved on GitHub and that passes CI. Off by default; see [Auto-update](#auto-update). |
 | `status` | Shows the objects that `hd-setup` made, the containers, the services, for each host agent its last connect or disconnect and its last capacity report, and the state of auto-update |
 | `uninstall` | Removes every container, project, network, ACL, trusted certificate, UFW rule, and service that `hd-setup` made, and nothing else. It keeps a final database dump in `/var/backups/holographic-donkey` and the credential key in `/var/backups/holographic-donkey-key`. Give `--purge` to delete those too. Incus stays installed. |
 
@@ -82,21 +82,30 @@ To go back after a bad update, restore the dump that the update made in `hd-cont
 
 ## Auto-update
 
-Auto-update updates the control plane's machine by itself when a new commit on the branch passes CI. It is **off by default**: `install` does not turn it on. Turn it on or off on the control plane's machine:
+Auto-update updates the control plane's machine by itself when a person approves a new commit on the branch on GitHub and the commit passes CI. It is **off by default**: `install` does not turn it on. First make the [approval gate](#the-approval-gate) on GitHub. Then turn auto-update on or off on the control plane's machine:
 
 ```sh
-sudo deploy/hd-setup auto-update on
+sudo deploy/hd-setup auto-update on --approvers 509475
 sudo deploy/hd-setup auto-update off
 ```
 
-Both commands are idempotent. `on` installs `hd-auto-update.timer` and `hd-auto-update.service`, and records them in the install state, so `uninstall` removes them. It also makes a checkout of the repo in `/var/lib/holographic-donkey/src` and copies `deploy/` to `/var/lib/holographic-donkey/deploy`, which the timer runs.
+Both commands are idempotent. `on` stops with a message in each of these cases, before it changes anything:
+
+- No approver IDs are set, or an approver ID is not a number. Give at most 20 IDs, separated by commas.
+- The environment name has characters other than letters, digits, `.`, `_`, and `-`, or starts with `.`.
+- The workflow path is not a `.yml` or `.yaml` file directly in `.github/workflows/`.
+- The environment does not exist, or GitHub does not answer.
+- The environment has no required reviewers.
+- The environment allows deployments from all branches. The API without a token does not show which branches a rule allows, so `on` cannot check that the rule allows only `main`.
+- GitHub cannot find the workflow, or the workflow is not active, or GitHub gives a workflow with another path. `on` installs `hd-auto-update.timer` and `hd-auto-update.service`, and records them in the install state, so `uninstall` removes them. It also makes a checkout of the repo in `/var/lib/holographic-donkey/src` and copies `deploy/` to `/var/lib/holographic-donkey/deploy`, which the timer runs.
 
 Every 5 minutes, the timer does these steps:
 
-1. It reads the newest commit on the branch from the GitHub API, without a token. The repo must be on GitHub.
-2. It takes the commit only if the commit is newer than the deployed commit, its check run `check` has the conclusion `success`, and its check run `test-incus` has the conclusion `success` or has no run. `test-incus` runs only for a commit that changes the paths in `.github/workflows/incus.yml`. Any other state, such as pending, failure, or cancelled, means no update, and the timer checks again later.
-3. It waits until no turn is `running`. If turns still run 1 hour after the first wait started, it updates anyway. The wait start is in a file, so a reboot does not reset it.
-4. It updates the same way as `update`. Then it checks that `hd-server` answers with HTTP 200 or 401, that `hd-host-agent` runs, and that both still do 10 seconds later.
+1. It reads the newest commit on the branch from the GitHub API, without a token. The repo must be on GitHub. If that commit is deployed, the check stops here.
+2. It finds the newest commit after the deployed commit that a person approved. See [The approval gate](#the-approval-gate).
+3. It takes that commit only if the commit is newer than the deployed commit, its check run `check` has the conclusion `success`, and its check run `test-incus` has the conclusion `success` or has no run. `test-incus` runs only for a commit that changes the paths in `.github/workflows/incus.yml`. Any other state, such as pending, failure, or cancelled, means no update, and the timer checks again later.
+4. It waits until no turn is `running`. If turns still run 1 hour after the first wait started, it updates anyway. The wait start is in a file, so a reboot does not reset it.
+5. It updates the same way as `update`. Then it checks that `hd-server` answers with HTTP 200 or 401, that `hd-host-agent` runs, and that both still do 10 seconds later.
 
 A lock stops two updates at the same time. `install`, `add-host`, `update`, and `uninstall` take the same lock, so they do not run during an auto-update.
 
@@ -104,11 +113,39 @@ If the install of the new commit fails, or the services do not answer after the 
 
 1. Read the reason in `sudo deploy/hd-setup status` and the steps in `journalctl -u hd-auto-update`.
 2. Fix the cause, usually with a new commit on the branch.
-3. Run `sudo deploy/hd-setup auto-update on`. This clears the reason, and the next check updates to the newest commit that passes CI.
+3. Run `sudo deploy/hd-setup auto-update on`. This clears the reason, and the next check updates to the newest approved commit that passes CI.
 
-`hd-setup status` shows whether auto-update is on, the deployed commit, the last check time, the last result, and any wait for idle. `journalctl -u hd-auto-update` shows each step of each check.
+`hd-setup status` shows whether auto-update is on, the gate settings, the deployed commit, the newest approved commit, the newest commit that waits for approval with the link to approve it, the last check time, the last result, and any wait for idle. `journalctl -u hd-auto-update` shows each step of each check.
 
-**With auto-update on, a merge to the followed branch runs as root on this machine** within 5 minutes after CI passes: the timer runs the new commit's `deploy/` files as root. Branch protection on that branch is then the limit on who gets root here. Turn auto-update on only for a branch that only trusted people can merge to.
+**With auto-update on, an approved commit runs as root on this machine** within 5 minutes after its CI passes: the timer runs the new commit's `deploy/` files as root. The approval is the limit on who gets root here, so only a person may approve.
+
+### The approval gate
+
+A merge does not deploy. Each push to the branch starts the workflow [`deploy-approval.yml`](../.github/workflows/deploy-approval.yml). Its one job uses the GitHub environment `chocolate`, so it waits until a required reviewer of that environment approves it. Approve it on GitHub, in the run of the commit: **Review deployments**, then **Approve and deploy**. This works on a phone. `hd-setup status` gives the link to the run.
+
+The timer trusts only the review record of the run, from `GET /repos/{repo}/actions/runs/{run_id}/approvals`. It does not trust deployment objects, deployment statuses, commit statuses, or the result of the job. A workflow can make those with its own token, but it cannot approve an environment review. The timer accepts an approval of a commit only if all of these are true:
+
+- The run comes from the approval workflow: its `path` is the workflow file, and its `workflow_id` is the ID that `auto-update on` stored.
+- The run has the event `push`, the followed branch, and the commit as its `head_sha`.
+- The review record has an entry with the state `approved`, the environment of the gate, and a numeric user ID from `--approvers`. A login can change, so the gate uses the ID. Find your ID at `https://api.github.com/users/<login>`.
+
+Data from the API that is not in the expected form, such as a record that is not a list or a user ID that is not a number, counts as no approval. A `rejected` or `pending` review does not count.
+
+**The gate trusts that no token of an approver can approve or change the gate.** Never put a token with Deployments write, Administration write, or classic `repo` scope in a repo or org secret, in a workflow, or in a place where CI jobs run. With such a token, a workflow can approve a review as the approver (`POST .../pending_deployments`), or change the reviewers and the deployment branches of the environment. The token of the CI runner on `chocolate` (`/etc/gh-ci-runner/token`) has Administration write. It is safe only because it stays root-only (mode 0600) on the host, and never goes into a container or a workflow. A token with Administration write cannot approve a review. It can change the environment, but the timer still checks the numeric approver ID, the event, and the branch itself. So such a change removes a layer, but it cannot make a deploy.
+
+**An approval of a commit approves every commit before it that is not deployed yet**, including changes to `.github/workflows/` and `deploy/`. The timer deploys the newest approved commit that passes CI, and never goes back to an older commit. So before you approve, look at all changes since the deployed commit (`hd-setup status` shows it), and look most carefully at changes to `.github/workflows/` and `deploy/`: they change the gate and run as root. If you approve a commit before its CI ends, the deploy waits for CI. If CI then fails, the approval deploys nothing; approve a later commit.
+
+`auto-update on` stores the ID of the workflow once. If the workflow file is deleted, renamed, or made again, its ID changes, and the timer deploys nothing until you run `auto-update on` again.
+
+Make these settings on GitHub by hand, in **Settings → Environments**. Agents cannot make them, because they have no Administration permission on the repo:
+
+1. Make the environment `chocolate`.
+2. Turn on **Required reviewers**, and add the person who approves deploys as its only reviewer. Leave **Prevent self-review** off: the person is the only reviewer, and agents cannot approve.
+3. Set **Deployment branches and tags** to **Selected branches and tags**, and add only `main`. Then a workflow on another branch cannot use the environment.
+
+The gate settings are per install, so a fork can use the gate with its own reviewers: `--approvers <ids>` (numeric user IDs, separated by commas), `--approval-env <name>` (default: `chocolate`), and `--approval-workflow <path>` (default: `.github/workflows/deploy-approval.yml`). The environment name in the workflow file must be the same as `--approval-env`.
+
+The approval endpoints answer without a token for a public repo, so the timer uses no token. Without a token, GitHub allows 60 calls each hour for each IP, and CI on the same machine uses the same IP. So the timer makes at most 30 calls each hour. It reads a review record only for a run that is not waiting and that it did not read before, and it keeps the approvals that it found. If it used its 30 calls, a check does nothing, and a later check goes on.
 
 Auto-update runs only on the control plane's machine, because it reads the running turns from the database. **A second machine (`add-host`) does not update by itself.** After each auto-update, run `sudo deploy/hd-setup update` on each second machine, so its host agent runs the same commit as the control plane.
 
@@ -175,7 +212,7 @@ The credential key is a file, so it is never in the database dumps.
 | `husk-input.nft`, `hd-husk-input.service` | The nftables rule that keeps husks away from the machine, except DHCP and DNS |
 | `lib.sh`, `bun.sha256` | Functions that both scripts use, with the Zabbly key fingerprint, and the checksums of the Bun releases. When `packageManager` in `package.json` moves to a new Bun version, add its lines to `bun.sha256`. |
 | `backup.sh`, `hd-backup.service`, `hd-backup.timer` | The nightly database backup, on the machine |
-| `auto-update.sh`, `hd-auto-update.service`, `hd-auto-update.timer` | Auto-update, on the control plane's machine. `auto-update.test.ts` tests its decisions without Incus. |
+| `auto-update.sh`, `hd-auto-update.service`, `hd-auto-update.timer` | Auto-update and its approval gate, on the control plane's machine. `auto-update.test.ts` tests its decisions without Incus or GitHub. The gate's workflow is `.github/workflows/deploy-approval.yml`. |
 | `hd-mdns.service` | The mDNS name of the web UI, on the machine |
 | `hd-docker-forward.service` | Only on a machine with Docker; see below |
 
@@ -203,12 +240,12 @@ Husks get nothing else on the machine: `husk-input.nft` drops all other traffic 
 
 ## On chocolate
 
-`chocolate` already runs Incus for `orb-vms`, `ci-vms`, and other projects. Run `install` there with the names and limits from #51, and turn on auto-update:
+`chocolate` already runs Incus for `orb-vms`, `ci-vms`, and other projects. Run `install` there with the names and limits from #51. Make the [approval gate](#the-approval-gate) on GitHub, and then turn on auto-update with `ceceradio` (user ID `509475`) as the only approver:
 
 ```sh
 sudo deploy/hd-setup install --web-host hd-chocolate.local \
   --husk-cpu 8 --husk-memory 12GiB --husk-instances 4 --husk-disk 70GiB
-sudo deploy/hd-setup auto-update on
+sudo deploy/hd-setup auto-update on --approvers 509475
 ```
 
 The limits fit the stopped 2 GiB template, two 4 GiB husks, and one 2 GiB template rebuild at the same time.

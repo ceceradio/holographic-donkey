@@ -1,0 +1,27 @@
+name: Deploy approval
+
+# The deploy gate for auto-update (#72). Each push to main starts this job.
+# The job waits for a person to approve it in the environment `chocolate`.
+# The auto-update timer on chocolate reads only the review record of this
+# run (GET /repos/{repo}/actions/runs/{run_id}/approvals). It does not read
+# the job's result, so the job does no work. deploy/README.md explains the
+# gate and the settings to make by hand on GitHub.
+#
+# An approval of a commit also approves every commit before it that is not
+# deployed yet, changes to .github/workflows/ and deploy/ included. Read
+# those changes before you approve.
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  approve:
+    # A fixed value. The gate settings on the machine name this environment.
+    environment: chocolate
+    runs-on: [self-hosted, linux, x64, incus]
+    timeout-minutes: 5
+    steps:
+      - run: echo "A person approved the deploy of ${GITHUB_SHA}."

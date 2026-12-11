@@ -8,23 +8,32 @@
 #
 #  1. Reads the newest commit on the branch from the GitHub API, without a
 #     token.
-#  2. Takes it only if it is on the branch, newer than the deployed commit,
-#     its check run `check` has the conclusion success, and its check run
-#     `test-incus` has the conclusion success or the commit has no run of
+#  2. If that commit is not deployed, finds the newest commit on the branch
+#     after the deployed commit that a person approved (the approval gate,
+#     #72). Only the review record of a run of the approval workflow counts:
+#     see decide_approval.
+#  3. Takes that commit only if it is on the branch, newer than the deployed
+#     commit, its check run `check` has the conclusion success, and its check
+#     run `test-incus` has the conclusion success or the commit has no run of
 #     that workflow. Only check runs from GitHub Actions count.
-#  3. Waits until no turn is running, for 1 hour at most. The wait start is in
+#  4. Waits until no turn is running, for 1 hour at most. The wait start is in
 #     a file, so a reboot does not reset it.
-#  4. Updates, and checks that the services answer. If not, it restores the
+#  5. Updates, and checks that the services answer. If not, it restores the
 #     pre-update dump that this run made, installs the old commit, and turns
 #     auto-update off.
 #
-# Data from the GitHub API and from hd-control goes into git, paths, and
-# bash arithmetic as root, so each value is checked before it is used.
+# Data from the GitHub API and from hd-control goes into git, paths, URLs,
+# and bash arithmetic as root, so each value is checked before it is used.
+#
+# The GitHub API allows 60 calls each hour for each IP without a token, and
+# other users of this IP need some. api_get makes at most $auto_api_budget
+# calls in each hour.
 #
 # $state_dir/src is a checkout of the repo on this machine. It finds which
 # commit is newer, and gives the new deploy/ files to the update.
 
 auto_max_wait=${HD_AUTO_MAX_WAIT:-3600}
+auto_api_budget=30
 auto_units=(hd-auto-update.timer hd-auto-update.service)
 
 # --- Auto-update state: key=value lines in $state_dir/auto-update -----------
@@ -61,6 +70,58 @@ auto_result() {
 
 is_sha() { [[ $1 =~ ^[0-9a-f]{40}$ ]]; }
 is_number() { [[ $1 =~ ^[0-9]+$ ]]; }
+
+# --- Approval gate settings ------------------------------------------------
+
+# The gate settings of this install, from the install state. Flags of
+# `auto-update on` set the variables first.
+gate_settings() {
+  approval_env=${approval_env:-$(setting APPROVAL_ENV)}
+  approval_env=${approval_env:-chocolate}
+  approvers=${approvers:-$(setting APPROVERS)}
+  approval_workflow=${approval_workflow:-$(setting APPROVAL_WORKFLOW)}
+  approval_workflow=${approval_workflow:-.github/workflows/deploy-approval.yml}
+  approval_workflow_id=$(setting APPROVAL_WORKFLOW_ID)
+}
+
+# Prints why a gate setting is not valid, or nothing. The values go into
+# URLs and jq, so each one has a fixed form.
+gate_problem() {
+  # A name that starts with . could be .. in the URL.
+  if [[ ! $approval_env =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$ ]]; then
+    say "the environment name must have only letters, digits, ., _, and -, and must not start with ."
+  elif [[ -z $approvers ]]; then
+    say "no approver IDs are set. Give --approvers with the numeric GitHub user IDs of the people who approve deploys"
+  elif [[ ! $approvers =~ ^[1-9][0-9]{0,11}(,[1-9][0-9]{0,11}){0,19}$ ]]; then
+    say "the approver IDs must be numeric GitHub user IDs, separated by commas, such as 509475"
+  elif [[ ! $approval_workflow =~ ^\.github/workflows/[A-Za-z0-9_-][A-Za-z0-9._-]*\.ya?ml$ ]]; then
+    say "the approval workflow must be a file in .github/workflows/"
+  fi
+}
+
+# Checks the gate on GitHub for `auto-update on`, and sets
+# approval_workflow_id. Stops with a message if a part of the gate is not
+# there. Only the environment and the workflow are read here; the timer
+# trusts only the review record of each run.
+gate_check() {
+  local problem env wf id
+  problem=$(gate_problem)
+  [[ -z $problem ]] || die "$problem."
+  env=$(github_api "environments/$approval_env") ||
+    die "the environment $approval_env does not exist in $gh_repo, or GitHub does not answer. Make the environment first; see deploy/README.md."
+  jq -e '[.protection_rules | if type == "array" then .[] else empty end
+      | select(.type == "required_reviewers") | .reviewers
+      | if type == "array" then .[] else empty end] | length > 0' <<<"$env" >/dev/null 2>&1 ||
+    die "the environment $approval_env has no required reviewers. Add the person who approves deploys as its only required reviewer; see deploy/README.md."
+  jq -e '.deployment_branch_policy | type == "object"' <<<"$env" >/dev/null 2>&1 ||
+    die "the environment $approval_env allows deployments from all branches. Set its deployment branches to $branch only; see deploy/README.md."
+  wf=$(github_api "actions/workflows/${approval_workflow##*/}") ||
+    die "cannot read the workflow $approval_workflow of $gh_repo from the GitHub API. Is it on $branch?"
+  id=$(jq -r --arg path "$approval_workflow" \
+    'if .path == $path and .state == "active" and (.id | type) == "number" then .id else empty end' <<<"$wf" 2>/dev/null) || true
+  is_number "$id" || die "the workflow $approval_workflow of $gh_repo is not active, or the GitHub API gave another file."
+  approval_workflow_id=$id
+}
 
 # --- Decisions -------------------------------------------------------------
 
@@ -135,6 +196,112 @@ decide_commit() {
   auto_target=$head
 }
 
+# The runs of the approval workflow in the runs $1 (JSON), that the gate
+# accepts: from the stored workflow ID and path, for a push to the followed
+# branch, with a valid commit ID and a known status. Prints
+# "<commit> <run ID> <attempt> <status>" for each one, newest run first.
+# Fails if the runs are not a list. A run with other values is left out.
+gate_runs() {
+  jq -r --arg path "$approval_workflow" --argjson wf "$approval_workflow_id" --arg branch "$branch" '
+    if (.workflow_runs | type) != "array" then error("not a list")
+    else [.workflow_runs[] | select(type == "object"
+        and (.id | type) == "number" and (.run_attempt | type) == "number"
+        and .workflow_id == $wf and .path == $path and .event == "push"
+        and .head_branch == $branch
+        and (.head_sha | type) == "string" and (.head_sha | test("^[0-9a-f]{40}$"))
+        and (.status | IN("requested", "queued", "pending", "waiting", "in_progress", "completed")))]
+      | sort_by(-.id)[] | "\(.head_sha) \(.id) \(.run_attempt) \(.status)"
+    end' <<<"$1" 2>/dev/null
+}
+
+# The result of the review record $1 (JSON) of one run: approved if an entry
+# has the state approved, the environment $approval_env, and a user ID in
+# $approvers; none if not; unknown if the record is not a list of entries
+# in the expected form. GitHub documents the states approved, rejected, and
+# pending. Only approved counts.
+approval_state() {
+  jq -r --arg env "$approval_env" --arg ids "$approvers" '
+    ($ids | split(",") | map(tonumber)) as $ok
+    | if type != "array" then "unknown"
+      elif any(.[]; type != "object"
+          or (.state | IN("approved", "rejected", "pending") | not)
+          or (.user | type) != "object" or (.user.id | type) != "number"
+          or (.environments | type) != "array"
+          or any(.environments[]; type != "object" or (.name | type) != "string")) then "unknown"
+      elif any(.[]; .state == "approved" and (.user.id | IN($ok[]))
+          and any(.environments[]; .name == $env)) then "approved"
+      else "none" end' <<<"$1" 2>/dev/null || printf 'unknown\n'
+}
+
+# Finds the newest commit after the deployed commit $1 that a person
+# approved. An approval of a commit also approves the commits before it.
+# Sets auto_approved to that commit or to nothing, auto_pending and
+# auto_pending_run to the newest commit that waits for approval and its run,
+# and auto_reason. Returns 1 on an error, with the reason in auto_reason, or
+# with the failed GitHub API read in auto_api_failed.
+#
+# Only GET .../actions/runs/{id}/approvals counts. A deployment, a commit
+# status, or the job's result does not. The status of a run only selects
+# which records to read: a waiting run has no review yet, and a completed
+# run without an approval is not read again.
+find_approved() {
+  local deployed=$1 candidates runs lines approvals cached reviewed c sha id attempt status
+  auto_approved='' auto_pending='' auto_pending_run='' auto_reason='' auto_api_failed=''
+  if ! candidates=$(commits_after "$deployed"); then
+    auto_reason="cannot list the commits after ${deployed:0:12} in $src"
+    return 1
+  fi
+  if ! runs=$(api_get "actions/workflows/$approval_workflow_id/runs?event=push&branch=$branch&per_page=100"); then
+    auto_api_failed="the runs of $approval_workflow"
+    return 1
+  fi
+  if ! lines=$(gate_runs "$runs"); then
+    auto_reason="the runs of $approval_workflow from the GitHub API are not a list"
+    return 1
+  fi
+  cached=$(aget APPROVED)
+  reviewed=" $(aget REVIEWED) "
+  for c in $candidates; do
+    if ! is_sha "$c"; then
+      auto_reason="git gave a value that is not a commit ID"
+      return 1
+    fi
+    if [[ $c == "$cached" ]]; then
+      auto_approved=$c
+      break
+    fi
+    while read -r sha id attempt status; do
+      if [[ $sha != "$c" ]] || ! is_number "$id" || ! is_number "$attempt"; then continue; fi
+      if [[ $status == waiting ]]; then
+        if [[ -z $auto_pending ]]; then auto_pending=$c auto_pending_run=$id; fi
+        continue
+      fi
+      [[ $reviewed == *" $id.$attempt "* ]] && continue
+      if ! approvals=$(api_get "actions/runs/$id/approvals"); then
+        auto_api_failed="the approvals of the run $id"
+        return 1
+      fi
+      case $(approval_state "$approvals") in
+      approved)
+        auto_approved=$c
+        aset APPROVED "$c"
+        break 2
+        ;;
+      none) if [[ $status == completed ]]; then reviewed+="$id.$attempt "; fi ;;
+      *) say "Warning: the approvals of the run $id are not in the expected form. They do not count." ;;
+      esac
+    done <<<"$lines"
+  done
+  # Keep the newest 50, so the file does not grow.
+  aset REVIEWED "$(tr ' ' '\n' <<<"$reviewed" | sed '/^$/d' | tail -n 50 | tr '\n' ' ')"
+  if [[ -z $auto_approved ]]; then
+    auto_reason="no commit after ${deployed:0:12} has an approval in the environment $approval_env"
+    if [[ -n $auto_pending ]]; then
+      auto_reason+=". ${auto_pending:0:12} waits for approval: https://github.com/$gh_repo/actions/runs/$auto_pending_run"
+    fi
+  fi
+}
+
 # Decides on the wait for idle. Sets auto_idle to go (no turn runs), wait, or
 # force (turns still run after the maximum wait).
 # $1: the number of running turns. $2: the wait start in epoch seconds, or
@@ -155,6 +322,45 @@ decide_idle() {
 github_api() {
   curl -fsSL --max-time 30 -H 'Accept: application/vnd.github+json' \
     "https://api.github.com/repos/$gh_repo/$1"
+}
+
+# The times of the timer's GitHub API calls in the last hour.
+api_recent() {
+  local now t calls
+  now=$(date +%s)
+  read -ra calls <<<"$(aget API_CALLS)"
+  for t in "${calls[@]}"; do
+    if is_number "$t" && ((now - t < 3600)); then printf '%s ' "$t"; fi
+  done
+}
+# True when the timer made $auto_api_budget calls in the last hour.
+api_spent() {
+  local recent
+  read -ra recent <<<"$(api_recent)"
+  ((${#recent[@]} >= auto_api_budget))
+}
+# github_api for the timer. Fails without a call when the budget is used.
+api_get() {
+  local recent
+  api_spent && return 1
+  recent=$(api_recent)
+  aset API_CALLS "$recent$(date +%s)"
+  github_api "$1"
+}
+# Records a failed read of $1 from the GitHub API. Returns 0 if only the
+# call budget stopped it, because the next check goes on, and 1 if not.
+# Callers return with its result.
+api_failed() {
+  if api_spent; then
+    auto_result "no update: the timer used its $auto_api_budget GitHub API calls of the last hour. A later check goes on."
+    return 0
+  fi
+  auto_result "error: cannot read $1 from the GitHub API"
+  return 1
+}
+
+commits_after() {
+  git -C "$src" rev-list --topo-order "$1..origin/$branch"
 }
 
 commit_on_branch() {
@@ -266,23 +472,57 @@ auto_run() {
     auto_result "error: cannot read the deployed commit in hd-control, or it is not a commit ID"
     return 1
   fi
-  if ! head=$(github_api "branches/$branch" | jq -er .commit.sha) || ! is_sha "$head"; then
+  if [[ -n $(gate_problem) ]] || ! is_number "$approval_workflow_id"; then
+    auto_result "error: the approval gate is not set. Run: sudo deploy/hd-setup auto-update on --approvers <IDs>"
+    return 1
+  fi
+  if ! head=$(api_get "branches/$branch"); then
+    api_failed "the head of $branch in $gh_repo"
+    return
+  fi
+  if ! head=$(jq -er .commit.sha <<<"$head" 2>/dev/null) || ! is_sha "$head"; then
     auto_result "error: cannot read the head of $branch in $gh_repo from the GitHub API"
     return 1
   fi
   say "Deployed: ${deployed:0:12}. Head of $gh_repo $branch: ${head:0:12}."
-  if [[ $head != "$deployed" ]]; then
-    if ! git -C "$src" fetch --quiet origin "$branch"; then
-      auto_result "error: cannot fetch $branch into $src"
-      return 1
-    fi
-    if ! checks=$(github_api "commits/$head/check-runs?per_page=100") ||
-      ! runs=$(github_api "actions/workflows/incus.yml/runs?head_sha=$head&per_page=100"); then
-      auto_result "error: cannot read the checks of ${head:0:12} from the GitHub API"
-      return 1
-    fi
+  if [[ $head == "$deployed" ]]; then
+    aunset WAIT_SINCE
+    aunset PENDING
+    aunset PENDING_RUN
+    auto_result "no update: up to date at ${head:0:12}"
+    return 0
   fi
-  decide_commit "$deployed" "$head" "${checks:-}" "${runs:-}"
+  if ! git -C "$src" fetch --quiet origin "$branch"; then
+    auto_result "error: cannot fetch $branch into $src"
+    return 1
+  fi
+  if ! find_approved "$deployed"; then
+    if [[ -n $auto_api_failed ]]; then
+      api_failed "$auto_api_failed"
+      return
+    fi
+    auto_result "error: $auto_reason"
+    return 1
+  fi
+  if [[ -n $auto_pending ]]; then
+    aset PENDING "$auto_pending"
+    aset PENDING_RUN "$auto_pending_run"
+  else
+    aunset PENDING
+    aunset PENDING_RUN
+  fi
+  if [[ -z $auto_approved ]]; then
+    aunset WAIT_SINCE
+    auto_result "no update: $auto_reason"
+    return 0
+  fi
+  say "${auto_approved:0:12} is the newest commit that a person approved."
+  if ! checks=$(api_get "commits/$auto_approved/check-runs?per_page=100") ||
+    ! runs=$(api_get "actions/workflows/incus.yml/runs?head_sha=$auto_approved&per_page=100"); then
+    api_failed "the checks of ${auto_approved:0:12}"
+    return
+  fi
+  decide_commit "$deployed" "$auto_approved" "$checks" "$runs"
   if [[ -z $auto_target ]]; then
     # A wait start belongs to one target. A later target starts a new wait.
     aunset WAIT_SINCE
@@ -385,6 +625,18 @@ auto_update_on() {
   [[ $(setting ROLE) == control ]] ||
     die "auto-update runs only on the control plane's machine, because it waits until no turn runs."
   [[ -n $gh_repo ]] || die "auto-update reads GitHub, but the repo is $repo_url."
+  gate_check
+  save_setting APPROVAL_ENV "$approval_env"
+  save_setting APPROVERS "$approvers"
+  save_setting APPROVAL_WORKFLOW "$approval_workflow"
+  # Stored once. If the file is deleted or made again, its new ID does not
+  # match, and the timer deploys nothing until `auto-update on` runs again.
+  save_setting APPROVAL_WORKFLOW_ID "$approval_workflow_id"
+  # Approvals found with other gate settings do not count.
+  aunset APPROVED
+  aunset REVIEWED
+  aunset PENDING
+  aunset PENDING_RUN
   if [[ ! -d $src/.git ]]; then
     git clone --quiet "$repo_url" "$src"
     change "checkout of $repo_url in $src"
@@ -405,7 +657,7 @@ auto_update_on() {
   fi
   made "unit hd-auto-update.service"
   put_unit hd-auto-update.timer "$deploy/hd-auto-update.timer"
-  say "Auto-update is on. It follows $branch of $gh_repo."
+  say "Auto-update is on. It follows $branch of $gh_repo, and deploys a commit only after a person with the GitHub user ID $approvers approves it in the environment $approval_env."
 }
 
 auto_update_off() {
@@ -432,7 +684,15 @@ auto_status() {
     say "off"
   fi
   if exists --project hd info hd-control; then say "deployed commit: $(deployed_commit)"; fi
-  local last since updating
+  say "approval gate: environment ${approval_env:-not set}, approver IDs ${approvers:-not set}, workflow $approval_workflow (ID ${approval_workflow_id:-not set})"
+  local last since updating sha id
+  sha=$(aget APPROVED)
+  if is_sha "$sha"; then say "newest approved commit: $sha"; fi
+  sha=$(aget PENDING)
+  id=$(aget_number PENDING_RUN)
+  if is_sha "$sha" && [[ -n $id ]]; then
+    say "waits for approval: $sha. Approve it at https://github.com/${gh_repo}/actions/runs/$id"
+  fi
   last=$(aget_number LAST_CHECK)
   if [[ -n $last ]]; then say "last check: $(date -u -d "@$last" '+%F %T UTC')"; fi
   last=$(aget LAST_RESULT)
