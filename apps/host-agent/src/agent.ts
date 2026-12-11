@@ -41,6 +41,8 @@ export const RELAY_SOCKET = "/run/holographic-donkey/relay.sock";
  * connection.
  */
 export const RUNNER_SOCKET = "/run/holographic-donkey/agent-runner.sock";
+export const BUILD_TEMPLATE_NOT_SUPPORTED_REASON =
+  "This host agent does not run build-template jobs yet. Use the build-template command.";
 export const NOT_SUPPORTED_REASON =
   "This host agent does not serve terminal and portal channels until phase 3.";
 
@@ -300,6 +302,11 @@ export class HostAgent {
   }
 
   private runJob(job: Job): Promise<JobOutput> {
+    if (job.kind === "build-template") {
+      return Promise.reject(
+        new JobFailure("internal", BUILD_TEMPLATE_NOT_SUPPORTED_REASON),
+      );
+    }
     const { huskId } = job;
     switch (job.kind) {
       case "spawn":

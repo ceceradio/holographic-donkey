@@ -649,8 +649,11 @@ test("the git credential helper gets a read token for the project's repo and is 
 });
 
 test("the host agent drops a connection after three missed heartbeats", async () => {
-  // FakeControlPlane accepts with this interval but never sends a heartbeat.
-  const cp = new FakeControlPlane({ heartbeatIntervalMs: 100 });
+  // This control plane accepts with this interval but never sends a heartbeat.
+  const cp = new FakeControlPlane({
+    heartbeatIntervalMs: 100,
+    heartbeats: false,
+  });
   const { wire } = await setup({ cp });
   expect(cp.isConnected("chocolate")).toBe(true);
   await Bun.sleep(250);
