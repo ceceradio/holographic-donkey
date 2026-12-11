@@ -23,7 +23,7 @@ The model proxy from `packages/model-proxy` is mounted at `/model-proxy` on the 
 | `PORTAL_DOMAIN` | The portal domain for phase 3, such as `husks.example-portals.lan`. The server refuses to start if it shares a registrable domain with `WEB_ORIGIN`. |
 | `DATABASE_URL` | Postgres. |
 | `REDIS_URL` | Redis, for the job queue and login rate limits. |
-| `CREDENTIAL_KEY_FILE` | The key that encrypts credentials and GitHub tokens at rest. Make it with `hd key create`. Keep it out of Postgres and its backups. |
+| `CREDENTIAL_KEY_FILE` | The key that encrypts credentials, GitHub tokens, and secrets for husks at rest. Make it with `hd key create`. Keep it out of Postgres and its backups. |
 | `TRUST_PROXY` | `1` to take the client IP from the last `X-Forwarded-For` entry. Set it only behind Caddy. |
 | `HUSK_TEMPLATE` | The stopped template VM a host copies for a new husk. |
 | `WEB_DIST_DIR` | The built web UI to serve, if any. |

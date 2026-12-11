@@ -33,9 +33,9 @@ The browser never reads these cookies. Do not keep any token in `localStorage`.
 
 A request with no valid session gets 401 `unauthenticated`. A request in the wrong stage gets 403 `second-factor-required`. A session expires after 7 days with no request, or 30 days after login.
 
-**Recent authentication.** Sensitive actions need a session that authenticated again in the last 10 minutes, with `POST /api/auth/reauth`. Without it, the server returns 403 `reauth-required`. A stolen session then cannot add its own passkey or make new recovery codes. The sensitive actions are marked **(reauth)** in the tables below: add or delete a passkey, TOTP setup and delete, new recovery codes, set or delete the Anthropic credential, disconnect GitHub, and every admin route. Two exceptions: the first second factor in stage `enroll` needs no reauth, and `PUT /api/me/password` checks `currentPassword` instead. Login, a second-factor check, and invite accept also count as recent authentication.
+**Recent authentication.** Sensitive actions need a session that authenticated again in the last 10 minutes, with `POST /api/auth/reauth`. Without it, the server returns 403 `reauth-required`. A stolen session then cannot add its own passkey or make new recovery codes. The sensitive actions are marked **(reauth)** in the tables below: add or delete a passkey, TOTP setup and delete, new recovery codes, set or delete the Anthropic credential, set or delete a secret, disconnect GitHub, and every admin route. Two exceptions: the first second factor in stage `enroll` needs no reauth, and `PUT /api/me/password` checks `currentPassword` instead. Login, a second-factor check, and invite accept also count as recent authentication.
 
-**Logs** never contain passwords, session IDs, CSRF tokens, invite tokens, the GitHub `state` or `code`, turn tokens, GitHub tokens, or Anthropic credentials. The server logs a route's pattern, such as `/api/invites/:token`, not its path or query string.
+**Logs** never contain passwords, session IDs, CSRF tokens, invite tokens, the GitHub `state` or `code`, turn tokens, GitHub tokens, Anthropic credentials, or secret values. The server logs a route's pattern, such as `/api/invites/:token`, not its path or query string.
 
 **Access.** Every thread, project, and husk route checks that the user is a member or the owner. If the user has no access, or the item does not exist, the server returns 404 `not-found`, so a response never shows that another user's item exists. Admin routes return 403 `forbidden` for a user who is not an admin.
 
@@ -49,11 +49,11 @@ A request with no valid session gets 401 `unauthenticated`. A request in the wro
 
 | Status | Codes |
 | --- | --- |
-| 400 | `invalid-request`, `weak-password` |
+| 400 | `invalid-request`, `weak-password`, `invalid-name`, `reserved-name`, `invalid-value` |
 | 401 | `unauthenticated`, `invalid-credentials` |
 | 403 | `origin-mismatch`, `csrf-invalid`, `second-factor-required`, `reauth-required`, `forbidden`, `repo-not-reachable` |
 | 404 | `not-found`, `invite-invalid`, `user-not-found` |
-| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads` |
+| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `too-many-secrets` |
 | 415 | `unsupported-media-type` |
 | 429 | `rate-limited`, with a `Retry-After` header and `retryAfterSeconds` in the body |
 | 500 | `internal` |
@@ -174,6 +174,30 @@ A project belongs to the user who made it. Only the owner can see or change it.
 | `GET /api/projects/:id` | | `{ project }` | |
 | `PATCH /api/projects/:id` | `{ baseBranch?, huskSize?, githubIdentity? }` | `{ project }` | |
 | `DELETE /api/projects/:id` | | 204 | 409 `project-has-threads`. |
+
+## Secrets
+
+Secrets go to `~/.env` in husks (#80). **Personal** secrets go to the husks of threads that the user created. **Project** secrets go to each husk of the project; only the project's owner can see their names and change them. If a personal and a project secret have the same name, the husk gets the personal value.
+
+The server stores each value encrypted and never sends it back. The routes give names and update times only. The audit log records `secret.changed` and `secret.removed` with `{ scope, name }`, never the value.
+
+| Method and path | Body | Response | Notes |
+| --- | --- | --- | --- |
+| `GET /api/me/secrets` | | `{ secrets: { name, updatedAt }[] }` | Sorted by name. |
+| `PUT /api/me/secrets/:name` | `{ value }` | `{ secret: { name, updatedAt } }` | **(reauth)** Adds or replaces. |
+| `DELETE /api/me/secrets/:name` | | 204 | **(reauth)** 404 `not-found` if there is no such secret. |
+| `GET /api/projects/:id/secrets` | | `{ secrets: { name, updatedAt }[] }` | Project owner only; 404 `not-found` for other users. |
+| `PUT /api/projects/:id/secrets/:name` | `{ value }` | `{ secret: { name, updatedAt } }` | **(reauth)** Project owner only. |
+| `DELETE /api/projects/:id/secrets/:name` | | 204 | **(reauth)** Project owner only. 404 `not-found` if there is no such secret. |
+
+Rules for `PUT`:
+
+- 400 `invalid-name`: the name does not match `^[A-Za-z_][A-Za-z0-9_]{0,127}$`.
+- 400 `reserved-name`: the name is `HOME`, `PATH`, `USER`, `LOGNAME`, or `SHELL`, or starts with `HD_`, `ANTHROPIC_`, or `CLAUDE_`.
+- 400 `invalid-value`: the value is not a string of 1 to 65,536 bytes of UTF-8 with no NUL byte. Newlines are allowed. The error never contains the value.
+- 409 `too-many-secrets`: the scope already has 100 secrets. A replace of an existing name is still allowed.
+
+Deleting a project deletes its secrets. Deleting a user deletes their personal secrets.
 
 ## Threads
 

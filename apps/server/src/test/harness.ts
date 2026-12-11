@@ -157,6 +157,8 @@ export interface Harness {
   clock: { t: number };
   /** Every log line the server wrote. */
   lines: string[];
+  /** Every key and value the server wrote to Redis. */
+  kvWrites: string[];
   github: FakeGithub;
   anthropic: FakeAnthropic;
   base: string;
@@ -174,6 +176,17 @@ export async function startServer(
   const db = await createTestDb();
   const kv = new MemoryKv();
   kv.now = () => clock.t;
+  const kvWrites: string[] = [];
+  const set = kv.set.bind(kv);
+  const hset = kv.hset.bind(kv);
+  kv.set = (key, value, ttl) => {
+    kvWrites.push(key, value);
+    return set(key, value, ttl);
+  };
+  kv.hset = (key, field, value) => {
+    kvWrites.push(key, field, value);
+    return hset(key, field, value);
+  };
   const config: Config = {
     webOrigin: WEB_ORIGIN,
     portalDomain: "husks.example-portals.lan",
@@ -204,6 +217,7 @@ export async function startServer(
     db,
     clock,
     lines,
+    kvWrites,
     github,
     anthropic,
     base: `http://127.0.0.1:${web.port}`,

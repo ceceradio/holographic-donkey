@@ -5,6 +5,7 @@ import {
   checkProtocolVersion,
   decodeHostMessage,
   decodeStreamFrame,
+  type EnvAnswer,
   encodeControl,
   type Frame,
   type HostMessage,
@@ -37,6 +38,11 @@ export interface HubHandlers {
     hostId: string,
     request: TokenRequest,
   ): Promise<TokenResponse["response"]>;
+  /**
+   * Answers `env.request` for a husk at spawn or wake. It checks that the
+   * husk is on this host. The answer holds secret values: never log it.
+   */
+  env(hostId: string, huskId: string): Promise<EnvAnswer>;
   huskState(hostId: string, report: HuskStateReport): Promise<void>;
   /** Called after a host registers and its pending jobs are resent. */
   registered(hostId: string): Promise<void>;
@@ -377,6 +383,41 @@ export class HostHub {
           type: "token.response",
           requestId: message.requestId,
           response,
+        });
+        return;
+      }
+      case "env.request": {
+        const unavailable: EnvAnswer = {
+          ok: false,
+          error: {
+            code: "unavailable",
+            message: "The control plane could not read the secrets.",
+          },
+        };
+        const answer: EnvAnswer = this.handlers
+          ? await this.handlers
+              .env(hostId, message.huskId)
+              .catch((error: unknown) => {
+                // Only the error's name: no message can carry a value.
+                this.log.error("env request failed", {
+                  hostId,
+                  huskId: message.huskId,
+                  errorName: error instanceof Error ? error.name : "unknown",
+                });
+                return unavailable;
+              })
+          : unavailable;
+        if (!answer.ok) {
+          this.log.warn("env request refused", {
+            hostId,
+            huskId: message.huskId,
+            code: answer.error.code,
+          });
+        }
+        this.send(connection, {
+          type: "env.response",
+          requestId: message.requestId,
+          ...answer,
         });
         return;
       }

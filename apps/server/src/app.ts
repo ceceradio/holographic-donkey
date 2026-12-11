@@ -30,12 +30,14 @@ import { authRoutes } from "./routes/auth.ts";
 import { githubConnections, githubRoutes } from "./routes/github.ts";
 import { meRoutes } from "./routes/me.ts";
 import { projectRoutes } from "./routes/projects.ts";
+import { secretRoutes } from "./routes/secrets.ts";
 import {
   memberThread,
   storedEvents,
   threadRoutes,
   threadView,
 } from "./routes/threads.ts";
+import { Secrets } from "./secrets.ts";
 import type { Services } from "./services.ts";
 import { Turns } from "./turns.ts";
 
@@ -158,10 +160,17 @@ export function createApp(deps: AppDeps): App {
     jobTimeoutMs: deps.jobTimeoutMs,
     now,
   });
-  const services: Services = { ...partial, turns };
+  const secrets = new Secrets({
+    db,
+    box: deps.box,
+    audit: partial.audit,
+    now,
+  });
+  const services: Services = { ...partial, turns, secrets };
   sessions.onRevoke = (ids) => events.closeSessions(ids, 4401);
   hub.handlers = {
     token: (hostId, request) => turns.token(hostId, request),
+    env: (hostId, huskId) => secrets.envFor(hostId, huskId),
     huskState: (hostId, report) => turns.huskState(hostId, report),
     registered: (hostId) => turns.hostRegistered(hostId),
     disconnected: () => {},
@@ -195,6 +204,7 @@ export function createApp(deps: AppDeps): App {
     ...adminRoutes(services),
     ...githubRoutes(services),
     ...projectRoutes(services),
+    ...secretRoutes(services),
     ...threadRoutes(services),
   );
 
