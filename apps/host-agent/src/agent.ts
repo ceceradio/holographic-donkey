@@ -8,6 +8,7 @@ import {
   encodeControl,
   type Frame,
   type HostMessage,
+  HUSK_ENV_PATH,
   type HuskState,
   isReservedEnvName,
   type Job,
@@ -340,6 +341,7 @@ export class HostAgent {
             await this.driver.wake(huskId);
             await this.writeEnv(huskId, entries);
           } catch (error) {
+            await this.dropOldEnv(huskId);
             this.setState(
               huskId,
               "failed",
@@ -418,6 +420,36 @@ export class HostAgent {
     return { kind: "spawn", huskId };
   }
 
+  /**
+   * After a failed wake, the VM can run with its old env file, which can
+   * still hold a removed secret. Remove the file as root; if that fails,
+   * pause the VM, so it does not run with the old file.
+   */
+  private async dropOldEnv(huskId: string): Promise<void> {
+    try {
+      const output = await this.driver.exec(
+        huskId,
+        ["rm", "-f", "--", HUSK_ENV_PATH],
+        { user: "root" },
+      );
+      if (output.exitCode === 0) return;
+      this.log(
+        `removing ${HUSK_ENV_PATH} in husk ${huskId} failed: exit code ${output.exitCode}`,
+      );
+    } catch (error) {
+      this.log(
+        `removing ${HUSK_ENV_PATH} in husk ${huskId} failed: ${errorMessage(error)}`,
+      );
+    }
+    try {
+      await this.driver.pause(huskId);
+    } catch (error) {
+      this.log(
+        `pausing husk ${huskId} after a failed wake failed: ${errorMessage(error)}`,
+      );
+    }
+  }
+
   /** Throws unless the husk exists and, when `states` is given, is in one of them. */
   private expectState(huskId: string, states?: HuskState[]): void {
     const state = this.husks.get(huskId);
@@ -460,12 +492,12 @@ export class HostAgent {
     huskId: string,
     request: TokenAsk,
   ): Promise<TokenAnswer> {
-    return this.ask((requestId) => ({
+    return this.ask<TokenAnswer>((requestId) => ({
       type: "token.request",
       requestId,
       huskId,
       request,
-    })) as Promise<TokenAnswer>;
+    }));
   }
 
   /**
@@ -474,11 +506,11 @@ export class HostAgent {
    * The error has the control plane's message, which never contains a value.
    */
   private async huskEnv(huskId: string): Promise<EnvEntry[]> {
-    const answer = (await this.ask((requestId) => ({
+    const answer = await this.ask<EnvAnswer>((requestId) => ({
       type: "env.request",
       requestId,
       huskId,
-    }))) as EnvAnswer;
+    }));
     if (!answer.ok) {
       throw new Error(`cannot get the husk's secrets: ${answer.error.message}`);
     }
@@ -496,21 +528,25 @@ export class HostAgent {
     return writeEnvFile(this.driver, huskId, entries);
   }
 
-  /** Sends a request now, or once the connection is back, until `tokenTimeoutMs`. */
-  private ask(
+  /**
+   * Sends a request now, or once the connection is back, until
+   * `tokenTimeoutMs`. `A` is the answer type of the request's message type;
+   * `answered()` resolves only a request of the answered type.
+   */
+  private ask<A extends TokenAnswer | EnvAnswer>(
     message: (requestId: string) => TokenRequest | EnvRequest,
-  ): Promise<TokenAnswer | EnvAnswer> {
+  ): Promise<A> {
     const requestId = `request-${this.nextRequestId++}`;
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         this.pendingRequests.delete(requestId);
-        resolve(unavailable("The control plane did not answer in time."));
+        resolve(unavailable("The control plane did not answer in time.") as A);
       }, this.options.tokenTimeoutMs ?? 30_000);
       const pending: PendingRequest = {
         message: message(requestId),
         resolve: (answer) => {
           clearTimeout(timer);
-          resolve(answer);
+          resolve(answer as A);
         },
       };
       this.pendingRequests.set(requestId, pending);

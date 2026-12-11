@@ -95,7 +95,7 @@ push "$root/husk/husk-env.sh" /etc/profile.d/holographic-donkey-env.sh 0644
 # At the top, because Ubuntu's bash.bashrc returns at once in a
 # non-interactive shell.
 incus "${project[@]}" exec "$name" -- sh -euc '
-  { echo ". /etc/profile.d/holographic-donkey-env.sh"; cat /etc/bash.bashrc; } > /etc/bash.bashrc.new
+  { echo "[ -r /etc/profile.d/holographic-donkey-env.sh ] && . /etc/profile.d/holographic-donkey-env.sh"; cat /etc/bash.bashrc; } > /etc/bash.bashrc.new
   chmod 644 /etc/bash.bashrc.new
   mv /etc/bash.bashrc.new /etc/bash.bashrc
 '

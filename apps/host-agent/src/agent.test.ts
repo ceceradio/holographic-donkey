@@ -520,6 +520,53 @@ test("a wake whose env.request fails leaves the husk paused, with a reason and n
   expect(wire.invalid).toEqual([]);
 });
 
+test("a wake whose env file write fails removes the old file, or pauses the VM if that fails too", async () => {
+  for (const removeWorks of [true, false]) {
+    let failWrite = false;
+    const driver = new FakeDriver({
+      exec: (_husk, command) => {
+        if (failWrite && command.includes(HUSK_ENV_PATH)) {
+          const remove = command[0] === "rm";
+          if (!remove || !removeWorks) {
+            return { exitCode: 1, stdout: "", stderr: "disk full" };
+          }
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    const cp = new FakeControlPlane({
+      tokens: projectTokens,
+      env: () => ({
+        ok: true,
+        entries: [{ name: "PROBE_TOKEN", value: "secret-not-real" }],
+      }),
+    });
+    const { wire } = await setup({ driver, cp });
+    await cp.sendJob("chocolate", spawn);
+    await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+    failWrite = true;
+    const result = await cp.sendJob("chocolate", {
+      kind: "wake",
+      huskId: "husk-1",
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.message).toContain(HUSK_ENV_PATH);
+    expect(result.error.message).not.toContain("secret-not-real");
+    expect(cp.stateReports.at(-1)?.state).toBe("failed");
+    // The old file is removed as root, after the failed write.
+    const remove = driver.execs.at(-1);
+    expect(remove?.command).toEqual(["rm", "-f", "--", HUSK_ENV_PATH]);
+    expect(remove?.options.user).toBe("root");
+    // If the remove fails too, the VM does not keep running with the old file.
+    expect(driver.husks.get("husk-1")?.state).toBe(
+      removeWorks ? "running" : "paused",
+    );
+    expect(wire.invalid).toEqual([]);
+    for (const agent of agents.splice(0)) agent.stop();
+  }
+});
+
 test("a spawn whose env.request fails fails the husk", async () => {
   const cp = new FakeControlPlane({
     tokens: projectTokens,
