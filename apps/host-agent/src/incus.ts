@@ -91,10 +91,8 @@ async function collect(
     stdout: "pipe",
     stderr: "pipe",
   });
-  if (options.stdin !== undefined && child.stdin) {
-    child.stdin.write(options.stdin);
-    await child.stdin.end();
-  }
+  // Start the timer before the stdin write: a process that never reads its
+  // stdin blocks the write, and only the kill ends it.
   let timedOut = false;
   const timer = options.timeoutMs
     ? setTimeout(() => {
@@ -102,6 +100,15 @@ async function collect(
         child.kill();
       }, options.timeoutMs)
     : undefined;
+  if (options.stdin !== undefined && child.stdin) {
+    const stdin = child.stdin;
+    // Not awaited: the result comes when the process exits, also if the
+    // write never ends. A write to a killed process fails; ignore that.
+    void (async () => {
+      stdin.write(options.stdin as string);
+      await stdin.end();
+    })().catch(() => {});
+  }
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
