@@ -11,10 +11,16 @@
 #
 # The first control install needs HD_WEB_HOST, such as hd-chocolate.local.
 # Later runs take it from server.env. The first host install needs HD_HOST_ID.
+# HD_BRANCH is the branch to follow (default: main).
 #
 # The same command updates: it refuses to move to an older commit, dumps the
 # database before the checkout moves (control only), runs `bun install
 # --frozen-lockfile`, builds, runs `migrate`, and restarts the service.
+#
+# The auto-update rolls back with HD_ROLLBACK=1: then it accepts an older
+# commit and makes no dump. With HD_RESTORE_DUMP=<dump> (control only), it
+# stops hd-server and restores the dump into a new database before `migrate`.
+# It stops if the dump does not exist.
 set -euo pipefail
 
 role=${1:-}
@@ -30,6 +36,8 @@ fi
 
 deploy=$(cd "$(dirname "$0")" && pwd)
 repo_url=${HD_REPO_URL:-https://github.com/ceceradio/holographic-donkey.git}
+branch=${HD_BRANCH:-main}
+rollback=${HD_ROLLBACK:-}
 base=/opt/holographic-donkey
 app=$base/app
 etc=/etc/holographic-donkey
@@ -57,27 +65,31 @@ install -d -m 0755 "$base"
 if [[ ! -d $app/.git ]]; then
   git clone --quiet "$repo_url" "$app"
 fi
-git -C "$app" fetch --quiet origin main
+git -C "$app" fetch --quiet origin "$branch"
 target=$(git -C "$app" rev-parse --verify --quiet "$commit^{commit}") || {
   echo "$commit is not a commit in $repo_url." >&2
   exit 1
 }
-if ! git -C "$app" merge-base --is-ancestor "$target" origin/main; then
-  echo "$commit is not on origin/main." >&2
+if ! git -C "$app" merge-base --is-ancestor "$target" "origin/$branch"; then
+  echo "$commit is not on origin/$branch." >&2
   exit 1
 fi
 current=$(cat "$base/installed-commit" 2>/dev/null || true)
-if [[ -n $current ]] && ! git -C "$app" merge-base --is-ancestor "$current" "$target"; then
+if [[ -z $rollback && -n $current ]] && ! git -C "$app" merge-base --is-ancestor "$current" "$target"; then
   echo "$target is older than the installed commit $current. Install a newer commit." >&2
   exit 1
 fi
-if [[ $role == control && -n $current && $current != "$target" ]]; then
+if [[ -z $rollback && $role == control && -n $current && $current != "$target" ]]; then
   # A dump before the new code touches the database, so a bad migration
   # never loses data.
   install -d -m 0700 -o postgres -g postgres /var/backups/holographic-donkey
   dump=/var/backups/holographic-donkey/pre-update-${current:0:12}-${target:0:12}.dump
-  runuser -u postgres -- sh -c 'umask 077 && pg_dump --format=custom --file="$1" hd' sh "$dump"
+  # A dump that stops in the middle keeps the .part name, so a rollback
+  # never restores it.
+  runuser -u postgres -- sh -c 'umask 077 && pg_dump --format=custom --file="$1.part" hd && mv "$1.part" "$1"' sh "$dump"
   echo "Dumped the database to $dump"
+  # Keep the 5 newest pre-update dumps.
+  ls -1t /var/backups/holographic-donkey/pre-update-*.dump | tail -n +6 | xargs -r rm --
 fi
 git -C "$app" checkout --quiet --detach "$target"
 
@@ -128,6 +140,19 @@ if [[ $role == control ]]; then
 
   step "Web UI build"
   (cd "$app/apps/web" && bun run build >/dev/null)
+
+  if [[ -n ${HD_RESTORE_DUMP:-} ]]; then
+    if [[ ! -f $HD_RESTORE_DUMP ]]; then
+      echo "The dump $HD_RESTORE_DUMP does not exist. The database was not changed." >&2
+      exit 1
+    fi
+    step "Restore $HD_RESTORE_DUMP"
+    # A new database, so no table of the failed update stays.
+    systemctl stop hd-server
+    runuser -u postgres -- dropdb --if-exists --force hd
+    runuser -u postgres -- createdb --owner hd hd
+    runuser -u postgres -- pg_restore --exit-on-error --dbname hd "$HD_RESTORE_DUMP"
+  fi
 
   step "Migrate"
   hd migrate

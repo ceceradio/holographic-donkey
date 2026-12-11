@@ -27,7 +27,7 @@ It does these steps. Each step first checks the current state, and makes no chan
 3. Lets the Incus API listen on `10.77.0.1:8443`, if it does not listen yet. If UFW is active, it adds the UFW rules that the bridges need; see [UFW](#ufw).
 4. Makes two restricted Incus projects: `hd` for the containers, and `husks` for the husk VMs, with the limits you chose. The husks' network device has port isolation, so husks do not reach each other.
 5. Makes two unprivileged Ubuntu 24.04 containers in `hd`: `hd-control` (`10.77.0.10`, 2 CPU, 6 GiB) and `hd-host` (`10.77.0.11`, 1 CPU, 1 GiB). A proxy device sends port 443 of the LAN address to Caddy in `hd-control`.
-6. In `hd-control`: Postgres and Redis on localhost only, Bun at the version in `package.json` (checked against [`bun.sha256`](bun.sha256)), the server from a checkout of `main`, the web UI, and Caddy with its own certificate authority (`tls internal`). It makes the credential key and runs `migrate`.
+6. In `hd-control`: Postgres and Redis on localhost only, Bun at the version in `package.json` (checked against [`bun.sha256`](bun.sha256)), the server from a checkout of the branch (default: `main`), the web UI, and Caddy with its own certificate authority (`tls internal`). It makes the credential key and runs `migrate`.
 7. In `hd-host`: the host agent, with a restricted Incus certificate that works only in the project `husks`, and a host token from the control plane.
 8. On the machine: a nightly database backup, and an mDNS name for the web UI if the name ends in `.local`.
 9. Builds the husk template `husk-base` in `husks` with [`husk/build-base.sh`](../husk/build-base.sh).
@@ -63,8 +63,9 @@ At the end, it prints the next steps:
 | --- | --- |
 | `install` | Sets up everything above, or repairs what is not correct |
 | `add-host` | On a second machine: only `hd-host` and the project `husks`, for an existing control plane |
-| `update [--commit <c>]` | Moves both containers to a newer commit on `main` (default: the newest), runs `migrate`, and restarts. It dumps the database first. If `husk/` or `packages/agent-runner/` changed, it rebuilds the template. It refuses an older commit. |
-| `status` | Shows the objects that `hd-setup` made, the containers, the services, and for each host agent its last connect or disconnect and its last capacity report |
+| `update [--commit <c>]` | Moves both containers to a newer commit on the branch (default: the newest), runs `migrate`, and restarts. It dumps the database first, and keeps the 5 newest pre-update dumps. If `husk/` or `packages/agent-runner/` changed, it rebuilds the template. It refuses an older commit. |
+| `auto-update on` \| `off` | Turns on or off the timer that updates by itself when CI passes on the branch. Off by default; see [Auto-update](#auto-update). |
+| `status` | Shows the objects that `hd-setup` made, the containers, the services, for each host agent its last connect or disconnect and its last capacity report, and the state of auto-update |
 | `uninstall` | Removes every container, project, network, ACL, trusted certificate, UFW rule, and service that `hd-setup` made, and nothing else. It keeps a final database dump in `/var/backups/holographic-donkey` and the credential key in `/var/backups/holographic-donkey-key`. Give `--purge` to delete those too. Incus stays installed. |
 
 Run `hd-setup` with no command to see every option.
@@ -76,6 +77,40 @@ git pull && sudo deploy/hd-setup update
 ```
 
 To go back after a bad update, restore the dump that the update made in `hd-control` (`/var/backups/holographic-donkey/pre-update-<old>-<new>.dump`) with `pg_restore --clean`.
+
+`install` and `add-host` record the repo and the branch in the install state: the repo from `HD_REPO_URL` (default: this repo), and the branch from `--branch` (default: `main`). `update` and auto-update use the same repo and branch, so a fork works too.
+
+## Auto-update
+
+Auto-update updates the control plane's machine by itself when a new commit on the branch passes CI. It is **off by default**: `install` does not turn it on. Turn it on or off on the control plane's machine:
+
+```sh
+sudo deploy/hd-setup auto-update on
+sudo deploy/hd-setup auto-update off
+```
+
+Both commands are idempotent. `on` installs `hd-auto-update.timer` and `hd-auto-update.service`, and records them in the install state, so `uninstall` removes them. It also makes a checkout of the repo in `/var/lib/holographic-donkey/src` and copies `deploy/` to `/var/lib/holographic-donkey/deploy`, which the timer runs.
+
+Every 5 minutes, the timer does these steps:
+
+1. It reads the newest commit on the branch from the GitHub API, without a token. The repo must be on GitHub.
+2. It takes the commit only if the commit is newer than the deployed commit, its check run `check` has the conclusion `success`, and its check run `test-incus` has the conclusion `success` or has no run. `test-incus` runs only for a commit that changes the paths in `.github/workflows/incus.yml`. Any other state, such as pending, failure, or cancelled, means no update, and the timer checks again later.
+3. It waits until no turn is `running`. If turns still run 1 hour after the first wait started, it updates anyway. The wait start is in a file, so a reboot does not reset it.
+4. It updates the same way as `update`. Then it checks that `hd-server` answers with HTTP 200 or 401, that `hd-host-agent` runs, and that both still do 10 seconds later.
+
+A lock stops two updates at the same time. `install`, `add-host`, `update`, and `uninstall` take the same lock, so they do not run during an auto-update.
+
+If the install of the new commit fails, or the services do not answer after the restart, auto-update **rolls back**: it installs the old commit again and starts the old server. If the update made a pre-update dump, it first restores that dump into a new database. If the update stopped before the dump, the new code did not touch the database, so it does not restore anything. If a reboot stops an update in the middle, the next check does not try again: it turns auto-update off and tells you to check the install by hand. Then it turns itself off, so a broken commit does not try again in a loop. `hd-setup status` shows the reason. To turn auto-update on again after a rollback:
+
+1. Read the reason in `sudo deploy/hd-setup status` and the steps in `journalctl -u hd-auto-update`.
+2. Fix the cause, usually with a new commit on the branch.
+3. Run `sudo deploy/hd-setup auto-update on`. This clears the reason, and the next check updates to the newest commit that passes CI.
+
+`hd-setup status` shows whether auto-update is on, the deployed commit, the last check time, the last result, and any wait for idle. `journalctl -u hd-auto-update` shows each step of each check.
+
+**With auto-update on, a merge to the followed branch runs as root on this machine** within 5 minutes after CI passes: the timer runs the new commit's `deploy/` files as root. Branch protection on that branch is then the limit on who gets root here. Turn auto-update on only for a branch that only trusted people can merge to.
+
+Auto-update runs only on the control plane's machine, because it reads the running turns from the database. **A second machine (`add-host`) does not update by itself.** After each auto-update, run `sudo deploy/hd-setup update` on each second machine, so its host agent runs the same commit as the control plane.
 
 ## A second machine
 
@@ -140,6 +175,7 @@ The credential key is a file, so it is never in the database dumps.
 | `husk-input.nft`, `hd-husk-input.service` | The nftables rule that keeps husks away from the machine, except DHCP and DNS |
 | `lib.sh`, `bun.sha256` | Functions that both scripts use, with the Zabbly key fingerprint, and the checksums of the Bun releases. When `packageManager` in `package.json` moves to a new Bun version, add its lines to `bun.sha256`. |
 | `backup.sh`, `hd-backup.service`, `hd-backup.timer` | The nightly database backup, on the machine |
+| `auto-update.sh`, `hd-auto-update.service`, `hd-auto-update.timer` | Auto-update, on the control plane's machine. `auto-update.test.ts` tests its decisions without Incus. |
 | `hd-mdns.service` | The mDNS name of the web UI, on the machine |
 | `hd-docker-forward.service` | Only on a machine with Docker; see below |
 
@@ -167,11 +203,12 @@ Husks get nothing else on the machine: `husk-input.nft` drops all other traffic 
 
 ## On chocolate
 
-`chocolate` already runs Incus for `orb-vms`, `ci-vms`, and other projects. Run `install` there with the names and limits from #51:
+`chocolate` already runs Incus for `orb-vms`, `ci-vms`, and other projects. Run `install` there with the names and limits from #51, and turn on auto-update:
 
 ```sh
 sudo deploy/hd-setup install --web-host hd-chocolate.local \
   --husk-cpu 8 --husk-memory 12GiB --husk-instances 4 --husk-disk 70GiB
+sudo deploy/hd-setup auto-update on
 ```
 
 The limits fit the stopped 2 GiB template, two 4 GiB husks, and one 2 GiB template rebuild at the same time.

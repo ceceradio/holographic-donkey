@@ -5,7 +5,9 @@
 #
 #   hd-setup install    the control plane and a host agent on this machine
 #   hd-setup add-host   only a host agent, for an existing control plane
-#   hd-setup update     move to a newer commit on main and migrate
+#   hd-setup update     move to a newer commit on the branch and migrate
+#   hd-setup auto-update on|off|run
+#                       update by itself when the branch passes CI
 #   hd-setup status     show what runs
 #   hd-setup uninstall  remove what install or add-host made
 #
@@ -25,6 +27,8 @@ backups=/var/backups/holographic-donkey
 key_keep=/var/backups/holographic-donkey-key
 image=images:ubuntu/24.04
 control_internal_name=hd-control.internal
+# shellcheck source=auto-update.sh
+. "$deploy/auto-update.sh"
 
 usage() {
   cat >&2 <<'EOF'
@@ -35,15 +39,20 @@ Commands:
              (container hd-host) on this machine.
   add-host   Only a host agent on this machine, for a control plane on
              another machine. Give the host token on stdin or at the prompt.
-  update     Move to a newer commit on main, migrate, and restart.
+  update     Move to a newer commit on the branch, migrate, and restart.
+  auto-update on|off
+             Turn on or off the timer that updates to each new commit on
+             the branch when its CI passes and no turn runs. Off by default.
   status     Show the containers, projects, services, and connection.
   uninstall  Remove what install or add-host made. Keeps a final database
              dump and the credential key unless you give --purge.
 
 Options:
   --yes                  Use the defaults and do not ask.
-  --commit <commit>      A commit on main for install, add-host, or update.
-                         Default: origin/main.
+  --commit <commit>      A commit on the branch for install, add-host, or
+                         update. Default: the head of the branch.
+  --branch <name>        install, add-host: the branch to install and update
+                         from. Default: main. HD_REPO_URL sets the repo.
   --web-host <name>      install: the web UI's host name.
                          Default: hd-<this host's name>.local.
   --lan-address <ip>     This machine's LAN address. Default: the address of
@@ -496,7 +505,7 @@ install_app() {
 
 ensure_control() {
   step "Control plane in hd-control"
-  install_app hd-control control HD_WEB_HOST="$web_host" HD_REPO_URL="$repo_url"
+  install_app hd-control control HD_WEB_HOST="$web_host" HD_REPO_URL="$repo_url" HD_BRANCH="$branch"
   local root=/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt
   wait_for 30 in_ctl test -f "$root" || die "Caddy made no root certificate."
   local tmp
@@ -511,7 +520,7 @@ ensure_control() {
 
 ensure_host_agent() {
   step "Host agent in hd-host"
-  install_app hd-host host HD_HOST_ID="$host_id" HD_REPO_URL="$repo_url"
+  install_app hd-host host HD_HOST_ID="$host_id" HD_REPO_URL="$repo_url" HD_BRANCH="$branch"
   local etc=/etc/holographic-donkey crt fingerprint
   if ! in_host test -f "$etc/incus/client.key"; then
     in_host runuser -u hdhost -- openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 \
@@ -732,8 +741,29 @@ common_settings() {
   host_id=${host_id:-$(hostname -s)}
   [[ $host_id =~ ^[A-Za-z0-9._-]{1,128}$ ]] || die "the host ID may have only letters, digits, ., _, and -."
   save_setting HOST_ID "$host_id"
-  repo_url=${HD_REPO_URL:-https://github.com/ceceradio/holographic-donkey.git}
-  commit=${commit:-origin/main}
+  repo_settings
+  save_setting REPO_URL "$repo_url"
+  save_setting BRANCH "$branch"
+  commit=${commit:-origin/$branch}
+}
+
+# The repo and the branch that install, update, and auto-update use.
+repo_settings() {
+  repo_url=${HD_REPO_URL:-$(setting REPO_URL)}
+  repo_url=${repo_url:-https://github.com/ceceradio/holographic-donkey.git}
+  branch=${branch:-$(setting BRANCH)}
+  branch=${branch:-main}
+  if [[ $branch == -* || $(git check-ref-format --branch "$branch" 2>/dev/null) != "$branch" ]]; then
+    die "$branch is not a valid branch name."
+  fi
+  gh_repo=$(github_repo "$repo_url" || true)
+  src=$state_dir/src
+}
+
+# The lock that install, add-host, update, uninstall, and the auto-update
+# timer share, so no two of them change the install at the same time.
+take_lock() {
+  update_lock || die "another hd-setup command or an auto-update runs. Try again later."
 }
 
 summary() {
@@ -748,6 +778,7 @@ cmd_install() {
   [[ $(id -u) == 0 ]] || die "run hd-setup as root."
   plan_limits
   preflight control
+  take_lock
   common_settings
   save_limits
   web_host=${web_host:-$(setting WEB_HOST)}
@@ -797,6 +828,7 @@ cmd_add_host() {
   fi
   plan_limits
   preflight host
+  take_lock
   common_settings
   save_limits
   control_ip=${control_address:-$(setting CONTROL_ADDRESS)}
@@ -825,22 +857,34 @@ cmd_update() {
   [[ $(id -u) == 0 ]] || die "run hd-setup as root."
   role=$(setting ROLE)
   [[ -n $role ]] || die "nothing is installed. Run install or add-host first."
-  commit=${commit:-origin/main}
-  local name kind old new
+  take_lock
+  repo_settings
+  commit=${commit:-origin/$branch}
+  local name old new
   for name in hd-control hd-host; do
     [[ $name == hd-control && $role != control ]] && continue
-    kind=host
-    [[ $name == hd-control ]] && kind=control
     step "Update $name"
     old=$(incus exec --project hd "$name" -- cat /opt/holographic-donkey/installed-commit)
     incus file push --project hd -r "$deploy" "$name/opt/holographic-donkey/" >/dev/null
-    incus exec --project hd "$name" -- /opt/holographic-donkey/deploy/install.sh "$kind" "$commit"
+    incus exec --project hd "$name" -- env HD_BRANCH="$branch" \
+      /opt/holographic-donkey/deploy/install.sh "${name#hd-}" "$commit"
     new=$(incus exec --project hd "$name" -- cat /opt/holographic-donkey/installed-commit)
   done
-  if [[ $old != "$new" ]] && ! in_host git -C /opt/holographic-donkey/app diff --quiet "$old" "$new" -- husk packages/agent-runner; then
-    step "Rebuild husk-base: husk/ or packages/agent-runner/ changed"
-    in_host runuser -u hdhost -- /opt/holographic-donkey/deploy/build-husk-base.sh
-  fi
+  rebuild_template "$old" "$new"
+  # The auto-update timer runs its own copy of deploy/. Give it these files.
+  if [[ -f /etc/systemd/system/hd-auto-update.timer ]]; then copy_deploy "$deploy"; fi
+}
+
+cmd_auto_update() {
+  [[ $(id -u) == 0 ]] || die "run hd-setup as root."
+  [[ -n $(setting ROLE) ]] || die "nothing is installed. Run install first."
+  repo_settings
+  case "$1" in
+  on) auto_update_on ;;
+  off) auto_update_off ;;
+  run) auto_run ;;
+  *) usage ;;
+  esac
 }
 
 cmd_status() {
@@ -884,6 +928,8 @@ cmd_status() {
     say "hd-host: $(in_host systemctl is-active hd-host-agent)"
     in_host journalctl -u hd-host-agent -n 3 --no-pager -o cat
   fi
+  repo_settings
+  auto_status
 }
 
 cmd_uninstall() {
@@ -894,6 +940,7 @@ cmd_uninstall() {
     read -rp "Delete the containers, the husks, and the projects hd and husks? Type yes: " answer </dev/tty
     [[ $answer == yes ]] || die "stopped."
   fi
+  take_lock
   if exists --project hd info hd-control && [[ $purge != 1 ]]; then
     step "Keep the data"
     install -d -m 0700 "$backups" "$key_keep"
@@ -998,8 +1045,14 @@ cmd_uninstall() {
 command=${1:-}
 [[ -n $command ]] || usage
 shift
+auto_action=''
+if [[ $command == auto-update ]]; then
+  auto_action=${1:-}
+  [[ -n $auto_action ]] || usage
+  shift
+fi
 assume_yes=0 remote_hosts=0 purge=0
-commit='' web_host='' lan_address='' lan_subnet='' net='' host_id='' control_address='' ca_file=''
+commit='' branch='' web_host='' lan_address='' lan_subnet='' net='' host_id='' control_address='' ca_file=''
 husk_cpu='' husk_memory='' husk_instances='' husk_disk=''
 while (($#)); do
   case "$1" in
@@ -1007,6 +1060,7 @@ while (($#)); do
   --remote-hosts) remote_hosts=1 ;;
   --purge) purge=1 ;;
   --commit) commit=${2:?} && shift ;;
+  --branch) branch=${2:?} && shift ;;
   --web-host) web_host=${2:?} && shift ;;
   --lan-address) lan_address=${2:?} && shift ;;
   --lan-subnet) lan_subnet=${2:?} && shift ;;
@@ -1027,6 +1081,7 @@ case "$command" in
 install) cmd_install ;;
 add-host) cmd_add_host ;;
 update) cmd_update ;;
+auto-update) cmd_auto_update "$auto_action" ;;
 status) cmd_status ;;
 uninstall) cmd_uninstall ;;
 *) usage ;;

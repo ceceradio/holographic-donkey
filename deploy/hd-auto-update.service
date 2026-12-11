@@ -1,0 +1,12 @@
+# On the control plane's machine: one auto-update check. hd-auto-update.timer
+# starts it, and `hd-setup auto-update on` installs it. It runs the copy of
+# deploy/ in /var/lib/holographic-donkey/deploy. `journalctl -u
+# hd-auto-update` shows each step.
+[Unit]
+Description=Holographic Donkey auto-update
+After=incus.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/var/lib/holographic-donkey/deploy/hd-setup auto-update run
