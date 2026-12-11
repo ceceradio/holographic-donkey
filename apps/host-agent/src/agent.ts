@@ -29,6 +29,7 @@ import {
 import { type HuskDriver, type HuskProcess, JobFailure } from "./driver.ts";
 import {
   cloneRepo,
+  ENV_FILE_TIMEOUT_MS,
   HUSK_FILES,
   installHuskFiles,
   REPO_DIR,
@@ -333,19 +334,26 @@ export class HostAgent {
         });
       case "wake":
         return this.withLock(huskId, async () => {
-          this.expectState(huskId, ["paused", "stopped"]);
+          this.expectState(huskId, ["paused", "stopped", "running"]);
+          // A husk that runs already had its wake cut short, such as by a
+          // host agent restart, so its env file can be old. Do not start
+          // the VM again, but write the file again.
+          const running = this.husks.get(huskId) === "running";
           // Get the secrets before the VM runs: if this fails, the husk
           // stays paused or stopped.
-          const entries = await this.huskEnv(huskId);
+          const entries = running ? undefined : await this.huskEnv(huskId);
           try {
-            await this.driver.wake(huskId);
-            await this.writeEnv(huskId, entries);
+            if (!running) await this.driver.wake(huskId);
+            await this.writeEnv(
+              huskId,
+              entries ?? (await this.huskEnv(huskId)),
+            );
           } catch (error) {
-            await this.dropOldEnv(huskId);
+            const outcome = await this.dropOldEnv(huskId);
             this.setState(
               huskId,
               "failed",
-              `wake failed: ${errorMessage(error)}`,
+              `wake failed: ${errorMessage(error)}; ${outcome}`,
             );
             throw error;
           }
@@ -423,16 +431,17 @@ export class HostAgent {
   /**
    * After a failed wake, the VM can run with its old env file, which can
    * still hold a removed secret. Remove the file as root; if that fails,
-   * pause the VM, so it does not run with the old file.
+   * pause the VM, and if that fails too, stop it, so it does not run with
+   * the old file. Returns what it did, for the husk's state reason.
    */
-  private async dropOldEnv(huskId: string): Promise<void> {
+  private async dropOldEnv(huskId: string): Promise<string> {
     try {
       const output = await this.driver.exec(
         huskId,
         ["rm", "-f", "--", HUSK_ENV_PATH],
-        { user: "root" },
+        { user: "root", timeoutMs: ENV_FILE_TIMEOUT_MS },
       );
-      if (output.exitCode === 0) return;
+      if (output.exitCode === 0) return `removed the old ${HUSK_ENV_PATH}`;
       this.log(
         `removing ${HUSK_ENV_PATH} in husk ${huskId} failed: exit code ${output.exitCode}`,
       );
@@ -443,11 +452,21 @@ export class HostAgent {
     }
     try {
       await this.driver.pause(huskId);
+      return `could not remove the old ${HUSK_ENV_PATH}, so paused the VM`;
     } catch (error) {
       this.log(
         `pausing husk ${huskId} after a failed wake failed: ${errorMessage(error)}`,
       );
     }
+    try {
+      await this.driver.stop(huskId);
+      return `could not remove the old ${HUSK_ENV_PATH} or pause the VM, so stopped the VM`;
+    } catch (error) {
+      this.log(
+        `stopping husk ${huskId} after a failed wake failed: ${errorMessage(error)}`,
+      );
+    }
+    return `could not remove the old ${HUSK_ENV_PATH}, pause the VM, or stop the VM, so the VM can run with the old file`;
   }
 
   /** Throws unless the husk exists and, when `states` is given, is in one of them. */

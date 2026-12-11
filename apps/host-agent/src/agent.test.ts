@@ -21,6 +21,7 @@ import {
   type Frame,
   formatEnvFile,
   HUSK_ENV_PATH,
+  type HuskState,
   type Job,
   type JobResult,
   STREAM_INITIAL_WINDOW,
@@ -34,7 +35,7 @@ import {
   NOT_SUPPORTED_REASON,
 } from "./agent.ts";
 import { keepConnected } from "./connection.ts";
-import { spawnProcess } from "./driver.ts";
+import { JobFailure, spawnProcess } from "./driver.ts";
 import { FakeDriver, FakeProcess } from "./fake-driver.ts";
 import { cloneRepo, HUSK_FILES, REPO_DIR } from "./husk-files.ts";
 import { JobStore } from "./job-store.ts";
@@ -520,18 +521,32 @@ test("a wake whose env.request fails leaves the husk paused, with a reason and n
   expect(wire.invalid).toEqual([]);
 });
 
-test("a wake whose env file write fails removes the old file, or pauses the VM if that fails too", async () => {
-  for (const removeWorks of [true, false]) {
+test("a wake whose env file write fails removes the old file, or pauses or stops the VM", async () => {
+  // What fails after the write fails, and what the host agent then does.
+  const cases: { fail: string[]; state: HuskState; reason: string }[] = [
+    { fail: [], state: "running", reason: "removed the old" },
+    { fail: ["rm"], state: "paused", reason: "so paused the VM" },
+    { fail: ["rm", "pause"], state: "stopped", reason: "so stopped the VM" },
+    {
+      fail: ["rm", "pause", "stop"],
+      state: "running",
+      reason: "can run with the old file",
+    },
+  ];
+  for (const { fail, state, reason } of cases) {
     let failWrite = false;
     const driver = new FakeDriver({
       exec: (_husk, command) => {
         if (failWrite && command.includes(HUSK_ENV_PATH)) {
-          const remove = command[0] === "rm";
-          if (!remove || !removeWorks) {
+          if (command[0] !== "rm" || fail.includes("rm")) {
             return { exitCode: 1, stdout: "", stderr: "disk full" };
           }
         }
         return { exitCode: 0, stdout: "", stderr: "" };
+      },
+      before: (action) => {
+        if (failWrite && fail.includes(action))
+          throw new Error(`${action} broke`);
       },
     });
     const cp = new FakeControlPlane({
@@ -553,18 +568,97 @@ test("a wake whose env file write fails removes the old file, or pauses the VM i
     if (result.ok) return;
     expect(result.error.message).toContain(HUSK_ENV_PATH);
     expect(result.error.message).not.toContain("secret-not-real");
-    expect(cp.stateReports.at(-1)?.state).toBe("failed");
+    // The state reason says what happened to the old file and the VM.
+    await settle();
+    const report = cp.stateReports.at(-1);
+    expect(report?.state).toBe("failed");
+    expect(report?.reason).toContain(reason);
     // The old file is removed as root, after the failed write.
-    const remove = driver.execs.at(-1);
+    const remove = driver.execs.find((e) => e.command[0] === "rm");
     expect(remove?.command).toEqual(["rm", "-f", "--", HUSK_ENV_PATH]);
     expect(remove?.options.user).toBe("root");
-    // If the remove fails too, the VM does not keep running with the old file.
-    expect(driver.husks.get("husk-1")?.state).toBe(
-      removeWorks ? "running" : "paused",
-    );
+    expect(driver.husks.get("husk-1")?.state).toBe(state);
     expect(wire.invalid).toEqual([]);
     for (const agent of agents.splice(0)) agent.stop();
   }
+});
+
+test("the env file write and remove have a timeout, and a timed-out write fails the wake", async () => {
+  let hang = false;
+  const driver = new FakeDriver({
+    exec: (_husk, command, options) => {
+      // The fake driver plays the Incus driver's timeout.
+      if (hang && command[0] === "bash" && command.includes(HUSK_ENV_PATH)) {
+        throw new JobFailure(
+          "timeout",
+          `bash ran longer than ${options.timeoutMs} ms`,
+        );
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+  const { cp, wire } = await setup({ driver });
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  hang = true;
+  const result = await cp.sendJob("chocolate", {
+    kind: "wake",
+    huskId: "husk-1",
+  });
+  expect(result.ok ? undefined : result.error.code).toBe("timeout");
+  const envExecs = driver.execs.filter((e) =>
+    e.command.includes(HUSK_ENV_PATH),
+  );
+  expect(envExecs.map((e) => e.command[0])).toEqual(["bash", "bash", "rm"]);
+  for (const e of envExecs) expect(e.options.timeoutMs).toBe(30_000);
+  // The lock is free: the next job for the husk runs.
+  expect(
+    (await cp.sendJob("chocolate", { kind: "delete", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a wake of a husk that already runs writes the env file again without a new start", async () => {
+  // A host agent that restarted during a wake finds the VM running.
+  let answer: EnvAnswer = {
+    ok: true,
+    entries: [{ name: "PROBE_TOKEN", value: "secret-not-real" }],
+  };
+  const driver = new FakeDriver();
+  driver.husks.set("husk-1", {
+    state: "running",
+    template: spawn.template,
+    size: project.huskSize,
+  });
+  const cp = new FakeControlPlane({ tokens: projectTokens, env: () => answer });
+  const { wire } = await setup({ driver, cp });
+  expect(
+    (await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  expect(driver.calls.get("wake:husk-1")).toBeUndefined();
+  const write = driver.execs.at(-1);
+  expect(write?.command).toContain(HUSK_ENV_PATH);
+  expect(write?.options.stdin).toContain("PROBE_TOKEN");
+
+  // If the env.request fails, the running VM loses its old file.
+  answer = {
+    ok: false,
+    error: { code: "unavailable", message: "the database is down" },
+  };
+  const failed = await cp.sendJob("chocolate", {
+    kind: "wake",
+    huskId: "husk-1",
+  });
+  expect(failed.ok).toBe(false);
+  expect(driver.execs.at(-1)?.command).toEqual([
+    "rm",
+    "-f",
+    "--",
+    HUSK_ENV_PATH,
+  ]);
+  await settle();
+  expect(cp.stateReports.at(-1)?.state).toBe("failed");
+  expect(wire.invalid).toEqual([]);
 });
 
 test("a spawn whose env.request fails fails the husk", async () => {

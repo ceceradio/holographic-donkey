@@ -210,6 +210,10 @@ export class IncusDriver implements HuskDriver {
     await this.waitForAgent(name);
   }
 
+  async stop(huskId: string): Promise<void> {
+    await this.run(["stop", "--force", "--", vmName(huskId)]);
+  }
+
   async remove(huskId: string): Promise<void> {
     await this.run(["delete", "-f", "--", vmName(huskId)]).catch((error) => {
       if (!/not found/i.test(error.message)) throw error;

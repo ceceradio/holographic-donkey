@@ -139,6 +139,13 @@ chmod 600 "$tmp"
 mv -fT "$tmp" "$1"`;
 
 /**
+ * How long writing or removing the env file may take. A hung `incus exec`, or
+ * a husk process that stops the script, then fails the step instead of
+ * holding the job and the husk's lock.
+ */
+export const ENV_FILE_TIMEOUT_MS = 30_000;
+
+/**
  * Writes `HUSK_ENV_PATH` in the husk with `formatEnvFile(entries)`, owner
  * husk:husk, mode 0600. With no entries, the file has only its header, so a
  * removed secret leaves the husk. The values go on stdin only, and an error
@@ -152,7 +159,11 @@ export async function writeEnvFile(
   const output = await driver.exec(
     huskId,
     ["bash", "-c", WRITE_ENV_SCRIPT, "bash", HUSK_ENV_PATH],
-    { user: "husk", stdin: formatEnvFile(entries) },
+    {
+      user: "husk",
+      stdin: formatEnvFile(entries),
+      timeoutMs: ENV_FILE_TIMEOUT_MS,
+    },
   );
   if (output.exitCode !== 0) {
     throw new Error(
