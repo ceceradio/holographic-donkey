@@ -144,6 +144,7 @@ export function GithubPage() {
 /** The setup prompt for an admin, with a copy button. */
 function GithubAppSetup({ origin }: { origin: string }) {
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
   const prompt = githubAppSetupPrompt(origin);
   return (
     <div className="app-setup">
@@ -155,11 +156,22 @@ function GithubAppSetup({ origin }: { origin: string }) {
       <button
         type="button"
         onClick={() =>
-          navigator.clipboard.writeText(prompt).then(() => setCopied(true))
+          navigator.clipboard.writeText(prompt).then(
+            () => {
+              setCopied(true);
+              setCopyFailed(false);
+            },
+            () => setCopyFailed(true),
+          )
         }
       >
         {copied ? "Copied" : "Copy prompt"}
       </button>
+      {copyFailed && (
+        <p className="notice" role="status">
+          The copy did not work. Select the prompt and copy it by hand.
+        </p>
+      )}
     </div>
   );
 }

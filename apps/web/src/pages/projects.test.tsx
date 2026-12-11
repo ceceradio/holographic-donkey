@@ -46,9 +46,13 @@ describe("Settings › GitHub", () => {
         },
       },
     });
-    await step(() => button(page, "Copy prompt").click());
-    expect(copied).toBe(prompt);
-    expect(button(page, "Copied")).toBeDefined();
+    try {
+      await step(() => button(page, "Copy prompt").click());
+      expect(copied).toBe(prompt);
+      expect(button(page, "Copied")).toBeDefined();
+    } finally {
+      Reflect.deleteProperty(navigator, "clipboard");
+    }
   });
 
   test("links to the GitHub App install page on github.com", async () => {
