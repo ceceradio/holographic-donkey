@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { EnvEntrySchema } from "./env.ts";
 import {
   GithubTokenRequestSchema,
   GithubTokenResponseSchema,
@@ -145,6 +146,9 @@ export const ExecJobSchema = z.strictObject({
  * sends every job. The output names the template, which later `spawn` jobs
  * give as `template`. A failed build has no template, and its error message
  * says why it failed, such as a failed setup or a changed runner unit.
+ *
+ * `.agents/setup` gets the project's secrets as environment variables. The
+ * host agent gets them with `env.request`, never from this job.
  */
 export const BuildTemplateJobSchema = z.strictObject({
   kind: z.literal("build-template"),
@@ -153,6 +157,13 @@ export const BuildTemplateJobSchema = z.strictObject({
   baseCommit: z
     .string()
     .regex(/^[0-9a-f]{40}$/, "expected a full lowercase commit SHA"),
+  /**
+   * The project's secrets version: a counter that each change to a project
+   * secret increments. It is not a value. The host agent puts it in the
+   * template's name, such as `tpl-<project>-<commit>-s<version>`, so a
+   * rebuild at the same commit gets a new name.
+   */
+  secretsVersion: z.int().min(0),
 });
 
 export const JobSchema = z.discriminatedUnion("kind", [
@@ -374,6 +385,71 @@ export const TokenResponseSchema = z.strictObject({
 });
 export type TokenResponse = z.infer<typeof TokenResponseSchema>;
 
+// Secrets for a husk's environment (#80). Only the host agent sends
+// `env.request`, for its own steps. It is not a kind of `token.request`, so
+// the relay never forwards it, and code in a husk cannot ask for values.
+// Values never travel in a job or a job result: Redis keeps jobs, and the
+// control plane resends them.
+
+/**
+ * Asks for the entries of a husk's `HUSK_ENV_PATH` file. The host agent sends
+ * it in a `spawn` job, after the clone, and in a `wake` job, before the VM
+ * starts. The control plane answers only for a husk on the calling host that
+ * is not `deleted` or `failed`. It gives the project's secrets and the thread
+ * creator's personal secrets, with the personal value for a name in both,
+ * and without reserved names.
+ *
+ * In a `build-template` job, `huskId` holds the build job's ID. Then the
+ * control plane answers only while that job runs and only to the host it
+ * sent the job to, with the project's secrets and no personal secrets.
+ */
+export const EnvRequestSchema = z.strictObject({
+  type: z.literal("env.request"),
+  /** Unique per connection; matches the response. */
+  requestId: IdSchema,
+  huskId: IdSchema,
+});
+export type EnvRequest = z.infer<typeof EnvRequestSchema>;
+
+export const EnvErrorSchema = z.strictObject({
+  /**
+   * `husk-not-found`: no such husk or running build on the calling host, or
+   * the husk is `deleted` or `failed`. `unavailable`: the control plane
+   * could not read the secrets. The host agent fails the job in both cases.
+   */
+  code: z.enum(["husk-not-found", "unavailable"]),
+  /** Never contains a value. */
+  message: z.string().min(1),
+});
+export type EnvError = z.infer<typeof EnvErrorSchema>;
+
+/**
+ * The answer to `env.request`. `entries` has each name at most once, and may
+ * be empty. The host agent then writes a file with no entries, so a removed
+ * secret leaves the husk.
+ */
+export const EnvResponseSchema = z.discriminatedUnion("ok", [
+  z.strictObject({
+    type: z.literal("env.response"),
+    requestId: IdSchema,
+    ok: z.literal(true),
+    entries: z
+      .array(EnvEntrySchema)
+      .refine(
+        (entries) =>
+          new Set(entries.map((e) => e.name)).size === entries.length,
+        "expected each name at most once",
+      ),
+  }),
+  z.strictObject({
+    type: z.literal("env.response"),
+    requestId: IdSchema,
+    ok: z.literal(false),
+    error: EnvErrorSchema,
+  }),
+]);
+export type EnvResponse = z.infer<typeof EnvResponseSchema>;
+
 /** Every JSON control message a host agent sends. */
 export const HostMessageSchema = z.union([
   RegisterSchema,
@@ -384,6 +460,7 @@ export const HostMessageSchema = z.union([
   StreamCloseSchema,
   StreamCreditSchema,
   TokenRequestSchema,
+  EnvRequestSchema,
 ]);
 export type HostMessage = z.infer<typeof HostMessageSchema>;
 
@@ -399,5 +476,6 @@ export const ControlPlaneMessageSchema = z.union([
   StreamCreditSchema,
   TerminalResizeSchema,
   TokenResponseSchema,
+  EnvResponseSchema,
 ]);
 export type ControlPlaneMessage = z.infer<typeof ControlPlaneMessageSchema>;

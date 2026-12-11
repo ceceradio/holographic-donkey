@@ -12,6 +12,8 @@ import {
 import {
   CapacityMessageSchema,
   ControlPlaneMessageSchema,
+  EnvRequestSchema,
+  EnvResponseSchema,
   HeartbeatSchema,
   HostMessageSchema,
   HuskStateReportSchema,
@@ -197,12 +199,41 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
     {
       type: "job",
       jobId: "job-6",
-      job: { kind: "build-template", project, baseCommit: "a".repeat(40) },
+      job: {
+        kind: "build-template",
+        project,
+        baseCommit: "a".repeat(40),
+        secretsVersion: 0,
+      },
     },
     {
       type: "job",
       jobId: "job-6",
-      job: { kind: "build-template", project, baseCommit: "main" },
+      job: {
+        kind: "build-template",
+        project,
+        baseCommit: "main",
+        secretsVersion: 0,
+      },
+    },
+  ],
+  [
+    "job (build-template without a secrets version)",
+    JobMessageSchema,
+    {
+      type: "job",
+      jobId: "job-6",
+      job: {
+        kind: "build-template",
+        project,
+        baseCommit: "a".repeat(40),
+        secretsVersion: 3,
+      },
+    },
+    {
+      type: "job",
+      jobId: "job-6",
+      job: { kind: "build-template", project, baseCommit: "a".repeat(40) },
     },
   ],
   [
@@ -518,6 +549,59 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
     { token, expiresAt: at },
     { token },
   ],
+  // Host protocol: secrets
+  [
+    "env.request",
+    EnvRequestSchema,
+    { type: "env.request", requestId: "env-1", huskId: "husk-1" },
+    { type: "env.request", requestId: "env-1" },
+  ],
+  [
+    "env.response",
+    EnvResponseSchema,
+    {
+      type: "env.response",
+      requestId: "env-1",
+      ok: true,
+      entries: [{ name: "NPM_TOKEN", value: "test-token-not-real" }],
+    },
+    {
+      type: "env.response",
+      requestId: "env-1",
+      ok: true,
+      entries: [{ name: "NPM-TOKEN", value: "test-token-not-real" }],
+    },
+  ],
+  [
+    "env.response (a name twice)",
+    EnvResponseSchema,
+    { type: "env.response", requestId: "env-1", ok: true, entries: [] },
+    {
+      type: "env.response",
+      requestId: "env-1",
+      ok: true,
+      entries: [
+        { name: "A", value: "1" },
+        { name: "A", value: "2" },
+      ],
+    },
+  ],
+  [
+    "env.response (error)",
+    EnvResponseSchema,
+    {
+      type: "env.response",
+      requestId: "env-1",
+      ok: false,
+      error: { code: "husk-not-found", message: "This host has no such husk." },
+    },
+    {
+      type: "env.response",
+      requestId: "env-1",
+      ok: false,
+      error: { code: "no-active-turn", message: "no" },
+    },
+  ],
   [
     "GitHub token request",
     GithubTokenRequestSchema,
@@ -561,6 +645,20 @@ test("the direction unions accept only their own side's messages", () => {
   ).toBe(false);
 });
 
+test("env messages travel only from the host agent to the control plane and back", () => {
+  const request = { type: "env.request", requestId: "env-1", huskId: "h" };
+  const response = {
+    type: "env.response",
+    requestId: "env-1",
+    ok: true,
+    entries: [],
+  };
+  expect(HostMessageSchema.safeParse(request).success).toBe(true);
+  expect(ControlPlaneMessageSchema.safeParse(request).success).toBe(false);
+  expect(ControlPlaneMessageSchema.safeParse(response).success).toBe(true);
+  expect(HostMessageSchema.safeParse(response).success).toBe(false);
+});
+
 test("control messages reject unknown fields, so a typo fails loudly", () => {
   expect(
     JobAckSchema.safeParse({ type: "job.ack", jobId: "j", jobID: "j" }).success,
@@ -575,6 +673,8 @@ describe("the relay rejects malformed POST /token bodies", () => {
     ],
     ["no kind", {}],
     ["an unknown kind", { kind: "ssh" }],
+    // Secrets are not a token kind, so code in a husk cannot ask for them.
+    ["an env request", { kind: "env" }],
     ["a github request without a repo", { kind: "github", permission: "read" }],
     [
       "a github request with an unknown permission",

@@ -48,7 +48,12 @@ const spawn: Job = {
 
 test("a build-template job returns the template it made, or the reason it failed", async () => {
   const baseCommit = "0123456789abcdef0123456789abcdef01234567";
-  const build: Job = { kind: "build-template", project, baseCommit };
+  const build: Job = {
+    kind: "build-template",
+    project,
+    baseCommit,
+    secretsVersion: 0,
+  };
   const host = new FakeHostAgent({
     hostId: "chocolate",
     buildTemplate: (job) =>
@@ -84,7 +89,7 @@ test("a build-template job returns the template it made, or the reason it failed
   expect(cp.stateReports).toEqual([]);
 });
 
-test("by default a build-template job names its template after the project and commit", async () => {
+test("by default a build-template job names its template after the project, commit, and secrets version", async () => {
   const host = new FakeHostAgent({ hostId: "chocolate" });
   const cp = new FakeControlPlane();
   await connect(host, cp);
@@ -92,12 +97,13 @@ test("by default a build-template job names its template after the project and c
     kind: "build-template",
     project,
     baseCommit: "0123456789abcdef0123456789abcdef01234567",
+    secretsVersion: 7,
   });
   expect(result).toEqual({
     ok: true,
     output: {
       kind: "build-template",
-      template: "template-project-1-0123456789ab",
+      template: "template-project-1-0123456789ab-s7",
     },
   });
 });
@@ -362,6 +368,57 @@ test("token requests from a husk reach the control plane and come back", async (
   expect(github.ok && github.kind === "github" && github.identity.kind).toBe(
     "creator",
   );
+});
+
+test("env requests reach the control plane and come back with the test's entries", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  const seen: string[] = [];
+  const cp = new FakeControlPlane({
+    env: (request) => {
+      seen.push(request.huskId);
+      return request.huskId === "husk-1"
+        ? {
+            ok: true,
+            entries: [{ name: "NPM_TOKEN", value: "test-token-not-real" }],
+          }
+        : {
+            ok: false,
+            error: {
+              code: "husk-not-found",
+              message: "This host has no such husk.",
+            },
+          };
+    },
+  });
+  await connect(host, cp);
+
+  expect(await host.requestEnv("husk-1")).toEqual({
+    ok: true,
+    entries: [{ name: "NPM_TOKEN", value: "test-token-not-real" }],
+  });
+  expect(await host.requestEnv("husk-2")).toEqual({
+    ok: false,
+    error: { code: "husk-not-found", message: "This host has no such husk." },
+  });
+  expect(seen).toEqual(["husk-1", "husk-2"]);
+});
+
+test("by default the control plane answers env requests with no entries", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  expect(await host.requestEnv("husk-1")).toEqual({ ok: true, entries: [] });
+});
+
+test("a host agent with the protocol version before this one is rejected", async () => {
+  const host = new FakeHostAgent({
+    hostId: "chocolate",
+    protocolVersion: PROTOCOL_VERSION - 1,
+  });
+  const cp = new FakeControlPlane();
+  const reply = await connect(host, cp);
+  expect(reply.type).toBe("register.rejected");
+  expect(PROTOCOL_VERSION).toBe(3);
 });
 
 test("a host agent with an incompatible protocol version is rejected with a clear message", async () => {

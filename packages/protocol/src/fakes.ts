@@ -11,6 +11,8 @@ import {
 import type {
   Capacity,
   ControlPlaneMessage,
+  EnvRequest,
+  EnvResponse,
   HostMessage,
   HuskState,
   HuskStateReport,
@@ -125,7 +127,8 @@ export interface FakeHostAgentOptions {
   };
   /**
    * Answers `build-template` jobs, such as with a failure and its reason.
-   * Default: success, with the template `template-<project ID>-<12 characters of the commit>`.
+   * Default: success, with the template
+   * `template-<project ID>-<12 characters of the commit>-s<secrets version>`.
    */
   buildTemplate?: (job: Extract<Job, { kind: "build-template" }>) => JobResult;
   /** Serves a channel the control plane opens. Default: echo every byte back. */
@@ -159,6 +162,10 @@ export class FakeHostAgent {
   private readonly tokenRequests = new Map<
     string,
     (response: TokenResponse["response"]) => void
+  >();
+  private readonly envRequests = new Map<
+    string,
+    (response: EnvAnswer) => void
   >();
   private nextRequestId = 1;
   private registered?: (reply: RegisterAccepted | RegisterRejected) => void;
@@ -220,6 +227,20 @@ export class FakeHostAgent {
     return this.requestToken(huskId, { kind: "github", ...request });
   }
 
+  /**
+   * What the real host agent asks for in a `spawn` or `wake` job, or, with a
+   * build job's ID, in a `build-template` job. The fake never sends it on its
+   * own.
+   */
+  requestEnv(huskId: string): Promise<EnvAnswer> {
+    const requestId = `env-${this.nextRequestId++}`;
+    const response = new Promise<EnvAnswer>((resolve) =>
+      this.envRequests.set(requestId, resolve),
+    );
+    this.send({ type: "env.request", requestId, huskId });
+    return response;
+  }
+
   private requestToken(
     huskId: string,
     request: TokenRequest["request"],
@@ -266,6 +287,12 @@ export class FakeHostAgent {
         this.tokenRequests.get(message.requestId)?.(message.response);
         this.tokenRequests.delete(message.requestId);
         return;
+      case "env.response": {
+        const { type: _, requestId, ...answer } = message;
+        this.envRequests.get(requestId)?.(answer);
+        this.envRequests.delete(requestId);
+        return;
+      }
       case "heartbeat":
       case "terminal.resize":
         return;
@@ -307,7 +334,7 @@ export class FakeHostAgent {
           ok: true,
           output: {
             kind: "build-template",
-            template: `template-${job.project.id}-${job.baseCommit.slice(0, 12)}`,
+            template: `template-${job.project.id}-${job.baseCommit.slice(0, 12)}-s${job.secretsVersion}`,
           },
         }
       );
@@ -393,7 +420,14 @@ export interface FakeControlPlaneOptions {
   heartbeats?: boolean;
   /** Answers token requests. Default: a fresh turn token, and a fake GitHub token as the creator. */
   tokens?: (request: TokenRequest) => TokenResponse["response"];
+  /** Answers `env.request`, such as with a test's entries or an error. Default: no entries. */
+  env?: (request: EnvRequest) => EnvAnswer;
 }
+
+/** The body of `env.response`, without `type` and `requestId`. */
+export type EnvAnswer =
+  | Omit<Extract<EnvResponse, { ok: true }>, "type" | "requestId">
+  | Omit<Extract<EnvResponse, { ok: false }>, "type" | "requestId">;
 
 interface PendingJob {
   hostId: string;
@@ -589,6 +623,13 @@ export class FakeControlPlane {
           type: "token.response",
           requestId: message.requestId,
           response: (this.options.tokens ?? defaultTokens)(message),
+        });
+        return;
+      case "env.request":
+        this.send(hostId, {
+          type: "env.response",
+          requestId: message.requestId,
+          ...(this.options.env?.(message) ?? { ok: true, entries: [] }),
         });
         return;
       case "register":

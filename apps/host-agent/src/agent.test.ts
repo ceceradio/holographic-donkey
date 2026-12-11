@@ -265,6 +265,7 @@ test("a build-template job fails with a reason, once per job ID, and later jobs 
     kind: "build-template",
     project,
     baseCommit: "0123456789abcdef0123456789abcdef01234567",
+    secretsVersion: 0,
   };
   const refused: JobResult = {
     ok: false,
