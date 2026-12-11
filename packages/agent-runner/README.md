@@ -28,10 +28,19 @@ It follows the turn rules in `packages/protocol/src/agent-events.ts`: a new chan
 
 Claude Code never gets `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or `CLAUDE_CODE_OAUTH_TOKEN`; it gets only the turn token from `apiKeyHelper`.
 
+## Secrets
+
+At each turn start, before Claude Code starts, the runner reads `/home/husk/.env` (`HUSK_ENV_PATH`, written by the host agent at each spawn and wake, #80) and adds its entries to Claude Code's environment. Thus a change to the file reaches the next turn without a runner restart, and the tools, hooks, and MCP servers that Claude Code starts get the values too, also `${NAME}` in `.mcp.json`.
+
+- The runner reads the file as `husk`, through `setpriv` and `head`, because the file is `husk:husk` 0600. As `hd-runner` it cannot open the file, and a symbolic link in the file's place must not read the runner's own files. `timeout` stops a read that blocks, such as from a FIFO.
+- `src/env-file.ts` parses the text in TypeScript; bash does not source it. It accepts only the format that `formatEnvFile()` writes (#80 D3), and for such a file it gives the same values as bash. If one line does not parse, the turn gets no entries from the file, not the lines before the error.
+- The runner skips reserved names (`isReservedEnvName()`), such as `ANTHROPIC_*`, `CLAUDE_*`, `HD_*`, and `HOME`. Then it sets its own values again (`ANTHROPIC_BASE_URL`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `HOME`) and removes the credential variables, so the file cannot change them.
+- If the file is missing, cannot be read, or does not parse, the turn starts without it, and the runner writes one diagnostic line with the path and the reason, such as a line number. Diagnostics never contain a value. They can contain the names of skipped reserved entries.
+
 ## Real Claude Code test
 
 ```sh
 HD_CLAUDE_PATH=/path/to/claude bun run test:claude   # in this directory
 ```
 
-It runs three turns from two senders, a `turn.stop`, and a turn whose sender's credential Anthropic rejects, through the model proxy and `husk/api-key-helper.sh`, with Claude Code 2.1.337 and the subscription token in `HD_TEST_CLAUDE_OAUTH_TOKEN`. Without that variable it prints `skipped`. CI does not run it.
+It runs three turns from two senders, a turn that checks that the Bash tool, an MCP server, and `${NAME}` in `.mcp.json` get a value from the env file, a `turn.stop`, and a turn whose sender's credential Anthropic rejects, through the model proxy and `husk/api-key-helper.sh`, with Claude Code 2.1.337 and the subscription token in `HD_TEST_CLAUDE_OAUTH_TOKEN`. Without that variable it prints `skipped`. CI does not run it.

@@ -9,6 +9,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { connect } from "node:net";
@@ -20,6 +21,7 @@ import {
   AgentEventSchema,
   type AgentRunnerInput,
   encodeLine,
+  formatEnvFile,
   LineDecoder,
   RUNNER_RESTARTED_REASON,
   type TurnEnded,
@@ -73,6 +75,7 @@ interface ClaudeRun {
   args: string[];
   turnLog: string;
   env: string[];
+  vars: Record<string, string | undefined>;
 }
 const claudeRuns = (): ClaudeRun[] => {
   try {
@@ -207,6 +210,71 @@ test("a turn with resumeSessionId runs claude with --resume", async () => {
   expect(init).toMatchObject({
     event: { subtype: "init", session_id: "session-abc" },
   });
+});
+
+test("each turn loads envFile into Claude Code's environment, and the file cannot change the runner's values", async () => {
+  const envFile = join(dir, "husk.env");
+  const diagnostics: string[] = [];
+  const runner = makeRunner({
+    envFile,
+    log: (message) => {
+      if (message.includes(envFile)) diagnostics.push(message);
+    },
+  });
+  const conn = connectTo(runner);
+  const first = "test-secret-not-real 'a' \"b\" $HOME `id`\nline 2\\";
+  const fromFile = "test-file-value-not-real";
+  writeFileSync(
+    envFile,
+    formatEnvFile([
+      { name: "PROBE_SECRET", value: first },
+      { name: "NODE_OPTIONS", value: "--max-old-space-size=99" },
+      { name: "ANTHROPIC_BASE_URL", value: `http://${fromFile}` },
+      { name: "ANTHROPIC_API_KEY", value: fromFile },
+      { name: "HOME", value: `/${fromFile}` },
+      { name: "HD_X", value: fromFile },
+    ]),
+    { mode: 0o600 },
+  );
+  const turn = async (turnId: string) => {
+    conn.send(start(turnId));
+    await until(() => conn.ended(turnId).length === 1);
+    expect(conn.ended(turnId)[0]?.outcome).toEqual({ status: "completed" });
+    return claudeRuns().at(-1)?.vars ?? {};
+  };
+
+  const vars1 = await turn("turn-env-1");
+  expect(vars1.PROBE_SECRET).toBe(first);
+  expect(vars1.NODE_OPTIONS).toBe("--max-old-space-size=99");
+  expect(vars1.ANTHROPIC_BASE_URL).toBe("http://127.0.0.1:1");
+  expect(vars1.ANTHROPIC_API_KEY).toBeUndefined();
+  expect(vars1.HOME).toBe(process.env.HOME);
+  expect(vars1.HD_X).toBeUndefined();
+  expect(diagnostics).toEqual([
+    `turn turn-env-1: skipped reserved names in ${envFile}: ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY, HOME, HD_X`,
+  ]);
+
+  // The next turn sees a change without a runner restart.
+  writeFileSync(
+    envFile,
+    formatEnvFile([{ name: "PROBE_SECRET", value: "test-second-not-real" }]),
+  );
+  const vars2 = await turn("turn-env-2");
+  expect(vars2.PROBE_SECRET).toBe("test-second-not-real");
+  expect(vars2.NODE_OPTIONS).toBe(process.env.NODE_OPTIONS);
+
+  // A file that does not parse gives no entries, not the lines before the error.
+  writeFileSync(
+    envFile,
+    `PROBE_SECRET="test-third-not-real"\nOTHER="test-$X-not-real"\n`,
+  );
+  expect((await turn("turn-env-3")).PROBE_SECRET).toBeUndefined();
+  rmSync(envFile);
+  expect((await turn("turn-env-4")).PROBE_SECRET).toBeUndefined();
+  expect(diagnostics.slice(1)).toEqual([
+    `turn turn-env-3: the turn starts without ${envFile}: it does not parse at line 2`,
+    `turn turn-env-4: the turn starts without ${envFile}: it does not exist`,
+  ]);
 });
 
 test("a repeated turn.start starts nothing, and an unacked one gets its turn.ended again", async () => {
@@ -561,8 +629,23 @@ test.skipIf(!canDropPrivileges)(
       readFileSync(join(import.meta.dir, "test", "fake-claude.sh")),
     );
     chmodSync(fake, 0o755);
+    // The env file belongs to Claude Code's user, mode 0600, as
+    // /home/husk/.env does, so the runner itself cannot read it.
+    const envFile = join(shared, "husk.env");
+    const envSource = join(dir, "env-source");
+    writeFileSync(
+      envSource,
+      formatEnvFile([{ name: "PROBE_SECRET", value: "test-husk-not-real" }]),
+    );
+    const owner = ["-o", "65534", "-g", "65534", "-m", "0600"];
+    expect(
+      Bun.spawnSync(["sudo", "-n", "install", ...owner, envSource, envFile])
+        .exitCode,
+    ).toBe(0);
+    expect(() => readFileSync(envFile)).toThrow("EACCES");
     const socketPath = join(dir, "runner.sock");
     const config = {
+      envFile,
       socketPath,
       stateDir: join(dir, "state"),
       claudePath: fake,
@@ -631,6 +714,28 @@ test.skipIf(!canDropPrivileges)(
         CapAmb: "0000000000000000",
         NoNewPrivs: "1",
       });
+
+      const secretOf = (status: string) =>
+        readFileSync(
+          join(shared, status.replace("status-", "secret-")),
+          "utf8",
+        );
+      expect(secretOf(firstStatus as string)).toBe("test-husk-not-real");
+
+      // A symbolic link in the env file's place cannot read a file that
+      // only the runner's user can read.
+      const runnerOnly = join(dir, "runner-only.env");
+      writeFileSync(
+        runnerOnly,
+        formatEnvFile([{ name: "PROBE_SECRET", value: "test-leak-not-real" }]),
+        { mode: 0o600 },
+      );
+      rmSync(envFile);
+      symlinkSync(runnerOnly, envFile);
+      client.send(start("turn-link", "second"));
+      await until(() => client.ended("turn-link") !== undefined);
+      const linkStatus = statusFiles().find((f) => f !== firstStatus);
+      expect(secretOf(linkStatus as string)).toBe("");
 
       // The stop goes through a helper that runs as Claude Code's user, to
       // the whole group: the leader exits on SIGTERM, and the child that

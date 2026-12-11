@@ -5,7 +5,8 @@
 // `sleep` child (its PID goes to $FAKE_CLAUDE_LOG.child-<pid>), "stubborn"
 // also ignores SIGTERM, "tough" starts a child that ignores SIGTERM, "error" ends
 // it with `is_error`, and "crash" exits without a result. Each run appends its
-// arguments and the runner's turn log at start to $FAKE_CLAUDE_LOG.
+// arguments, the runner's turn log at start, and its environment to
+// $FAKE_CLAUDE_LOG.
 import { appendFileSync, readFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
@@ -22,7 +23,7 @@ try {
 } catch {}
 appendFileSync(
   process.env.FAKE_CLAUDE_LOG as string,
-  `${JSON.stringify({ pid: process.pid, args, turnLog, env: Object.keys(process.env) })}\n`,
+  `${JSON.stringify({ pid: process.pid, args, turnLog, env: Object.keys(process.env), vars: process.env })}\n`,
 );
 
 const print = (event: unknown) =>

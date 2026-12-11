@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -9,12 +9,14 @@ import {
   AgentRunnerInputSchema,
   ClaudeCodeEventSchema,
   encodeLine,
+  isReservedEnvName,
   LineDecoder,
   RUNNER_RESTARTED_REASON,
   type TurnEnded,
   type TurnOutcome,
   type TurnStart,
 } from "@holographic-donkey/protocol";
+import { parseEnvFile } from "./env-file.ts";
 import { TurnLog } from "./turn-log.ts";
 
 /** Claude Code's flags for one turn, without `--settings` and `--resume`. */
@@ -36,6 +38,16 @@ const CREDENTIAL_ENV = [
   "HD_TEST_CLAUDE_OAUTH_TOKEN",
 ];
 
+// The most bytes of `envFile` the runner reads: more than 200 entries (100
+// personal and 100 project secrets) of the longest name and value can take.
+const ENV_FILE_MAX_BYTES = 32 * 1024 * 1024;
+
+// Prints the file in $1, at most $2 bytes, or exits 3 if it does not exist.
+// It runs as Claude Code's user, and `timeout` stops a read that blocks, such
+// as from a FIFO, because the runner cannot kill another user's process.
+const READ_ENV_FILE =
+  '[ -e "$1" ] || exit 3; exec timeout -s KILL 5 head -c "$2" -- "$1"';
+
 const CANNOT_START_REASON = "The agent runner could not start Claude Code.";
 
 export interface AgentRunnerOptions {
@@ -53,6 +65,14 @@ export interface AgentRunnerOptions {
   extraArgs?: string[];
   /** The environment for Claude Code. Default: the runner's own. Credentials are removed. */
   env?: Record<string, string | undefined>;
+  /**
+   * A file in the `formatEnvFile()` format, such as `HUSK_ENV_PATH`, that the
+   * runner reads at each turn start, as `claudeUser`, and adds to Claude
+   * Code's environment. It skips reserved names (`isReservedEnvName()`), and
+   * the runner's own values come after the file. If the file is missing or
+   * does not parse, the turn starts without it. Default: no file.
+   */
+  envFile?: string;
   /**
    * The user Claude Code runs as, when it is not the runner's own user. In a
    * husk the runner runs as `hd-runner` with CAP_SETUID and CAP_SETGID, and
@@ -219,6 +239,7 @@ export class AgentRunner {
     ];
     const env: Record<string, string | undefined> = {
       ...(this.options.env ?? process.env),
+      ...this.envFileEntries(start.turnId),
       ANTHROPIC_BASE_URL: this.options.anthropicBaseUrl,
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
     };
@@ -323,6 +344,70 @@ export class AgentRunner {
     child.stdin?.write(
       `${JSON.stringify({ type: "user", message: { role: "user", content: start.text } })}\n`,
     );
+  }
+
+  /**
+   * The entries of `envFile` without reserved names, or none if the file is
+   * missing or does not parse. It reads the file as Claude Code's user, so a
+   * symbolic link in the file's place cannot read the runner's own files.
+   * Diagnostics never contain a value.
+   */
+  private envFileEntries(turnId: string): Record<string, string> {
+    const path = this.options.envFile;
+    if (!path) return {};
+    const without = `turn ${turnId}: the turn starts without ${path}`;
+    const [command, args] = this.asClaudeUser("sh", [
+      "-c",
+      READ_ENV_FILE,
+      "sh",
+      path,
+      String(ENV_FILE_MAX_BYTES + 1),
+    ]);
+    const read = spawnSync(command, args, {
+      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: ENV_FILE_MAX_BYTES + 2,
+    });
+    if (read.status === 3) {
+      this.diag(`${without}: it does not exist`);
+      return {};
+    }
+    if (read.error || read.status !== 0) {
+      const why =
+        read.error?.message ??
+        (read.signal ? `signal ${read.signal}` : `exit code ${read.status}`);
+      this.diag(`${without}: it could not be read (${why})`);
+      return {};
+    }
+    if (read.stdout.length > ENV_FILE_MAX_BYTES) {
+      this.diag(`${without}: it has more than ${ENV_FILE_MAX_BYTES} bytes`);
+      return {};
+    }
+    let text: string;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+        read.stdout,
+      );
+    } catch {
+      this.diag(`${without}: it is not valid UTF-8`);
+      return {};
+    }
+    const parsed = parseEnvFile(text);
+    if (!parsed.ok) {
+      this.diag(`${without}: it does not parse at line ${parsed.line}`);
+      return {};
+    }
+    const entries: Record<string, string> = {};
+    const skipped: string[] = [];
+    for (const { name, value } of parsed.entries) {
+      if (isReservedEnvName(name)) skipped.push(name);
+      else entries[name] = value;
+    }
+    if (skipped.length > 0) {
+      this.diag(
+        `turn ${turnId}: skipped reserved names in ${path}: ${skipped.join(", ")}`,
+      );
+    }
+    return entries;
   }
 
   private onClaudeLine(turn: RunningTurn, line: string): void {
