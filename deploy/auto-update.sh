@@ -217,13 +217,14 @@ gate_runs() {
 # The result of the review record $1 (JSON) of one run: approved if an entry
 # has the state approved, the environment $approval_env, and a user ID in
 # $approvers; none if not; unknown if the record is not a list of entries
-# in the expected form.
+# in the expected form. GitHub documents the states approved, rejected, and
+# pending. Only approved counts.
 approval_state() {
   jq -r --arg env "$approval_env" --arg ids "$approvers" '
     ($ids | split(",") | map(tonumber)) as $ok
     | if type != "array" then "unknown"
       elif any(.[]; type != "object"
-          or (.state | IN("approved", "rejected") | not)
+          or (.state | IN("approved", "rejected", "pending") | not)
           or (.user | type) != "object" or (.user.id | type) != "number"
           or (.environments | type) != "array"
           or any(.environments[]; type != "object" or (.name | type) != "string")) then "unknown"
@@ -234,9 +235,9 @@ approval_state() {
 
 # Finds the newest commit after the deployed commit $1 that a person
 # approved. An approval of a commit also approves the commits before it.
-# Sets auto_approved to that commit or to nothing, auto_pending to
-# "<commit> <run ID>" of the newest commit that waits for approval, and
-# auto_reason. Returns 1 on an error, with the reason in auto_reason, or
+# Sets auto_approved to that commit or to nothing, auto_pending and
+# auto_pending_run to the newest commit that waits for approval and its run,
+# and auto_reason. Returns 1 on an error, with the reason in auto_reason, or
 # with the failed GitHub API read in auto_api_failed.
 #
 # Only GET .../actions/runs/{id}/approvals counts. A deployment, a commit
@@ -245,7 +246,7 @@ approval_state() {
 # run without an approval is not read again.
 find_approved() {
   local deployed=$1 candidates runs lines approvals cached reviewed c sha id attempt status
-  auto_approved='' auto_pending='' auto_reason='' auto_api_failed=''
+  auto_approved='' auto_pending='' auto_pending_run='' auto_reason='' auto_api_failed=''
   if ! candidates=$(commits_after "$deployed"); then
     auto_reason="cannot list the commits after ${deployed:0:12} in $src"
     return 1
@@ -272,7 +273,7 @@ find_approved() {
     while read -r sha id attempt status; do
       if [[ $sha != "$c" ]] || ! is_number "$id" || ! is_number "$attempt"; then continue; fi
       if [[ $status == waiting ]]; then
-        [[ -n $auto_pending ]] || auto_pending="$c $id"
+        if [[ -z $auto_pending ]]; then auto_pending=$c auto_pending_run=$id; fi
         continue
       fi
       [[ $reviewed == *" $id.$attempt "* ]] && continue
@@ -296,7 +297,7 @@ find_approved() {
   if [[ -z $auto_approved ]]; then
     auto_reason="no commit after ${deployed:0:12} has an approval in the environment $approval_env"
     if [[ -n $auto_pending ]]; then
-      auto_reason+=". ${auto_pending:0:12} waits for approval: https://github.com/$gh_repo/actions/runs/${auto_pending#* }"
+      auto_reason+=". ${auto_pending:0:12} waits for approval: https://github.com/$gh_repo/actions/runs/$auto_pending_run"
     fi
   fi
 }
@@ -347,7 +348,8 @@ api_get() {
   github_api "$1"
 }
 # Records a failed read of $1 from the GitHub API. Returns 0 if only the
-# call budget stopped it, because the next check goes on.
+# call budget stopped it, because the next check goes on, and 1 if not.
+# Callers return with its result.
 api_failed() {
   if api_spent; then
     auto_result "no update: the timer used its $auto_api_budget GitHub API calls of the last hour. A later check goes on."
@@ -475,8 +477,8 @@ auto_run() {
     return 1
   fi
   if ! head=$(api_get "branches/$branch"); then
-    api_failed "the head of $branch in $gh_repo" && return 0
-    return 1
+    api_failed "the head of $branch in $gh_repo"
+    return
   fi
   if ! head=$(jq -er .commit.sha <<<"$head" 2>/dev/null) || ! is_sha "$head"; then
     auto_result "error: cannot read the head of $branch in $gh_repo from the GitHub API"
@@ -486,6 +488,7 @@ auto_run() {
   if [[ $head == "$deployed" ]]; then
     aunset WAIT_SINCE
     aunset PENDING
+    aunset PENDING_RUN
     auto_result "no update: up to date at ${head:0:12}"
     return 0
   fi
@@ -495,13 +498,19 @@ auto_run() {
   fi
   if ! find_approved "$deployed"; then
     if [[ -n $auto_api_failed ]]; then
-      api_failed "$auto_api_failed" && return 0
-      return 1
+      api_failed "$auto_api_failed"
+      return
     fi
     auto_result "error: $auto_reason"
     return 1
   fi
-  if [[ -n $auto_pending ]]; then aset PENDING "$auto_pending"; else aunset PENDING; fi
+  if [[ -n $auto_pending ]]; then
+    aset PENDING "$auto_pending"
+    aset PENDING_RUN "$auto_pending_run"
+  else
+    aunset PENDING
+    aunset PENDING_RUN
+  fi
   if [[ -z $auto_approved ]]; then
     aunset WAIT_SINCE
     auto_result "no update: $auto_reason"
@@ -510,8 +519,8 @@ auto_run() {
   say "${auto_approved:0:12} is the newest commit that a person approved."
   if ! checks=$(api_get "commits/$auto_approved/check-runs?per_page=100") ||
     ! runs=$(api_get "actions/workflows/incus.yml/runs?head_sha=$auto_approved&per_page=100"); then
-    api_failed "the checks of ${auto_approved:0:12}" && return 0
-    return 1
+    api_failed "the checks of ${auto_approved:0:12}"
+    return
   fi
   decide_commit "$deployed" "$auto_approved" "$checks" "$runs"
   if [[ -z $auto_target ]]; then
@@ -627,6 +636,7 @@ auto_update_on() {
   aunset APPROVED
   aunset REVIEWED
   aunset PENDING
+  aunset PENDING_RUN
   if [[ ! -d $src/.git ]]; then
     git clone --quiet "$repo_url" "$src"
     change "checkout of $repo_url in $src"
@@ -678,8 +688,9 @@ auto_status() {
   local last since updating sha id
   sha=$(aget APPROVED)
   if is_sha "$sha"; then say "newest approved commit: $sha"; fi
-  read -r sha id <<<"$(aget PENDING)" || true
-  if is_sha "${sha:-}" && is_number "${id:-}"; then
+  sha=$(aget PENDING)
+  id=$(aget_number PENDING_RUN)
+  if is_sha "$sha" && [[ -n $id ]]; then
     say "waits for approval: $sha. Approve it at https://github.com/${gh_repo}/actions/runs/$id"
   fi
   last=$(aget_number LAST_CHECK)

@@ -89,7 +89,15 @@ sudo deploy/hd-setup auto-update on --approvers 509475
 sudo deploy/hd-setup auto-update off
 ```
 
-Both commands are idempotent. `on` stops with a message if the environment does not exist, if it has no required reviewers, if it allows deployments from all branches, or if no approver IDs are set. `on` installs `hd-auto-update.timer` and `hd-auto-update.service`, and records them in the install state, so `uninstall` removes them. It also makes a checkout of the repo in `/var/lib/holographic-donkey/src` and copies `deploy/` to `/var/lib/holographic-donkey/deploy`, which the timer runs.
+Both commands are idempotent. `on` stops with a message in each of these cases, before it changes anything:
+
+- No approver IDs are set, or an approver ID is not a number. Give at most 20 IDs, separated by commas.
+- The environment name has characters other than letters, digits, `.`, `_`, and `-`, or starts with `.`.
+- The workflow path is not a `.yml` or `.yaml` file directly in `.github/workflows/`.
+- The environment does not exist, or GitHub does not answer.
+- The environment has no required reviewers.
+- The environment allows deployments from all branches. The API without a token does not show which branches a rule allows, so `on` cannot check that the rule allows only `main`.
+- GitHub cannot find the workflow, or the workflow is not active, or GitHub gives a workflow with another path. `on` installs `hd-auto-update.timer` and `hd-auto-update.service`, and records them in the install state, so `uninstall` removes them. It also makes a checkout of the repo in `/var/lib/holographic-donkey/src` and copies `deploy/` to `/var/lib/holographic-donkey/deploy`, which the timer runs.
 
 Every 5 minutes, the timer does these steps:
 
@@ -121,7 +129,9 @@ The timer trusts only the review record of the run, from `GET /repos/{repo}/acti
 - The run has the event `push`, the followed branch, and the commit as its `head_sha`.
 - The review record has an entry with the state `approved`, the environment of the gate, and a numeric user ID from `--approvers`. A login can change, so the gate uses the ID. Find your ID at `https://api.github.com/users/<login>`.
 
-Data from the API that is not in the expected form, such as a record that is not a list or a user ID that is not a number, counts as no approval.
+Data from the API that is not in the expected form, such as a record that is not a list or a user ID that is not a number, counts as no approval. A `rejected` or `pending` review does not count.
+
+**The gate trusts that no token of an approver can approve or change the gate.** Never put a token with Deployments write, Administration write, or classic `repo` scope in a repo or org secret, in a workflow, or in a place where CI jobs run. With such a token, a workflow can approve a review as the approver (`POST .../pending_deployments`), or change the reviewers and the deployment branches of the environment. The token of the CI runner on `chocolate` (`/etc/gh-ci-runner/token`) has Administration write. It is safe only because it stays root-only (mode 0600) on the host, and never goes into a container or a workflow. A token with Administration write cannot approve a review. It can change the environment, but the timer still checks the numeric approver ID, the event, and the branch itself. So such a change removes a layer, but it cannot make a deploy.
 
 **An approval of a commit approves every commit before it that is not deployed yet**, including changes to `.github/workflows/` and `deploy/`. The timer deploys the newest approved commit that passes CI, and never goes back to an older commit. So before you approve, look at all changes since the deployed commit (`hd-setup status` shows it), and look most carefully at changes to `.github/workflows/` and `deploy/`: they change the gate and run as root. If you approve a commit before its CI ends, the deploy waits for CI. If CI then fails, the approval deploys nothing; approve a later commit.
 

@@ -18,7 +18,7 @@
 # what is in it.
 set -euo pipefail
 
-deploy=$(cd "$(dirname "$0")" && pwd)
+deploy=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib.sh
 . "$deploy/lib.sh"
 state_dir=/var/lib/holographic-donkey
@@ -1052,51 +1052,57 @@ cmd_uninstall() {
 
 # --- Main ----------------------------------------------------------------
 
-command=${1:-}
-[[ -n $command ]] || usage
-shift
-auto_action=''
-if [[ $command == auto-update ]]; then
-  auto_action=${1:-}
-  [[ -n $auto_action ]] || usage
+# auto-update.test.ts sources this file to test the commands with stubs, so
+# main runs only when the file runs as a script.
+main() {
+  command=${1:-}
+  [[ -n $command ]] || usage
   shift
-fi
-assume_yes=0 remote_hosts=0 purge=0
-commit='' branch='' web_host='' lan_address='' lan_subnet='' net='' host_id='' control_address='' ca_file=''
-husk_cpu='' husk_memory='' husk_instances='' husk_disk=''
-approvers='' approval_env='' approval_workflow=''
-while (($#)); do
-  case "$1" in
-  --yes) assume_yes=1 ;;
-  --remote-hosts) remote_hosts=1 ;;
-  --purge) purge=1 ;;
-  --commit) commit=${2:?} && shift ;;
-  --branch) branch=${2:?} && shift ;;
-  --web-host) web_host=${2:?} && shift ;;
-  --lan-address) lan_address=${2:?} && shift ;;
-  --lan-subnet) lan_subnet=${2:?} && shift ;;
-  --net) net=${2:?} && shift ;;
-  --host-id) host_id=${2:?} && shift ;;
-  --control-address) control_address=${2:?} && shift ;;
-  --ca-file) ca_file=${2:?} && shift ;;
-  --husk-cpu) husk_cpu=${2:?} && shift ;;
-  --husk-memory) husk_memory=${2:?} && shift ;;
-  --husk-instances) husk_instances=${2:?} && shift ;;
-  --husk-disk) husk_disk=${2:?} && shift ;;
-  --approvers) approvers=${2:?} && shift ;;
-  --approval-env) approval_env=${2:?} && shift ;;
-  --approval-workflow) approval_workflow=${2:?} && shift ;;
+  auto_action=''
+  if [[ $command == auto-update ]]; then
+    auto_action=${1:-}
+    [[ -n $auto_action ]] || usage
+    shift
+  fi
+  assume_yes=0 remote_hosts=0 purge=0
+  commit='' branch='' web_host='' lan_address='' lan_subnet='' net='' host_id='' control_address='' ca_file=''
+  husk_cpu='' husk_memory='' husk_instances='' husk_disk=''
+  approvers='' approval_env='' approval_workflow=''
+  while (($#)); do
+    case "$1" in
+    --yes) assume_yes=1 ;;
+    --remote-hosts) remote_hosts=1 ;;
+    --purge) purge=1 ;;
+    --commit) commit=${2:?} && shift ;;
+    --branch) branch=${2:?} && shift ;;
+    --web-host) web_host=${2:?} && shift ;;
+    --lan-address) lan_address=${2:?} && shift ;;
+    --lan-subnet) lan_subnet=${2:?} && shift ;;
+    --net) net=${2:?} && shift ;;
+    --host-id) host_id=${2:?} && shift ;;
+    --control-address) control_address=${2:?} && shift ;;
+    --ca-file) ca_file=${2:?} && shift ;;
+    --husk-cpu) husk_cpu=${2:?} && shift ;;
+    --husk-memory) husk_memory=${2:?} && shift ;;
+    --husk-instances) husk_instances=${2:?} && shift ;;
+    --husk-disk) husk_disk=${2:?} && shift ;;
+    --approvers) approvers=${2:?} && shift ;;
+    --approval-env) approval_env=${2:?} && shift ;;
+    --approval-workflow) approval_workflow=${2:?} && shift ;;
+    *) usage ;;
+    esac
+    shift
+  done
+
+  case "$command" in
+  install) cmd_install ;;
+  add-host) cmd_add_host ;;
+  update) cmd_update ;;
+  auto-update) cmd_auto_update "$auto_action" ;;
+  status) cmd_status ;;
+  uninstall) cmd_uninstall ;;
   *) usage ;;
   esac
-  shift
-done
+}
 
-case "$command" in
-install) cmd_install ;;
-add-host) cmd_add_host ;;
-update) cmd_update ;;
-auto-update) cmd_auto_update "$auto_action" ;;
-status) cmd_status ;;
-uninstall) cmd_uninstall ;;
-*) usage ;;
-esac
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
