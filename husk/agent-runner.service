@@ -51,6 +51,11 @@ ReadOnlyPaths=/sys/kernel /sys/devices /sys/module /sys/power /sys/firmware /sys
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
 ReadWritePaths=/sys/fs/cgroup/system.slice/agent-runner.service
+# systemd gives hd-runner its cgroup (issue #41). The runner puts each turn
+# in a child cgroup, and turn.stop writes cgroup.kill there after the grace
+# time, so it also kills tools that start a new session. Claude Code runs as
+# husk, so it cannot write these cgroup files or move out of its cgroup.
+Delegate=yes
 StateDirectory=hd-runner
 StateDirectoryMode=0700
 Environment=HD_AGENT_RUNNER_STATE_DIR=/var/lib/hd-runner
