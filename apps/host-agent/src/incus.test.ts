@@ -1,8 +1,10 @@
 import { afterAll, expect, test } from "bun:test";
 import {
   createTransportPair,
+  type EnvEntry,
   encodeLine,
   FakeControlPlane,
+  HUSK_ENV_PATH,
   type Job,
   type JobResult,
   LineDecoder,
@@ -34,6 +36,22 @@ afterAll(async () => {
 });
 
 const asked: TokenRequest[] = [];
+
+// Values that a shell or systemd could misread (#80 D3). Dummy values only.
+const SECRETS: EnvEntry[] = [
+  { name: "PROBE_QUOTE", value: "a'b x\"y" },
+  { name: "PROBE_DOLLAR", value: "$HOME and ${PATH}" },
+  { name: "PROBE_CMD", value: "`id` $(id)" },
+  { name: "PROBE_NEWLINE", value: "line1\nline2" },
+  { name: "PROBE_BACKSLASH", value: "a\\b\\\\c" },
+  { name: "PROBE_HASH", value: "#not a comment" },
+  { name: "PROBE_SPACES", value: "  spaces at both ends  " },
+];
+let secrets = SECRETS;
+const NAMES = SECRETS.map((e) => e.name);
+// Prints each name's value, then a NUL byte. A script, so systemd does not
+// expand the variables in its command line.
+const PRINT_ENV = `for n in ${NAMES.join(" ")}; do printf '%s\\0' "$(printenv "$n")"; done`;
 
 function tokens(request: TokenRequest): TokenResponse["response"] {
   asked.push(request);
@@ -85,7 +103,17 @@ test.skipIf(!enabled)(
       log: (message) => log.push(message),
     });
     await agent.init();
-    const cp = new FakeControlPlane({ tokens, heartbeatIntervalMs: 60_000 });
+    const cp = new FakeControlPlane({
+      tokens,
+      heartbeatIntervalMs: 60_000,
+      env: (request) =>
+        request.huskId === huskId
+          ? { ok: true, entries: secrets }
+          : {
+              ok: false,
+              error: { code: "husk-not-found", message: "wrong husk" },
+            },
+    });
     const [hostEnd, cpEnd] = createTransportPair();
     cp.accept(cpEnd);
     expect((await agent.connect(hostEnd)).type).toBe("register.accepted");
@@ -133,6 +161,55 @@ test.skipIf(!enabled)(
       expect(user).toBe("husk");
       expect(cwd).toBe("/workspace/repo");
       expect(head).toMatch(/^[0-9a-f]{40}$/);
+      // The env file belongs to husk, mode 0600, and hd-runner cannot read it.
+      const root = (command: string[]) =>
+        driver.exec(huskId, command, { user: "root" });
+      expect(
+        (await root(["stat", "-c", "%U:%G %a", HUSK_ENV_PATH])).stdout,
+      ).toBe("husk:husk 600\n");
+      const runner = await root([
+        "setpriv",
+        "--reuid=hd-runner",
+        "--regid=hd-runner",
+        "--init-groups",
+        "cat",
+        HUSK_ENV_PATH,
+      ]);
+      expect(runner.exitCode).not.toBe(0);
+      expect(runner.stderr).toContain("Permission denied");
+      // Login and interactive bash shells of husk, and a systemd unit with
+      // EnvironmentFile=, read each value back exactly.
+      const expected = `${SECRETS.map((e) => `${e.value}\0`).join("")}`;
+      const login = await root([
+        "sudo",
+        "-u",
+        "husk",
+        "bash",
+        "-lc",
+        PRINT_ENV,
+      ]);
+      expect(login.stdout).toBe(expected);
+      const interactive = await exec(["bash", "-ic", PRINT_ENV]);
+      expect(interactive.stdout).toBe(expected);
+      await root([
+        "sh",
+        "-c",
+        `printf '%s\\n' "$1" > /usr/local/bin/print-env && chmod 755 /usr/local/bin/print-env`,
+        "sh",
+        PRINT_ENV,
+      ]);
+      const unit = await root([
+        "systemd-run",
+        "--quiet",
+        "--wait",
+        "--pipe",
+        "--uid=husk",
+        `--property=EnvironmentFile=-${HUSK_ENV_PATH}`,
+        "/bin/bash",
+        "/usr/local/bin/print-env",
+      ]);
+      expect(unit.stdout).toBe(expected);
+
       // The clone token is not saved anywhere in the repo's config.
       const config = await exec(["git", "config", "--list", "--local"]);
       expect(config.stdout.includes(githubToken)).toBe(false);
@@ -271,6 +348,8 @@ test.skipIf(!enabled)(
       ).stdout.trim();
       expect(pid).toMatch(/^\d+$/);
       output(await cp.sendJob("incus-test", { kind: "pause", huskId }));
+      // A secret removed while the husk is paused leaves it at the wake.
+      secrets = SECRETS.slice(1);
       expect(
         (await driver.list()).find((h) => h.huskId === huskId)?.state,
       ).toBe("paused");
@@ -285,6 +364,11 @@ test.skipIf(!enabled)(
         "#{pane_pid}",
       ]);
       expect(after.stdout.trim()).toBe(pid);
+      const file = await driver.exec(huskId, ["cat", HUSK_ENV_PATH], {
+        user: "root",
+      });
+      expect(file.stdout.includes("PROBE_QUOTE")).toBe(false);
+      expect(file.stdout.includes("PROBE_DOLLAR")).toBe(true);
 
       output(await cp.sendJob("incus-test", { kind: "delete", huskId }));
       expect((await driver.list()).some((h) => h.huskId === huskId)).toBe(
@@ -299,6 +383,10 @@ test.skipIf(!enabled)(
       ]);
     } finally {
       agent.stop();
+      // Secret names may be in the log; values never are.
+      for (const { value } of SECRETS) {
+        expect(log.join("\n").includes(value)).toBe(false);
+      }
       if (log.length > 0) console.error(log.join("\n"));
     }
   },
