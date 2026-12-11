@@ -974,7 +974,7 @@ test("auto-update on reads the gate flags, and stops for bad values before it ch
     ["--approvers 0", "the approver IDs must be numeric"],
     ["--approvers '1 2'", "the approver IDs must be numeric"],
     // At most 20 IDs.
-    [`--approvers ${ids(21)}`, "the approver IDs must be numeric"],
+    [`--approvers ${ids(21)}`, "the approver IDs must be numeric GitHub user IDs (at most 20)"],
     ["--approvers 1 --approval-env ../x", "the environment name must"],
     ["--approvers 1 --approval-env 'a b'", "the environment name must"],
     [
