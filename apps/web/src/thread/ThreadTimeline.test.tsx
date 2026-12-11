@@ -148,4 +148,25 @@ describe("ThreadTimeline", () => {
     expect(markup).not.toContain("<img");
     expect(markup).toContain("&lt;img src=x onerror=");
   });
+
+  test("names the sender of a turn that failed before it started", () => {
+    // A failed spawn sends turn.ended without turn.started.
+    const ended = {
+      type: "turn.ended",
+      turnId: "turn-1",
+      outcome: { status: "failed", reason: "The husk did not start." },
+    };
+    const markup = renderToStaticMarkup(
+      <ThreadTimeline
+        timeline={buildTimeline([ended])}
+        userName={userName}
+        sender={(turnId) => (turnId === "turn-1" ? "user-alice" : undefined)}
+      />,
+    );
+    expect(markup).toContain("Alice");
+    expect(markup).not.toContain("Unknown sender");
+    expect(markup).toContain("The husk did not start.");
+    // Without the page's sender, the turn still renders.
+    expect(render([ended]).markup).toContain("Unknown sender");
+  });
 });

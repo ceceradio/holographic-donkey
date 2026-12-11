@@ -410,6 +410,82 @@ describe("GitHub tokens", () => {
     });
   });
 
+  test("while a spawn runs, a creating husk gets only a read token for its project's repo", async () => {
+    const { alice, threadId } = await sharedThread("creator");
+    // The spawn job stays open, as it does while a real host clones the repo.
+    const host = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+    });
+    const turnId = crypto.randomUUID();
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId,
+      text: "Clone it",
+    });
+    await until(() => host.agent.runningJobIds.length === 1);
+    const [husk] = await h.db.query<{ id: string; state: string }>(
+      "SELECT id, state FROM husks WHERE thread_id = $1",
+      [threadId],
+    );
+    expect(husk?.state).toBe("creating");
+    expect((await turns(alice, threadId))[0]?.status).toBe("queued");
+    const huskId = husk?.id as string;
+
+    const read = await host.agent.requestGithubToken(huskId, {
+      repo: REPO.toUpperCase(),
+      permission: "read",
+    });
+    expect(read).toMatchObject({
+      ok: true,
+      kind: "github",
+      identity: { kind: "creator", login: "alice-gh" },
+    });
+    expect(h.github.scoped.at(-1)).toMatchObject({
+      repo: REPO,
+      permission: "read",
+    });
+
+    const write = await host.agent.requestGithubToken(huskId, {
+      repo: REPO,
+      permission: "write",
+    });
+    expect(write).toMatchObject({
+      ok: false,
+      error: { code: "no-active-turn" },
+    });
+    const other = await host.agent.requestGithubToken(huskId, {
+      repo: "scratch-org/other-repo",
+      permission: "read",
+    });
+    expect(other).toMatchObject({
+      ok: false,
+      error: { code: "repo-not-allowed" },
+    });
+    const turn = await host.agent.requestTurnToken(huskId);
+    expect(turn).toMatchObject({
+      ok: false,
+      error: { code: "no-active-turn" },
+    });
+    expect(h.github.scoped).toHaveLength(1);
+
+    // With no queued or running turn, the creating husk gets no token.
+    await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${turnId}/cancel`,
+      {},
+    );
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "cancelled",
+    );
+    const late = await host.agent.requestGithubToken(huskId, {
+      repo: REPO,
+      permission: "read",
+    });
+    expect(late).toMatchObject({
+      ok: false,
+      error: { code: "no-active-turn" },
+    });
+  });
+
   test("a bot project gets a repo-scoped installation token", async () => {
     const { alice, threadId } = await sharedThread("bot");
     const host = await connectHost(h, "host-1", {

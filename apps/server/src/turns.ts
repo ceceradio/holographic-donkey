@@ -332,7 +332,7 @@ export class Turns {
     ): TokenResponse["response"] => ({ ok: false, error: { code, message } });
     const husk = await one(
       this.deps.db,
-      `SELECT h.thread_id, t.creator_user_id, p.repo, p.github_identity, p.installation_id
+      `SELECT h.thread_id, h.state, t.creator_user_id, p.repo, p.github_identity, p.installation_id
        FROM husks h JOIN threads t ON t.id = h.thread_id JOIN projects p ON p.id = t.project_id
        WHERE h.id = $1 AND h.state <> 'deleted'`,
       [request.huskId],
@@ -362,12 +362,24 @@ export class Turns {
     }
     const { repo, permission } = request.request;
     // GitHub tokens, like turn tokens, are served only while a turn runs.
+    // One exception: a spawn clones the repo before its turn runs. So a
+    // creating husk whose thread has a queued turn gets a read token, and the
+    // repo check below keeps it to the project's repo.
     const running = await one(
       this.deps.db,
       "SELECT 1 FROM turns WHERE husk_id = $1 AND status = 'running'",
       [request.huskId],
     );
-    if (!running) {
+    const cloning =
+      !running &&
+      permission === "read" &&
+      husk.state === "creating" &&
+      (await one(
+        this.deps.db,
+        "SELECT 1 FROM turns WHERE thread_id = $1 AND status = 'queued'",
+        [husk.thread_id],
+      ));
+    if (!running && !cloning) {
       return refuse("no-active-turn", "No turn is running in this husk.");
     }
     if (repo.toLowerCase() !== (husk.repo as string).toLowerCase()) {
