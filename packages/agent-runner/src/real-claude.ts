@@ -9,7 +9,15 @@
 // Set HD_CLAUDE_PATH to the claude executable if it is not on PATH, and
 // HD_TEST_CLAUDE_MODEL to change the model (default: haiku).
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +26,7 @@ import {
   AgentEventSchema,
   type AgentRunnerInput,
   encodeLine,
+  formatEnvFile,
   generateTurnToken,
   LineDecoder,
   type TurnEnded,
@@ -114,6 +123,34 @@ const relay = Bun.serve({
         ),
 });
 
+// The husk's ~/.env, and a project MCP server whose config passes a value
+// from it with ${PROBE_SECRET}. The value is random, so the model cannot guess it.
+const probeValue = `test-probe-${randomUUID()}`;
+const envFile = join(dir, "husk.env");
+writeFileSync(
+  envFile,
+  formatEnvFile([{ name: "PROBE_SECRET", value: probeValue }]),
+  { mode: 0o600 },
+);
+const mcpSaw = join(dir, "mcp-saw.json");
+writeFileSync(
+  join(workDir, ".mcp.json"),
+  JSON.stringify({
+    mcpServers: {
+      probe: {
+        command: process.execPath,
+        args: [join(import.meta.dir, "test", "mcp-probe.ts"), mcpSaw],
+        env: { PROBE_FROM_CONFIG: `\${PROBE_SECRET}` },
+      },
+    },
+  }),
+);
+mkdirSync(join(workDir, ".claude"));
+writeFileSync(
+  join(workDir, ".claude", "settings.json"),
+  JSON.stringify({ enableAllProjectMcpServers: true }),
+);
+
 const env: Record<string, string | undefined> = {
   ...process.env,
   HD_RELAY_SOCKET: relaySocket,
@@ -135,6 +172,7 @@ const runner = new AgentRunner({
   ),
   extraArgs: ["--model", model, "--permission-mode", "bypassPermissions"],
   env,
+  envFile,
   log: (message) => console.error(`runner: ${message}`),
 });
 const runnerSocket = join(dir, "agent-runner.sock");
@@ -314,6 +352,34 @@ try {
         (turns[0]?.result?.usage.output_tokens ?? 0) +
           (turns[2]?.result?.usage.output_tokens ?? 0),
     Object.fromEntries(byUser),
+  );
+
+  // Values from the env file reach the Bash tool and MCP servers.
+  const envTurn = await runTurn(
+    "turn-env",
+    "user-a",
+    "Run this exact shell command with the Bash tool: printenv PROBE_SECRET > bash-saw.txt. Then reply done.",
+  );
+  check(
+    "turn-env completed",
+    envTurn.ended.outcome.status === "completed",
+    envTurn.ended.outcome,
+  );
+  const bashSaw = join(workDir, "bash-saw.txt");
+  check(
+    "the Bash tool gets a value from the env file",
+    existsSync(bashSaw) && readFileSync(bashSaw, "utf8").trim() === probeValue,
+  );
+  const mcp = existsSync(mcpSaw)
+    ? (JSON.parse(readFileSync(mcpSaw, "utf8")) as Record<string, unknown>)
+    : {};
+  check(
+    "an MCP server gets a value from the env file in its environment",
+    mcp.PROBE_SECRET === probeValue,
+  );
+  check(
+    `\${PROBE_SECRET} in .mcp.json gets the value from the env file`,
+    mcp.PROBE_FROM_CONFIG === probeValue,
   );
 
   // A turn.start for an acked turn starts nothing.

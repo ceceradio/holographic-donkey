@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { HUSK_ENV_PATH } from "@holographic-donkey/protocol";
 import { AgentRunner, ownCgroupDir } from "./runner.ts";
 import { AGENT_RUNNER_SOCKET, listenAgentRunner } from "./server.ts";
 
@@ -52,6 +53,8 @@ const runner = new AgentRunner({
   cwd: env.HD_WORKSPACE ?? "/workspace/repo",
   anthropicBaseUrl,
   apiKeyHelper: env.HD_API_KEY_HELPER ?? "/usr/local/bin/hd-api-key-helper",
+  // The host agent writes the husk's secrets here at each spawn and wake.
+  envFile: HUSK_ENV_PATH,
   extraArgs: (env.HD_CLAUDE_EXTRA_ARGS ?? "--permission-mode bypassPermissions")
     .split(" ")
     .filter(Boolean),
