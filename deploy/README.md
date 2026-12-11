@@ -5,7 +5,8 @@ Runs Holographic Donkey on your own machine with Incus: the control plane, a hos
 ## What you need
 
 - A machine with Ubuntu 24.04 or Debian 12, root access, and a LAN address. Husks are VMs, so the CPU must support virtualization (KVM).
-- About 10 GiB of memory and 80 GiB of disk for the default sizes: 6 GiB for the control plane, and the rest for two husks.
+- At least 14 GiB of free memory: 6 GiB for the control plane, 2 GiB for the host agent and the system, 4 GiB for one husk, and 2 GiB for a template rebuild. Each 4 GiB more gives room for one more husk. `install` stops before it changes anything if the machine is too small.
+- About 40 GiB of free disk for one husk, and 20 GiB more for each other husk.
 - A GitHub account, to make a GitHub App.
 - A Claude credential for each person who uses it.
 
@@ -17,16 +18,16 @@ cd holographic-donkey
 sudo deploy/hd-setup install
 ```
 
-`install` asks for the web UI's host name and the husk limits, and shows a default for each. Give `--yes` to take the defaults. It needs 10 to 20 minutes, most of it for the husk template.
+`install` asks for the web UI's host name and the husk limits, and shows a default for each. The default limits come from the free memory of the machine, and always fit the stopped template, at least one husk, and one template rebuild. Give `--yes` to take the defaults. It needs 10 to 20 minutes, most of it for the husk template.
 
 It does these steps. Each step first checks the current state, and makes no change if the state is already correct, so you can run `install` again at any time:
 
-1. Installs Incus from the Zabbly packages, if it is missing. If Incus has no storage pool, it makes the pool `hd` (driver `dir`).
-2. Makes two network ACLs and two bridges: `hdctl0` (`10.77.0.0/24`) for the containers, and `hdhusk0` (`10.77.1.0/24`) for the husks. Give `--net 10.78` if these networks are in use. It also adds a small nftables rule, so husks send DNS only to their own bridge.
+1. Installs Incus from the Zabbly packages, if it is missing. It stops if the Zabbly signing key does not have the fingerprint in [`lib.sh`](lib.sh). If Incus has no storage pool, it makes the pool `hd` (driver `dir`).
+2. Makes two network ACLs and two bridges: `hdctl0` (`10.77.0.0/24`) for the containers, and `hdhusk0` (`10.77.1.0/24`) for the husks. Give `--net 10.78` if these networks are in use. It also adds a small nftables rule, so husks reach nothing on the machine itself except DHCP and DNS on their own bridge.
 3. Lets the Incus API listen on `10.77.0.1:8443`, if it does not listen yet.
-4. Makes two restricted Incus projects: `hd` for the containers, and `husks` for the husk VMs, with the limits you chose.
+4. Makes two restricted Incus projects: `hd` for the containers, and `husks` for the husk VMs, with the limits you chose. The husks' network device has port isolation, so husks do not reach each other.
 5. Makes two unprivileged Ubuntu 24.04 containers in `hd`: `hd-control` (`10.77.0.10`, 2 CPU, 6 GiB) and `hd-host` (`10.77.0.11`, 1 CPU, 1 GiB). A proxy device sends port 443 of the LAN address to Caddy in `hd-control`.
-6. In `hd-control`: Postgres and Redis on localhost only, the server from a checkout of `main`, the web UI, and Caddy with its own certificate authority (`tls internal`). It makes the credential key and runs `migrate`.
+6. In `hd-control`: Postgres and Redis on localhost only, Bun at the version in `package.json` (checked against [`bun.sha256`](bun.sha256)), the server from a checkout of `main`, the web UI, and Caddy with its own certificate authority (`tls internal`). It makes the credential key and runs `migrate`.
 7. In `hd-host`: the host agent, with a restricted Incus certificate that works only in the project `husks`, and a host token from the control plane.
 8. On the machine: a nightly database backup, and an mDNS name for the web UI if the name ends in `.local`.
 9. Builds the husk template `husk-base` in `husks` with [`husk/build-base.sh`](../husk/build-base.sh).
@@ -84,6 +85,8 @@ On the control plane's machine, install with `--remote-hosts`, so host agents on
 sudo incus exec --project hd hd-control -- hd host add <second machine>
 ```
 
+The second machine needs at least 8 GiB of free memory: 2 GiB for `hd-host` and the system, 4 GiB for one husk, and 2 GiB for a template rebuild.
+
 On the second machine, copy `/var/lib/holographic-donkey/caddy-root.crt` from the control plane's machine, and run:
 
 ```sh
@@ -111,7 +114,9 @@ The two network ACLs hold the network rules:
 - [`husks-acl.yaml`](husks-acl.yaml) on `hdhusk0`: husks reach the husk listener, the bridge's DNS, and public IPv4 addresses. All other traffic is rejected, so husks do not reach the web listener, the machine, the LAN, or other bridges.
 - [`control-acl.yaml`](control-acl.yaml) on `hdctl0`: from outside the bridge, only ports 443 and 8443 of `hd-control` take connections. Bridge ACLs do not filter traffic between `hd-control` and `hd-host`, because they are on the same bridge.
 
-Incus lets DNS from a bridge reach every address of the machine, before the ACLs run. Without a fix, a husk could ask the DNS server of another bridge for the names of other projects' instances. [`husk-dns.nft`](husk-dns.nft), loaded by `hd-husk-dns.service`, drops DNS from `hdhusk0` to every address except its own gateway.
+The ACL cannot keep husks away from the machine itself: it allows public IPv4, which includes a public address of the machine, and Incus lets DNS reach every address of the machine before the ACLs run. [`husk-input.nft`](husk-input.nft), loaded by `hd-husk-input.service`, lets traffic from `hdhusk0` to the machine through only for DHCP and for DNS to the bridge's own gateway, and drops the rest.
+
+Bridge ACLs also do not filter traffic between two instances on one bridge. `security.port_isolation=true` on the husks' network device stops husks from reaching each other.
 
 Secrets stay outside the checkout `/opt/holographic-donkey/app`, in `/etc/holographic-donkey`, with mode 600:
 
@@ -132,7 +137,8 @@ The credential key is a file, so it is never in the database dumps.
 | `hd-server.service`, `hd-host-agent.service` | The two services in the containers |
 | `build-husk-base.sh` | Builds or rebuilds `husk-base` with `husk/build-base.sh`, and adds Caddy's root certificate. Running husks keep the old template until the new one is ready. |
 | `husks-acl.yaml`, `control-acl.yaml` | The two network ACLs |
-| `husk-dns.nft`, `hd-husk-dns.service` | The nftables rule that limits DNS from husks to their own bridge, on the machine |
+| `husk-input.nft`, `hd-husk-input.service` | The nftables rule that keeps husks away from the machine, except DHCP and DNS |
+| `lib.sh`, `bun.sha256` | Functions that both scripts use, with the Zabbly key fingerprint, and the checksums of the Bun releases. When `packageManager` in `package.json` moves to a new Bun version, add its lines to `bun.sha256`. |
 | `backup.sh`, `hd-backup.service`, `hd-backup.timer` | The nightly database backup, on the machine |
 | `hd-mdns.service` | The mDNS name of the web UI, on the machine |
 | `hd-docker-forward.service` | Only on a machine with Docker; see below |
@@ -141,7 +147,7 @@ The credential key is a file, so it is never in the database dumps.
 
 If the web host name ends in `.local`, Avahi on the machine announces it. macOS, iOS, and Windows find it with no change. The default name, `hd-<machine>.local`, has two labels, which every system finds.
 
-A name with three labels, such as `hd.chocolate.local`, **does not resolve on Linux by default**: the usual `mdns4_minimal` entry in `/etc/nsswitch.conf` resolves only two labels. On a Linux device, add the name with the machine's LAN address to `/etc/hosts`, or put `mdns4` after `mdns4_minimal [NOTFOUND=return]` in `/etc/nsswitch.conf` and write `.local` in `/etc/mdns.allow`. Some Android versions also resolve only two labels.
+A name with three labels, such as `hd.machine.local`, **does not resolve on Linux by default**: the usual `mdns4_minimal` entry in `/etc/nsswitch.conf` resolves only two labels. On a Linux device, add the name with the machine's LAN address to `/etc/hosts`, or put `mdns4` after `mdns4_minimal [NOTFOUND=return]` in `/etc/nsswitch.conf` and write `.local` in `/etc/mdns.allow`. Some Android versions also resolve only two labels.
 
 For a name that does not end in `.local`, add it to your DNS server.
 
@@ -154,7 +160,7 @@ Docker sets the iptables `FORWARD` policy to `DROP`, which stops the traffic of 
 `chocolate` already runs Incus for `orb-vms`, `ci-vms`, and other projects. Run `install` there with the names and limits from #51:
 
 ```sh
-sudo deploy/hd-setup install --web-host hd.chocolate.local \
+sudo deploy/hd-setup install --web-host hd-chocolate.local \
   --husk-cpu 8 --husk-memory 12GiB --husk-instances 4 --husk-disk 70GiB
 ```
 

@@ -9,7 +9,7 @@
 # origin/main itself. The app checkout is /opt/holographic-donkey/app, owned
 # by root.
 #
-# The first control install needs HD_WEB_HOST, such as hd.chocolate.local.
+# The first control install needs HD_WEB_HOST, such as hd-chocolate.local.
 # Later runs take it from server.env. The first host install needs HD_HOST_ID.
 #
 # The same command updates: it refuses to move to an older commit, dumps the
@@ -37,13 +37,8 @@ export DEBIAN_FRONTEND=noninteractive
 
 step() { printf '\n== %s\n' "$*"; }
 
-# A file from deploy/ with each @NAME@ replaced by the value of $NAME.
-render() {
-  local text name
-  text=$(<"$1")
-  for name in "${@:2}"; do text=${text//@$name@/${!name}}; done
-  printf '%s\n' "$text"
-}
+# shellcheck source=lib.sh
+. "$deploy/lib.sh"
 
 step "Packages"
 packages=(git ca-certificates curl unzip jq)
@@ -51,21 +46,7 @@ if [[ $role == control ]]; then
   packages+=(postgresql redis-server caddy)
 else
   # The Incus client comes from Zabbly, the same source as hd-setup uses.
-  if [[ ! -f /etc/apt/sources.list.d/zabbly-incus-stable.sources ]]; then
-    apt-get update -q
-    apt-get install -yq curl ca-certificates
-    install -d -m 0755 /etc/apt/keyrings
-    curl -fsSL https://pkgs.zabbly.com/key.asc -o /etc/apt/keyrings/zabbly.asc
-    cat >/etc/apt/sources.list.d/zabbly-incus-stable.sources <<EOF
-Enabled: yes
-Types: deb
-URIs: https://pkgs.zabbly.com/incus/stable
-Suites: $(. /etc/os-release && echo "$VERSION_CODENAME")
-Components: main
-Architectures: $(dpkg --print-architecture)
-Signed-By: /etc/apt/keyrings/zabbly.asc
-EOF
-  fi
+  add_zabbly_repo
   packages+=(incus-client)
 fi
 apt-get update -q
@@ -102,9 +83,7 @@ git -C "$app" checkout --quiet --detach "$target"
 
 step "Bun"
 bun_version=$(jq -r '.packageManager | sub("^bun@"; "")' "$app/package.json")
-if [[ $(/opt/bun/bin/bun --version 2>/dev/null || true) != "$bun_version" ]]; then
-  curl -fsSL https://bun.sh/install | BUN_INSTALL=/opt/bun bash -s "bun-v$bun_version" >/dev/null
-fi
+install_bun "$bun_version"
 ln -sf /opt/bun/bin/bun /usr/local/bin/bun
 bun --version
 (cd "$app" && bun install --frozen-lockfile)
@@ -128,8 +107,9 @@ if [[ $role == control ]]; then
     umask 077
     render "$deploy/server.env.example" DB_PASSWORD HD_WEB_HOST >"$etc/server.env"
     umask 022
+    # The password goes on stdin, so it is not in the process list.
     runuser -u postgres -- psql -q -v ON_ERROR_STOP=1 \
-      -c "CREATE ROLE hd LOGIN PASSWORD '$DB_PASSWORD'" -c "CREATE DATABASE hd OWNER hd"
+      <<<"CREATE ROLE hd LOGIN PASSWORD '$DB_PASSWORD'; CREATE DATABASE hd OWNER hd;"
     unset DB_PASSWORD
     echo "Wrote $etc/server.env. Add the GitHub App settings to it."
   fi

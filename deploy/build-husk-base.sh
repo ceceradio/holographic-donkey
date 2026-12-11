@@ -13,6 +13,7 @@
 set -euo pipefail
 
 set -a
+# shellcheck source=/dev/null
 . /etc/holographic-donkey/host-agent.env
 set +a
 export INCUS_CONF=/etc/holographic-donkey/incus

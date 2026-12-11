@@ -1,0 +1,15 @@
+# On each machine with husks: loads /etc/hd-husk-input.nft (from
+# husk-input.nft), so husks reach only DHCP and DNS on this machine.
+[Unit]
+Description=Keep Holographic Donkey husks away from this machine
+After=incus.service
+Wants=incus.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/hd-husk-input.nft
+ExecStop=/usr/sbin/nft delete table inet hd_husks
+
+[Install]
+WantedBy=multi-user.target
