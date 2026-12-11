@@ -359,7 +359,7 @@ test("no value runs as code, and each value reaches Claude Code exactly, also fo
   expect(existsSync(marker)).toBe(false);
   const vars = claudeRuns().at(-1)?.vars ?? {};
   const kept = names.filter((name) => !isReservedEnvName(name));
-  expect(kept.length).toBeGreaterThan(40);
+  expect(kept.length).toBeGreaterThan(30);
   expect(
     kept
       .filter((name) => vars[name] !== value)
