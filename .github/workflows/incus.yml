@@ -29,6 +29,12 @@ jobs:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64, incus]
     timeout-minutes: 40
+    # HD_TEST_GITHUB_TOKEN is this job's GITHUB_TOKEN. The test runs
+    # `git push --dry-run`, and GitHub refuses that push handshake with a
+    # read-only token, so this job needs contents: write. The dry run sends
+    # nothing to GitHub, and the `if:` above keeps fork code off this job.
+    permissions:
+      contents: write
     env:
       INCUS_PROJECT: ci-vms
       HD_INCUS_PROJECT: ci-vms
