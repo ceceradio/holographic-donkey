@@ -1,0 +1,11 @@
+# On chocolate (the host): the nightly database backup.
+[Unit]
+Description=Nightly Holographic Donkey database backup
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

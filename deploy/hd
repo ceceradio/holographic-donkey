@@ -1,0 +1,14 @@
+#!/bin/sh
+# The server's CLI in hd-control: `hd migrate`, `hd host add <id>`, and
+# `hd admin create <name>` (password on stdin). It reads the settings as root,
+# then runs the command as the service user hd.
+set -eu
+if [ "$(id -u)" != 0 ]; then
+  echo "Run hd as root." >&2
+  exit 2
+fi
+set -a
+. /etc/holographic-donkey/server.env
+set +a
+cd /opt/holographic-donkey/app
+BUN_RUNTIME_TRANSPILER_CACHE_PATH=0 exec runuser -u hd -- /usr/local/bin/bun apps/server/src/main.ts "$@"

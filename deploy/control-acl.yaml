@@ -1,0 +1,23 @@
+# The ACL on hdctl0, the bridge of the Incus project hd (hd-control and
+# hd-host). Load it with
+#   incus network acl create hd-control < control-acl.yaml
+# The bridge sets security.acls.default.ingress.action=reject and
+# security.acls.default.egress.action=allow, so the containers reach the
+# internet and the Incus API, and only these connections reach them.
+name: hd-control
+description: Only Caddy on hd-control takes connections (holographic-donkey#51)
+egress: []
+ingress:
+  - action: allow
+    description: The web listener, from the LAN through the proxy device
+    protocol: tcp
+    destination: 10.77.0.10
+    destination_port: "443"
+    state: enabled
+  - action: allow
+    description: The husk listener, from the husks. hd-host is on the same bridge, which bridge ACLs do not filter.
+    protocol: tcp
+    source: 10.77.1.0/24
+    destination: 10.77.0.10
+    destination_port: "8443"
+    state: enabled

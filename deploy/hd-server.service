@@ -1,0 +1,29 @@
+# The control plane in hd-control. install.sh installs it.
+[Unit]
+Description=Holographic Donkey control plane
+After=network-online.target postgresql.service redis-server.service
+Wants=network-online.target
+Requires=postgresql.service redis-server.service
+
+[Service]
+User=hd
+Group=hd
+WorkingDirectory=/opt/holographic-donkey/app
+EnvironmentFile=/etc/holographic-donkey/server.env
+# The service user has no home, so Bun keeps no transpiler cache.
+Environment=BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
+ExecStart=/usr/local/bin/bun apps/server/src/main.ts serve
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

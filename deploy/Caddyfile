@@ -1,0 +1,20 @@
+# Caddy in hd-control. install.sh replaces @HD_WEB_HOST@ and @HD_HUSK_ADDRESS@.
+{
+	# Only TCP 443 reaches this container from the LAN, so no HTTP/3.
+	servers {
+		protocols h1 h2
+	}
+}
+
+# The web listener, for browsers on the LAN.
+@HD_WEB_HOST@ {
+	tls internal
+	reverse_proxy 127.0.0.1:3000
+}
+
+# The husk listener, for the host agent and husks. They connect by address,
+# so the certificate is for the address.
+https://@HD_HUSK_ADDRESS@ {
+	tls internal
+	reverse_proxy 127.0.0.1:3001
+}

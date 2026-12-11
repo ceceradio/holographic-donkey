@@ -1,0 +1,28 @@
+# The host agent in hd-host. install.sh installs it.
+# It drives Incus on chocolate with the restricted certificate in
+# /etc/holographic-donkey/incus, which works only in the project husks.
+[Unit]
+Description=Holographic Donkey host agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=hdhost
+Group=hdhost
+EnvironmentFile=/etc/holographic-donkey/host-agent.env
+Environment=INCUS_CONF=/etc/holographic-donkey/incus
+# Caddy's root certificate from hd-control, for the wss:// connection.
+Environment=NODE_EXTRA_CA_CERTS=/etc/holographic-donkey/control-plane-ca.crt
+ExecStart=/usr/local/bin/hd-host-agent run
+StateDirectory=holographic-donkey
+StateDirectoryMode=0700
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
