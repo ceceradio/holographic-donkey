@@ -889,7 +889,13 @@ cmd_auto_update() {
   repo_settings
   gate_settings
   case "$1" in
-  on) auto_update_on ;;
+  # on fetches into $src, which a check of the timer uses too. off takes no
+  # lock, because auto_fail calls it while the check holds the lock. It
+  # waits for a check that runs.
+  on)
+    take_lock
+    auto_update_on
+    ;;
   off) auto_update_off ;;
   run) auto_run ;;
   *) usage ;;

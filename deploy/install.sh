@@ -88,8 +88,10 @@ if [[ -z $rollback && $role == control && -n $current && $current != "$target" ]
   # never restores it.
   runuser -u postgres -- sh -c 'umask 077 && pg_dump --format=custom --file="$1.part" hd && mv "$1.part" "$1"' sh "$dump"
   echo "Dumped the database to $dump"
-  # Keep the 5 newest pre-update dumps.
+  # Keep the 5 newest pre-update dumps. The pattern also finds the dumps that
+  # auto-update renamed. A .part file is a dump that stopped in the middle.
   ls -1t /var/backups/holographic-donkey/pre-update-*.dump | tail -n +6 | xargs -r rm --
+  rm -f /var/backups/holographic-donkey/pre-update-*.dump.part
 fi
 git -C "$app" checkout --quiet --detach "$target"
 
