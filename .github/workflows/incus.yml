@@ -1,0 +1,76 @@
+name: Incus
+
+# Runs the host agent's real Incus test (`bun run test:incus`) on the
+# self-hosted runner on chocolate. Each job gets a fresh container, and the
+# Incus project `ci-vms` is wiped after each job.
+
+on:
+  pull_request:
+    paths:
+      - apps/host-agent/**
+      - husk/**
+      - packages/agent-runner/**
+      - .github/workflows/incus.yml
+  push:
+    branches: [main]
+    paths:
+      - apps/host-agent/**
+      - husk/**
+      - packages/agent-runner/**
+      - .github/workflows/incus.yml
+
+permissions:
+  contents: read
+
+jobs:
+  test-incus:
+    # The repo is public. Run only for pushes and for pull requests from a
+    # branch in this repo. Do not remove or weaken this.
+    # This `if:` is not the guard against fork code. A pull_request run uses
+    # the workflow files from the pull request's merge commit, so a fork can
+    # remove this `if:` or add its own self-hosted workflow. The real guard is
+    # the approval that fork runs need. Never approve a fork run that changes
+    # .github/. This `if:` only stops a fork run that does not change the
+    # workflows.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64, incus]
+    timeout-minutes: 20
+    # HD_TEST_GITHUB_TOKEN is this job's GITHUB_TOKEN. The test runs
+    # `git push --dry-run`, and GitHub refuses that push handshake with a
+    # read-only token, so this job needs contents: write. The dry run sends
+    # nothing to GitHub. GitHub gives fork runs a read-only token, and for a
+    # branch in this repo the token gives nothing that the pusher does not
+    # already have.
+    permissions:
+      contents: write
+    env:
+      INCUS_PROJECT: ci-vms
+      HD_INCUS_PROJECT: ci-vms
+      HD_INCUS_TEMPLATE: husk-base
+      # The test does not call the model, so the proxy URL is unreachable.
+      HD_MODEL_PROXY_URL: http://127.0.0.1:9
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # This uses the bun in the runner container, not oven-sh/setup-bun,
+      # which needs unzip. The runner has bun 1.4.5, but package.json pins
+      # 1.4.4. Print the version, so a gap is easy to see.
+      - run: bun --version
+      - run: bun install --frozen-lockfile
+      - run: husk/build-base.sh "$HD_INCUS_TEMPLATE"
+      - run: bun run test:incus
+        working-directory: apps/host-agent
+        env:
+          # Plays the control plane's short-lived GitHub token in the husk.
+          HD_TEST_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Delete every VM in ci-vms
+        if: always()
+        run: |
+          set -euo pipefail
+          names=$(incus --project ci-vms list --format csv --columns n)
+          for name in $names; do
+            echo "Deleting $name"
+            incus --project ci-vms delete --force -- "$name"
+          done
+          echo "Deleted $(wc -w <<<"$names") instances"
