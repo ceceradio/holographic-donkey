@@ -218,6 +218,7 @@ export function ThreadView({
         timeline={stream.timeline}
         userName={userName}
         billed={(turnId) => turns[turnId]?.usage}
+        sender={(turnId) => turns[turnId]?.senderUserId}
       />
       {waiting.map((turn) => (
         <article

@@ -21,9 +21,15 @@ type Props = {
    * a turn shows the token counts from Claude Code's `result` event.
    */
   billed?: (turnId: string) => Usage | undefined;
+  /**
+   * The sender of a turn, from its `Turn`. The page uses it when the stream
+   * has no `turn.started` for the turn, such as a turn that failed before it
+   * started.
+   */
+  sender?: (turnId: string) => string | undefined;
 };
 
-export function ThreadTimeline({ timeline, userName, billed }: Props) {
+export function ThreadTimeline({ timeline, userName, billed, sender }: Props) {
   return (
     <div className="timeline">
       {timeline.turns.map((turn) => (
@@ -32,6 +38,7 @@ export function ThreadTimeline({ timeline, userName, billed }: Props) {
           turn={turn}
           userName={userName}
           billed={billed}
+          senderUserId={turn.senderUserId ?? sender?.(turn.turnId)}
         />
       ))}
       {timeline.invalidCount > 0 && (
@@ -56,13 +63,15 @@ function TurnView({
   turn,
   userName,
   billed,
+  senderUserId,
 }: {
   turn: Turn;
   userName: (userId: string) => string;
   billed: Props["billed"];
+  senderUserId: string | undefined;
 }) {
   const sender =
-    turn.senderUserId === null ? "Unknown sender" : userName(turn.senderUserId);
+    senderUserId === undefined ? "Unknown sender" : userName(senderUserId);
   return (
     <article
       className={`turn turn-${turn.status}`}
