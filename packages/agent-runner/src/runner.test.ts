@@ -74,7 +74,7 @@ interface ClaudeRun {
   pid: number;
   args: string[];
   turnLog: string;
-  env: string[];
+  envNames: string[];
   vars: Record<string, string | undefined>;
 }
 const claudeRuns = (): ClaudeRun[] => {
@@ -193,11 +193,11 @@ test("a turn sends turn.started, each event unchanged, and turn.ended", async ()
     "--verbose",
   ]);
   // Claude Code never gets a credential from the runner's environment.
-  expect(run?.env).not.toContain("ANTHROPIC_API_KEY");
-  expect(run?.env).not.toContain("CLAUDE_CODE_OAUTH_TOKEN");
-  expect(run?.env).not.toContain("ANTHROPIC_AUTH_TOKEN");
-  expect(run?.env).not.toContain("HD_TEST_CLAUDE_OAUTH_TOKEN");
-  expect(run?.env).toContain("ANTHROPIC_BASE_URL");
+  expect(run?.envNames).not.toContain("ANTHROPIC_API_KEY");
+  expect(run?.envNames).not.toContain("CLAUDE_CODE_OAUTH_TOKEN");
+  expect(run?.envNames).not.toContain("ANTHROPIC_AUTH_TOKEN");
+  expect(run?.envNames).not.toContain("HD_TEST_CLAUDE_OAUTH_TOKEN");
+  expect(run?.envNames).toContain("ANTHROPIC_BASE_URL");
 });
 
 test("a turn with resumeSessionId runs claude with --resume", async () => {
@@ -274,6 +274,110 @@ test("each turn loads envFile into Claude Code's environment, and the file canno
   expect(diagnostics.slice(1)).toEqual([
     `turn turn-env-3: the turn starts without ${envFile}: it does not parse at line 2`,
     `turn turn-env-4: the turn starts without ${envFile}: it does not exist`,
+  ]);
+});
+
+test("a file that is not UTF-8 or is too large gives no entries, with a diagnostic", async () => {
+  const envFile = join(dir, "husk.env");
+  const diagnostics: string[] = [];
+  const conn = connectTo(
+    makeRunner({
+      envFile,
+      log: (message) => {
+        if (message.includes(envFile)) diagnostics.push(message);
+      },
+    }),
+  );
+  const cases: [string, Uint8Array][] = [
+    ["turn-utf8", Buffer.from('PROBE_SECRET="test-\xff-not-real"\n', "latin1")],
+    [
+      "turn-large",
+      Buffer.from(
+        `PROBE_SECRET="${"x".repeat(32 * 1024 * 1024 - 15)}"\n`,
+        "utf8",
+      ),
+    ],
+  ];
+  for (const [turnId, bytes] of cases) {
+    writeFileSync(envFile, bytes);
+    conn.send(start(turnId));
+    await until(() => conn.ended(turnId).length === 1);
+    expect(conn.ended(turnId)[0]?.outcome).toEqual({ status: "completed" });
+    expect(claudeRuns().at(-1)?.vars.PROBE_SECRET).toBeUndefined();
+  }
+  expect(diagnostics).toEqual([
+    `turn turn-utf8: the turn starts without ${envFile}: it is not valid UTF-8`,
+    `turn turn-large: the turn starts without ${envFile}: it has more than 33554432 bytes`,
+  ]);
+});
+
+/** PIDs of the processes whose command line has each of the given words. */
+function pidsWith(...words: string[]): number[] {
+  return readdirSync("/proc")
+    .filter((entry) => /^\d+$/.test(entry))
+    .filter((pid) => {
+      try {
+        const args = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+        return words.every((word) => args.includes(word));
+      } catch {
+        return false;
+      }
+    })
+    .map(Number);
+}
+
+test("a read that blocks or is stopped does not block the runner: the turn starts without the file, and turn.stop works during the read", async () => {
+  const envFile = join(dir, "husk.env");
+  expect(Bun.spawnSync(["mkfifo", envFile]).exitCode).toBe(0);
+  const diagnostics: string[] = [];
+  const conn = connectTo(
+    makeRunner({
+      envFile,
+      envFileTimeoutMs: 400,
+      log: (message) => {
+        if (message.includes(envFile)) diagnostics.push(message);
+      },
+    }),
+  );
+  const helper = async () => {
+    await until(() => pidsWith("head", envFile).length === 1);
+    return pidsWith("head", envFile)[0] as number;
+  };
+
+  // A FIFO blocks the read until the deadline.
+  conn.send(start("turn-fifo"));
+  await until(() => conn.ended("turn-fifo").length === 1, 3000);
+  expect(conn.ended("turn-fifo")[0]?.outcome).toEqual({ status: "completed" });
+
+  // A stopped helper also gets SIGKILL at the deadline.
+  conn.send(start("turn-stopped"));
+  const stopped = await helper();
+  process.kill(stopped, "SIGSTOP");
+  await until(() => conn.ended("turn-stopped").length === 1, 3000);
+  expect(conn.ended("turn-stopped")[0]?.outcome).toEqual({
+    status: "completed",
+  });
+  await until(() => !alive(stopped), 2000);
+
+  // turn.stop during the read ends the turn, kills the helper, and starts nothing.
+  const runs = claudeRuns().length;
+  conn.send(start("turn-stop-read"));
+  const reading = await helper();
+  conn.send({
+    type: "turn.stop",
+    turnId: "turn-stop-read",
+    outcome: { status: "cancelled" },
+  });
+  expect(conn.ended("turn-stop-read")[0]?.outcome).toEqual({
+    status: "cancelled",
+  });
+  await until(() => !alive(reading), 2000);
+  await Bun.sleep(600);
+  expect(claudeRuns()).toHaveLength(runs);
+  expect(conn.ended("turn-stop-read")).toHaveLength(1);
+  expect(diagnostics).toEqual([
+    `turn turn-fifo: the turn starts without ${envFile}: it could not be read in 400 ms`,
+    `turn turn-stopped: the turn starts without ${envFile}: it could not be read in 400 ms`,
   ]);
 });
 
@@ -616,6 +720,25 @@ function fakeStatus(file: string): Record<string, string> {
 const canDropPrivileges =
   process.getuid?.() !== 0 && asOtherUser?.[0] === "sudo";
 
+// A preload library that appends its process's /proc status, then "---", to
+// LOG_PATH, so a test can see each process that loaded it.
+const PRELOAD_SOURCE = `#include <fcntl.h>
+#include <string.h>
+#include <unistd.h>
+__attribute__((constructor)) static void probe(void) {
+  char buf[16384];
+  int in = open("/proc/self/status", O_RDONLY);
+  int out = open(LOG_PATH, O_WRONLY | O_APPEND | O_CREAT, 0666);
+  if (in < 0 || out < 0) return;
+  ssize_t n = read(in, buf, sizeof buf - 4);
+  if (n < 0) n = 0;
+  memcpy(buf + n, "---\\n", 4);
+  write(out, buf, n + 4);
+  close(in);
+  close(out);
+}
+`;
+
 test.skipIf(!canDropPrivileges)(
   "Claude Code runs as its own user with no capabilities, and a stop kills its whole group",
   async () => {
@@ -653,6 +776,7 @@ test.skipIf(!canDropPrivileges)(
       anthropicBaseUrl: "http://127.0.0.1:1",
       apiKeyHelper: "/bin/false",
       killGraceMs: 500,
+      envFileTimeoutMs: 1000,
       claudeUser: { uid: 65534, gid: 65534, home: "/nonexistent" },
       env: { PATH: "/usr/bin:/bin", FAKE_CLAUDE_DIR: shared },
     };
@@ -736,6 +860,64 @@ test.skipIf(!canDropPrivileges)(
       await until(() => client.ended("turn-link") !== undefined);
       const linkStatus = statusFiles().find((f) => f !== firstStatus);
       expect(secretOf(linkStatus as string)).toBe("");
+
+      // A loader variable from the file reaches only processes that run as
+      // Claude Code's user with no capabilities: never setpriv, the cgroup
+      // wrapper, or the runner. The library logs each process that loads it.
+      const preloadLog = join(shared, "preload.log");
+      const library = join(dir, "preload.so");
+      writeFileSync(join(dir, "preload.c"), PRELOAD_SOURCE);
+      expect(
+        Bun.spawnSync([
+          "cc",
+          "-shared",
+          "-fPIC",
+          `-DLOG_PATH="${preloadLog}"`,
+          "-o",
+          library,
+          join(dir, "preload.c"),
+        ]).exitCode,
+      ).toBe(0);
+      chmodSync(library, 0o644);
+      writeFileSync(
+        envSource,
+        formatEnvFile([{ name: "LD_PRELOAD", value: library }]),
+      );
+      rmSync(envFile);
+      expect(
+        Bun.spawnSync(["sudo", "-n", "install", ...owner, envSource, envFile])
+          .exitCode,
+      ).toBe(0);
+      client.send(start("turn-preload", "third"));
+      await until(() => client.ended("turn-preload") !== undefined);
+      rmSync(envFile);
+      const loaded = readFileSync(preloadLog, "utf8")
+        .split("---\n")
+        .filter(Boolean);
+      expect(loaded.length).toBeGreaterThan(0);
+      for (const status of loaded) {
+        expect(status).toMatch(/^Uid:\t65534\t65534\t65534\t65534$/m);
+        for (const set of ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"]) {
+          expect(status).toMatch(new RegExp(`^${set}:\\t0{16}$`, "m"));
+        }
+      }
+
+      // A helper that Claude Code's user stopped, on a FIFO of that user,
+      // gets SIGKILL at the deadline, through a helper that runs as that user.
+      expect(
+        Bun.spawnSync([...(asOtherUser as string[]), "mkfifo", envFile])
+          .exitCode,
+      ).toBe(0);
+      client.send(start("turn-fifo", "fourth"));
+      await until(() => pidsWith("head", envFile).length === 1);
+      const reader = pidsWith("head", envFile)[0] as number;
+      Bun.spawnSync(["sudo", "-n", "kill", "-STOP", String(reader)]);
+      await until(() => client.ended("turn-fifo") !== undefined, 4000);
+      expect(client.ended("turn-fifo")?.outcome).toEqual({
+        status: "completed",
+      });
+      await until(() => !procAlive(reader), 2000);
+      rmSync(envFile);
 
       // The stop goes through a helper that runs as Claude Code's user, to
       // the whole group: the leader exits on SIGTERM, and the child that

@@ -1,13 +1,15 @@
-import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { Writable } from "node:stream";
 import {
   AGENT_EVENTS_CLOSED_REASON,
   type AgentEvent,
   type AgentRunnerInput,
   AgentRunnerInputSchema,
   ClaudeCodeEventSchema,
+  type EnvEntry,
   encodeLine,
   isReservedEnvName,
   LineDecoder,
@@ -42,11 +44,25 @@ const CREDENTIAL_ENV = [
 // personal and 100 project secrets) of the longest name and value can take.
 const ENV_FILE_MAX_BYTES = 32 * 1024 * 1024;
 
-// Prints the file in $1, at most $2 bytes, or exits 3 if it does not exist.
-// It runs as Claude Code's user, and `timeout` stops a read that blocks, such
-// as from a FIFO, because the runner cannot kill another user's process.
-const READ_ENV_FILE =
-  '[ -e "$1" ] || exit 3; exec timeout -s KILL 5 head -c "$2" -- "$1"';
+// The exit code of READ_ENV_FILE when the file does not exist.
+const ENV_FILE_MISSING = 3;
+
+// Prints the file in $1, at most $2 bytes. It runs as Claude Code's user.
+const READ_ENV_FILE = `[ -e "$1" ] || exit ${ENV_FILE_MISSING}; exec head -c "$2" -- "$1"`;
+
+// Runs as Claude Code's user, after setpriv: reads NAME, NUL, value, NUL
+// pairs from fd 3, exports each, and runs Claude Code. Thus the env file's
+// entries never reach setpriv or the cgroup wrapper, which run with the
+// runner's capabilities. The loop's own variables have the reserved prefix
+// HD_, so no entry can have their names.
+const APPLY_ENV = [
+  "while IFS= read -r -d '' HD_ENV_NAME && IFS= read -r -d '' HD_ENV_VALUE; do",
+  '  export "$HD_ENV_NAME=$HD_ENV_VALUE"',
+  "done <&3",
+  "unset HD_ENV_NAME HD_ENV_VALUE",
+  "exec 3<&-",
+  'exec "$@"',
+].join("\n");
 
 const CANNOT_START_REASON = "The agent runner could not start Claude Code.";
 
@@ -69,10 +85,14 @@ export interface AgentRunnerOptions {
    * A file in the `formatEnvFile()` format, such as `HUSK_ENV_PATH`, that the
    * runner reads at each turn start, as `claudeUser`, and adds to Claude
    * Code's environment. It skips reserved names (`isReservedEnvName()`), and
-   * the runner's own values come after the file. If the file is missing or
-   * does not parse, the turn starts without it. Default: no file.
+   * the runner's own values come after the file. If the file is missing,
+   * does not parse, or cannot be read in `envFileTimeoutMs`, the turn starts
+   * without it. Only a `bash` step that already runs as `claudeUser` gets the
+   * entries. Default: no file.
    */
   envFile?: string;
+  /** How long the read of `envFile` can take. Default 5 s. */
+  envFileTimeoutMs?: number;
   /**
    * The user Claude Code runs as, when it is not the runner's own user. In a
    * husk the runner runs as `hd-runner` with CAP_SETUID and CAP_SETGID, and
@@ -107,6 +127,14 @@ interface RunningTurn {
   spawnFailed?: boolean;
 }
 
+/** A turn whose `envFile` read has not finished, so it has no process yet. */
+interface StartingTurn {
+  /** Set when `turn.stop` or a closed channel ends the turn first. */
+  ended: boolean;
+  /** Stops the read. The turn then does not start. */
+  cancel: () => void;
+}
+
 /** The runner's end of one `agent-events` connection. */
 export interface AgentEventsConnection {
   /** Passes bytes the control plane sent. */
@@ -122,6 +150,7 @@ export interface AgentEventsConnection {
 export class AgentRunner {
   private readonly log: TurnLog;
   private readonly running = new Map<string, RunningTurn>();
+  private readonly starting = new Map<string, StartingTurn>();
   private send?: (data: Uint8Array) => void;
   private readonly diag: (message: string) => void;
 
@@ -169,7 +198,10 @@ export class AgentRunner {
       closed: () => {
         if (this.send !== send) return;
         this.send = undefined;
-        for (const turnId of [...this.running.keys()]) {
+        for (const turnId of [
+          ...this.starting.keys(),
+          ...this.running.keys(),
+        ]) {
           this.stop(turnId, {
             status: "failed",
             reason: AGENT_EVENTS_CLOSED_REASON,
@@ -181,6 +213,10 @@ export class AgentRunner {
 
   /** Stops every running turn's process, for a runner shutdown. The turns fail on the next start. */
   async shutdown(): Promise<void> {
+    for (const turn of this.starting.values()) {
+      turn.ended = true;
+      turn.cancel();
+    }
     const exits = [...this.running.values()].map(
       (turn) =>
         new Promise<void>((resolve) =>
@@ -218,7 +254,10 @@ export class AgentRunner {
         return;
       }
       case "turn.stop":
-        if (this.running.has(message.turnId))
+        if (
+          this.running.has(message.turnId) ||
+          this.starting.has(message.turnId)
+        )
           this.stop(message.turnId, message.outcome);
         return;
       case "turn.ack":
@@ -230,6 +269,33 @@ export class AgentRunner {
   private start(start: TurnStart): void {
     // The ID reaches the disk before the process starts.
     this.log.saveStarted(start.turnId);
+    this.emit({
+      type: "turn.started",
+      turnId: start.turnId,
+      threadId: start.threadId,
+      senderUserId: start.senderUserId,
+    });
+    if (!this.options.envFile) {
+      this.launch(start);
+      return;
+    }
+    const turn: StartingTurn = { ended: false, cancel: () => {} };
+    this.starting.set(start.turnId, turn);
+    void this.readEnvFile(start.turnId, this.options.envFile, turn).then(
+      (entries) => {
+        this.starting.delete(start.turnId);
+        if (!turn.ended) this.launch(start, entries);
+      },
+    );
+  }
+
+  /**
+   * Starts Claude Code for a turn. With `entries` (when the runner has an
+   * `envFile`), a `bash` step after `setpriv` reads them on fd 3, exports
+   * them, and runs Claude Code. The runner's own values are reserved names,
+   * so no entry can change them.
+   */
+  private launch(start: TurnStart, entries?: EnvEntry[]): void {
     const args = [
       ...CLAUDE_FLAGS,
       "--settings",
@@ -239,7 +305,6 @@ export class AgentRunner {
     ];
     const env: Record<string, string | undefined> = {
       ...(this.options.env ?? process.env),
-      ...this.envFileEntries(start.turnId),
       ANTHROPIC_BASE_URL: this.options.anthropicBaseUrl,
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
     };
@@ -248,19 +313,18 @@ export class AgentRunner {
     const user = this.options.claudeUser;
     if (user) env.HOME = user.home;
 
-    this.emit({
-      type: "turn.started",
-      turnId: start.turnId,
-      threadId: start.threadId,
-      senderUserId: start.senderUserId,
-    });
     let child: ChildProcess;
     let cgroup: string | undefined;
     try {
-      let [command, commandArgs] = this.asClaudeUser(
-        this.options.claudePath,
-        args,
-      );
+      let [command, commandArgs] = entries
+        ? this.asClaudeUser("bash", [
+            "-c",
+            APPLY_ENV,
+            "bash",
+            this.options.claudePath,
+            ...args,
+          ])
+        : this.asClaudeUser(this.options.claudePath, args);
       if (this.options.cgroupDir) {
         // A shell moves itself into the turn's new cgroup, then runs Claude
         // Code, so every process the turn starts begins in that cgroup. If
@@ -279,7 +343,7 @@ export class AgentRunner {
       child = spawn(command, commandArgs, {
         cwd: this.options.cwd,
         env,
-        stdio: ["pipe", "pipe", "pipe"],
+        stdio: ["pipe", "pipe", "pipe", ...(entries ? ["pipe" as const] : [])],
         // Its own process group, so a stop's SIGTERM also reaches its tools.
         detached: true,
       });
@@ -296,6 +360,13 @@ export class AgentRunner {
     }
     const turn: RunningTurn = { start, child, cgroup, ended: false };
     this.running.set(start.turnId, turn);
+    if (entries) {
+      const pipe = child.stdio[3] as Writable;
+      pipe.on("error", () => {});
+      pipe.end(
+        entries.map(({ name, value }) => `${name}\0${value}\0`).join(""),
+      );
+    }
 
     const lines = new LineDecoder();
     child.stdout?.on("data", (chunk: Buffer) => {
@@ -347,67 +418,110 @@ export class AgentRunner {
   }
 
   /**
-   * The entries of `envFile` without reserved names, or none if the file is
-   * missing or does not parse. It reads the file as Claude Code's user, so a
-   * symbolic link in the file's place cannot read the runner's own files.
-   * Diagnostics never contain a value.
+   * Reads `envFile` as Claude Code's user, so a symbolic link in the file's
+   * place cannot read the runner's own files. Gives its entries without
+   * reserved names, or none if the file is missing, does not parse, or the
+   * read does not end in `envFileTimeoutMs`. The read is asynchronous, so a
+   * blocked or stopped helper cannot block the runner, and at the deadline the
+   * runner kills the helper's process group. Diagnostics never contain a value.
    */
-  private envFileEntries(turnId: string): Record<string, string> {
-    const path = this.options.envFile;
-    if (!path) return {};
-    const without = `turn ${turnId}: the turn starts without ${path}`;
-    const [command, args] = this.asClaudeUser("sh", [
-      "-c",
-      READ_ENV_FILE,
-      "sh",
-      path,
-      String(ENV_FILE_MAX_BYTES + 1),
-    ]);
-    const read = spawnSync(command, args, {
-      stdio: ["ignore", "pipe", "ignore"],
-      maxBuffer: ENV_FILE_MAX_BYTES + 2,
+  private readEnvFile(
+    turnId: string,
+    path: string,
+    turn: StartingTurn,
+  ): Promise<EnvEntry[]> {
+    const startsWithout = (reason: string) =>
+      this.diag(`turn ${turnId}: the turn starts without ${path}: ${reason}`);
+    return new Promise((resolve) => {
+      const [command, args] = this.asClaudeUser("sh", [
+        "-c",
+        READ_ENV_FILE,
+        "sh",
+        path,
+        String(ENV_FILE_MAX_BYTES + 1),
+      ]);
+      let helper: ChildProcess;
+      try {
+        // Its own process group, so the runner can kill it and its children.
+        helper = spawn(command, args, {
+          stdio: ["ignore", "pipe", "ignore"],
+          detached: true,
+        });
+      } catch (error) {
+        startsWithout(`it could not be read (${(error as Error).message})`);
+        resolve([]);
+        return;
+      }
+      let done = false;
+      const chunks: Buffer[] = [];
+      let size = 0;
+      const finish = (entries: EnvEntry[], kill = false) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        helper.stdout?.destroy();
+        if (kill && helper.pid !== undefined)
+          this.signal(helper.pid, "SIGKILL");
+        resolve(entries);
+      };
+      const ms = this.options.envFileTimeoutMs ?? 5000;
+      const timer = setTimeout(() => {
+        startsWithout(`it could not be read in ${ms} ms`);
+        finish([], true);
+      }, ms);
+      turn.cancel = () => finish([], true);
+      helper.stdout?.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+        chunks.push(chunk);
+        if (size > ENV_FILE_MAX_BYTES) {
+          startsWithout(`it has more than ${ENV_FILE_MAX_BYTES} bytes`);
+          finish([], true);
+        }
+      });
+      helper.on("error", (error) => {
+        startsWithout(`it could not be read (${error.message})`);
+        finish([]);
+      });
+      helper.on("close", (code, signal) => {
+        if (done) return;
+        if (code === ENV_FILE_MISSING) {
+          startsWithout("it does not exist");
+          finish([]);
+        } else if (code !== 0) {
+          startsWithout(
+            `it could not be read (${signal ? `signal ${signal}` : `exit code ${code}`})`,
+          );
+          finish([]);
+        } else {
+          const text = decodeUtf8(Buffer.concat(chunks));
+          const parsed = text === undefined ? undefined : parseEnvFile(text);
+          if (parsed === undefined) startsWithout("it is not valid UTF-8");
+          else if (!parsed.ok) {
+            startsWithout(`it does not parse at line ${parsed.line}`);
+          }
+          finish(
+            parsed?.ok
+              ? this.withoutReserved(turnId, path, parsed.entries)
+              : [],
+          );
+        }
+      });
     });
-    if (read.status === 3) {
-      this.diag(`${without}: it does not exist`);
-      return {};
-    }
-    if (read.error || read.status !== 0) {
-      const why =
-        read.error?.message ??
-        (read.signal ? `signal ${read.signal}` : `exit code ${read.status}`);
-      this.diag(`${without}: it could not be read (${why})`);
-      return {};
-    }
-    if (read.stdout.length > ENV_FILE_MAX_BYTES) {
-      this.diag(`${without}: it has more than ${ENV_FILE_MAX_BYTES} bytes`);
-      return {};
-    }
-    let text: string;
-    try {
-      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-        read.stdout,
-      );
-    } catch {
-      this.diag(`${without}: it is not valid UTF-8`);
-      return {};
-    }
-    const parsed = parseEnvFile(text);
-    if (!parsed.ok) {
-      this.diag(`${without}: it does not parse at line ${parsed.line}`);
-      return {};
-    }
-    const entries: Record<string, string> = {};
-    const skipped: string[] = [];
-    for (const { name, value } of parsed.entries) {
-      if (isReservedEnvName(name)) skipped.push(name);
-      else entries[name] = value;
-    }
+  }
+
+  /** Drops reserved names (`isReservedEnvName()`), and names them in a diagnostic. */
+  private withoutReserved(
+    turnId: string,
+    path: string,
+    entries: EnvEntry[],
+  ): EnvEntry[] {
+    const skipped = entries.filter(({ name }) => isReservedEnvName(name));
     if (skipped.length > 0) {
       this.diag(
-        `turn ${turnId}: skipped reserved names in ${path}: ${skipped.join(", ")}`,
+        `turn ${turnId}: skipped reserved names in ${path}: ${skipped.map(({ name }) => name).join(", ")}`,
       );
     }
-    return entries;
+    return entries.filter(({ name }) => !isReservedEnvName(name));
   }
 
   private onClaudeLine(turn: RunningTurn, line: string): void {
@@ -447,10 +561,11 @@ export class AgentRunner {
   }
 
   private stop(turnId: string, outcome: TurnOutcome): void {
-    const turn = this.running.get(turnId);
+    const turn = this.running.get(turnId) ?? this.starting.get(turnId);
     if (!turn || turn.ended) return;
     turn.ended = true;
-    this.kill(turn);
+    if ("cancel" in turn) turn.cancel();
+    else this.kill(turn);
     this.end(turnId, outcome);
   }
 
@@ -555,6 +670,17 @@ export class AgentRunner {
     } catch {
       // The connection is closing; `closed()` follows.
     }
+  }
+}
+
+/** The text of UTF-8 bytes, or undefined if they are not valid UTF-8. A BOM stays in the text. */
+function decodeUtf8(bytes: Uint8Array): string | undefined {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      bytes,
+    );
+  } catch {
+    return undefined;
   }
 }
 

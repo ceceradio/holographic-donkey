@@ -2,6 +2,7 @@
 // writes PROBE_SECRET and PROBE_FROM_CONFIG from its environment as JSON to
 // the file in argv[2], then answers `initialize` and `tools/list` with no tools.
 import { writeFileSync } from "node:fs";
+import { LineDecoder } from "@holographic-donkey/protocol";
 
 writeFileSync(
   process.argv[2] as string,
@@ -11,18 +12,14 @@ writeFileSync(
   }),
 );
 
-let buffer = "";
+const lines = new LineDecoder();
 for await (const chunk of process.stdin) {
-  buffer += new TextDecoder().decode(chunk as Uint8Array);
-  let end = buffer.indexOf("\n");
-  while (end !== -1) {
-    const request = JSON.parse(buffer.slice(0, end)) as {
+  for (const line of lines.push(chunk as Uint8Array)) {
+    const request = JSON.parse(line) as {
       id?: number | string;
       method: string;
       params?: { protocolVersion?: string };
     };
-    buffer = buffer.slice(end + 1);
-    end = buffer.indexOf("\n");
     if (request.id === undefined) continue;
     const result =
       request.method === "initialize"

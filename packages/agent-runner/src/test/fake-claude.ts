@@ -23,7 +23,7 @@ try {
 } catch {}
 appendFileSync(
   process.env.FAKE_CLAUDE_LOG as string,
-  `${JSON.stringify({ pid: process.pid, args, turnLog, env: Object.keys(process.env), vars: process.env })}\n`,
+  `${JSON.stringify({ pid: process.pid, args, turnLog, envNames: Object.keys(process.env), vars: process.env })}\n`,
 );
 
 const print = (event: unknown) =>
