@@ -19,8 +19,8 @@
 #
 # The auto-update rolls back with HD_ROLLBACK=1: then it accepts an older
 # commit and makes no dump. With HD_RESTORE_DUMP=<dump> (control only), it
-# stops hd-server and restores the dump into a new database before `migrate`,
-# if the dump exists.
+# stops hd-server and restores the dump into a new database before `migrate`.
+# It stops if the dump does not exist.
 set -euo pipefail
 
 role=${1:-}
@@ -84,8 +84,12 @@ if [[ -z $rollback && $role == control && -n $current && $current != "$target" ]
   # never loses data.
   install -d -m 0700 -o postgres -g postgres /var/backups/holographic-donkey
   dump=/var/backups/holographic-donkey/pre-update-${current:0:12}-${target:0:12}.dump
-  runuser -u postgres -- sh -c 'umask 077 && pg_dump --format=custom --file="$1" hd' sh "$dump"
+  # A dump that stops in the middle keeps the .part name, so a rollback
+  # never restores it.
+  runuser -u postgres -- sh -c 'umask 077 && pg_dump --format=custom --file="$1.part" hd && mv "$1.part" "$1"' sh "$dump"
   echo "Dumped the database to $dump"
+  # Keep the 5 newest pre-update dumps.
+  ls -1t /var/backups/holographic-donkey/pre-update-*.dump | tail -n +6 | xargs -r rm --
 fi
 git -C "$app" checkout --quiet --detach "$target"
 
@@ -137,7 +141,11 @@ if [[ $role == control ]]; then
   step "Web UI build"
   (cd "$app/apps/web" && bun run build >/dev/null)
 
-  if [[ -n ${HD_RESTORE_DUMP:-} && -f $HD_RESTORE_DUMP ]]; then
+  if [[ -n ${HD_RESTORE_DUMP:-} ]]; then
+    if [[ ! -f $HD_RESTORE_DUMP ]]; then
+      echo "The dump $HD_RESTORE_DUMP does not exist. The database was not changed." >&2
+      exit 1
+    fi
     step "Restore $HD_RESTORE_DUMP"
     # A new database, so no table of the failed update stays.
     systemctl stop hd-server

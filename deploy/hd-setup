@@ -5,9 +5,9 @@
 #
 #   hd-setup install    the control plane and a host agent on this machine
 #   hd-setup add-host   only a host agent, for an existing control plane
-#   hd-setup update     move to a newer commit on main and migrate
+#   hd-setup update     move to a newer commit on the branch and migrate
 #   hd-setup auto-update on|off|run
-#                       update by itself when main passes CI
+#                       update by itself when the branch passes CI
 #   hd-setup status     show what runs
 #   hd-setup uninstall  remove what install or add-host made
 #
@@ -39,7 +39,7 @@ Commands:
              (container hd-host) on this machine.
   add-host   Only a host agent on this machine, for a control plane on
              another machine. Give the host token on stdin or at the prompt.
-  update     Move to a newer commit on main, migrate, and restart.
+  update     Move to a newer commit on the branch, migrate, and restart.
   auto-update on|off
              Turn on or off the timer that updates to each new commit on
              the branch when its CI passes and no turn runs. Off by default.
@@ -753,9 +753,17 @@ repo_settings() {
   repo_url=${repo_url:-https://github.com/ceceradio/holographic-donkey.git}
   branch=${branch:-$(setting BRANCH)}
   branch=${branch:-main}
-  [[ $branch =~ ^[A-Za-z0-9._/-]+$ ]] || die "the branch name may have only letters, digits, ., _, /, and -."
+  if [[ $branch == -* || $(git check-ref-format --branch "$branch" 2>/dev/null) != "$branch" ]]; then
+    die "$branch is not a valid branch name."
+  fi
   gh_repo=$(github_repo "$repo_url" || true)
   src=$state_dir/src
+}
+
+# The lock that install, add-host, update, uninstall, and the auto-update
+# timer share, so no two of them change the install at the same time.
+take_lock() {
+  update_lock || die "another hd-setup command or an auto-update runs. Try again later."
 }
 
 summary() {
@@ -770,6 +778,7 @@ cmd_install() {
   [[ $(id -u) == 0 ]] || die "run hd-setup as root."
   plan_limits
   preflight control
+  take_lock
   common_settings
   save_limits
   web_host=${web_host:-$(setting WEB_HOST)}
@@ -819,6 +828,7 @@ cmd_add_host() {
   fi
   plan_limits
   preflight host
+  take_lock
   common_settings
   save_limits
   control_ip=${control_address:-$(setting CONTROL_ADDRESS)}
@@ -847,9 +857,7 @@ cmd_update() {
   [[ $(id -u) == 0 ]] || die "run hd-setup as root."
   role=$(setting ROLE)
   [[ -n $role ]] || die "nothing is installed. Run install or add-host first."
-  # The same lock as the auto-update timer, so two updates never overlap.
-  exec 9>"$state_dir/update.lock"
-  flock -n 9 || die "another update runs."
+  take_lock
   repo_settings
   commit=${commit:-origin/$branch}
   local name old new
@@ -864,9 +872,7 @@ cmd_update() {
   done
   rebuild_template "$old" "$new"
   # The auto-update timer runs its own copy of deploy/. Give it these files.
-  if [[ -f /etc/systemd/system/hd-auto-update.timer && $deploy != "$state_dir/deploy" ]]; then
-    cp --remove-destination --preserve=mode "$deploy"/* "$state_dir/deploy/"
-  fi
+  if [[ -f /etc/systemd/system/hd-auto-update.timer ]]; then copy_deploy "$deploy"; fi
 }
 
 cmd_auto_update() {
@@ -934,6 +940,7 @@ cmd_uninstall() {
     read -rp "Delete the containers, the husks, and the projects hd and husks? Type yes: " answer </dev/tty
     [[ $answer == yes ]] || die "stopped."
   fi
+  take_lock
   if exists --project hd info hd-control && [[ $purge != 1 ]]; then
     step "Keep the data"
     install -d -m 0700 "$backups" "$key_keep"

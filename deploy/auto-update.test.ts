@@ -1,7 +1,14 @@
 // Tests the auto-update decisions in auto-update.sh without Incus, GitHub, or
 // git: each test sources the file in bash and replaces those calls with stubs.
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -14,13 +21,25 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "hd-auto-update-"));
   mkdirSync(join(dir, "src/deploy"), { recursive: true });
   mkdirSync(join(dir, "deploy"));
-  Bun.write(join(dir, "src/deploy/hd-setup"), "new\n");
+  writeFileSync(join(dir, "src/deploy/hd-setup"), "new\n");
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-type Run = { name: string; status: string; conclusion: string | null };
+type Run = {
+  name: string;
+  status: string;
+  conclusion: string | null;
+  app?: { slug: string };
+};
+// Check runs from GitHub Actions, unless a run names another app.
 const checkRuns = (runs: Run[]) =>
-  JSON.stringify({ check_runs: runs.map((r, i) => ({ id: i + 1, ...r })) });
+  JSON.stringify({
+    check_runs: runs.map((r, i) => ({
+      id: i + 1,
+      app: { slug: "github-actions" },
+      ...r,
+    })),
+  });
 const ok = (name: string): Run => ({
   name,
   status: "completed",
@@ -33,8 +52,10 @@ const incusRun = JSON.stringify({
   workflow_runs: [{ path: ".github/workflows/incus.yml" }],
 });
 
-// Runs `body` in bash after the stubs. Each stub records its call in `calls`.
-// FAIL_UPDATE and FAIL_HEALTH make the update or the health check fail.
+// Runs `body` in bash after the stubs. Each stub records its call in `calls`,
+// and in_ctl records its commands in `ctl`. FAIL_UPDATE and FAIL_HEALTH make
+// the update or the health check fail. DUMP_MADE says that the failed update
+// made its pre-update dump. OFF_BRANCH puts the head off the branch.
 function sh(body: string, env: Record<string, string> = {}) {
   const prelude = `
 set -euo pipefail
@@ -47,12 +68,17 @@ die() { say "die: $*"; exit 1; }
 . ${lib}
 call() { printf '%s\\n' "$*" >>"$state_dir/calls"; }
 git() { :; }
+in_ctl() {
+  printf '%s\\n' "$*" >>"$state_dir/ctl"
+  [[ $1 != test || -n \${DUMP_MADE:-} ]]
+}
+commit_on_branch() { [[ -z \${OFF_BRANCH:-} ]]; }
 deployed_commit() { printf '%s\\n' "$DEPLOYED"; }
 commit_is_newer() { [[ \${NEWER:-1} == 1 ]]; }
 running_turns() { printf '%s\\n' "\${RUNNING:-0}"; }
 github_api() {
   case $1 in
-  commits/main) printf '{"sha":"%s"}' "$HEAD" ;;
+  branches/main) printf '{"commit":{"sha":"%s"}}' "$HEAD" ;;
   commits/*/check-runs*) printf '%s' "$CHECKS" ;;
   actions/workflows/incus.yml/runs?head_sha=$HEAD*) printf '%s' "$RUNS" ;;
   esac
@@ -220,6 +246,7 @@ test("a run updates when no turn runs, and records the result", () => {
   // The next run uses the deploy/ files of the new commit.
   expect(read("deploy/hd-setup")).toBe("new\n");
   expect(read("auto-update.failed")).toBe("");
+  expect(value("UPDATING")).toBeUndefined();
 });
 
 test("a run with a failing check, or with no new commit, changes nothing", () => {
@@ -238,28 +265,130 @@ test("a run with a failing check, or with no new commit, changes nothing", () =>
   expect(read("calls")).toBe("");
 });
 
-test("a failed update rolls back with the dump and turns auto-update off", () => {
-  const dump = `/var/backups/holographic-donkey/pre-update-${OLD.slice(0, 12)}-${NEW.slice(0, 12)}.dump`;
+const dump = `/var/backups/holographic-donkey/pre-update-${OLD.slice(0, 12)}-${NEW.slice(0, 12)}.dump`;
+
+test("a failed update rolls back, restores only its own dump, and turns auto-update off", () => {
   for (const fail of ["FAIL_UPDATE", "FAIL_HEALTH"]) {
-    rmSync(join(dir, "calls"), { force: true });
-    const r = sh("auto_run", { [fail]: "1" });
-    expect(r.code).toBe(1);
-    const calls = read("calls").split("\n");
-    expect(calls).toContain(`rollback ${OLD} ${dump}`);
-    expect(calls).toContain("off");
-    expect(calls.some((c) => c.startsWith("rebuild"))).toBe(false);
-    const why =
-      fail === "FAIL_UPDATE"
-        ? `the install of ${NEW.slice(0, 12)} failed`
-        : "the services do not answer after the restart";
-    expect(read("auto-update.failed")).toContain(
-      `The update from ${OLD.slice(0, 12)} to ${NEW.slice(0, 12)} failed: ${why}. It restored the database dump`,
-    );
-    expect(value("LAST_RESULT")).toStartWith("failed: ");
-    expect(value("LAST_RESULT")).toEndWith("Auto-update is off.");
-    // The deploy/ files of the failed commit are not used again.
-    expect(read("deploy/hd-setup")).toBe("");
+    for (const made of [true, false]) {
+      for (const f of ["calls", "ctl", "auto-update"]) {
+        rmSync(join(dir, f), { force: true });
+      }
+      const r = sh("auto_run", {
+        [fail]: "1",
+        ...(made ? { DUMP_MADE: "1" } : {}),
+      });
+      expect(r.code).toBe(1);
+      // A dump with the same name from an earlier try goes first, so the
+      // rollback cannot restore it.
+      expect(read("ctl").split("\n")[0]).toBe(`rm -f ${dump}`);
+      const calls = read("calls").split("\n");
+      expect(calls).toContain(`rollback ${OLD} ${made ? dump : ""}`);
+      expect(calls).toContain("off");
+      expect(calls.some((c) => c.startsWith("rebuild"))).toBe(false);
+      const why =
+        fail === "FAIL_UPDATE"
+          ? `the install of ${NEW.slice(0, 12)} failed`
+          : "the services do not answer after the restart";
+      const failed = read("auto-update.failed");
+      expect(failed).toContain(
+        `The update from ${OLD.slice(0, 12)} to ${NEW.slice(0, 12)} failed: ${why}.`,
+      );
+      if (made) {
+        expect(failed).toContain(`It restored the pre-update dump ${dump}`);
+      } else {
+        expect(failed).toContain("did not restore the database");
+        expect(failed).not.toContain("restored the");
+      }
+      expect(value("LAST_RESULT")).toStartWith("failed: ");
+      expect(value("LAST_RESULT")).toEndWith("Auto-update is off.");
+      expect(value("UPDATING")).toBeUndefined();
+      // The deploy/ files of the failed commit are not used again.
+      expect(read("deploy/hd-setup")).toBe("");
+    }
   }
+});
+
+test("a failed rollback says so, and names the dump only if this run made it", () => {
+  const body = `rollback_containers() { call "rollback $1 $2"; false; }; auto_run`;
+  sh(body, { FAIL_HEALTH: "1", DUMP_MADE: "1" });
+  expect(read("auto-update.failed")).toContain("The rollback to");
+  expect(read("auto-update.failed")).toContain(
+    `dump of the database before the update is ${dump}`,
+  );
+  sh(body, { FAIL_HEALTH: "1" });
+  expect(read("auto-update.failed")).toContain("The rollback to");
+  expect(read("auto-update.failed")).not.toContain("dump");
+});
+
+test("a run after an update that stopped in the middle does not update again", () => {
+  // A reboot stopped the run after it wrote UPDATING.
+  const r = sh(`aset UPDATING "from aaaa to bbbb"; auto_run`);
+  expect(r.code).toBe(1);
+  expect(read("calls")).toBe("off\n");
+  expect(read("auto-update.failed")).toContain(
+    "The update from aaaa to bbbb stopped before it ended",
+  );
+  expect(value("UPDATING")).toBeUndefined();
+});
+
+test("a run refuses data from GitHub or hd-control that is not in the expected form", () => {
+  const pwned = join(dir, "pwned");
+  const bad: [Record<string, string>, string][] = [
+    [{ DEPLOYED: "../../../tmp/x" }, "cannot read the deployed commit"],
+    [{ DEPLOYED: "-x" }, "cannot read the deployed commit"],
+    [{ HEAD: "--output=/tmp/x" }, "cannot read the head of main"],
+    [{ HEAD: NEW.toUpperCase() }, "cannot read the head of main"],
+    // Bash arithmetic would run the command in the subscript.
+    [{ RUNNING: `a[$(touch ${pwned})]` }, "cannot count the running turns"],
+  ];
+  for (const [env, reason] of bad) {
+    rmSync(join(dir, "calls"), { force: true });
+    const r = sh("auto_run", env);
+    expect(r.code).toBe(1);
+    expect(value("LAST_RESULT")).toStartWith(`error: ${reason}`);
+    expect(read("calls")).toBe("");
+  }
+  // A wait start that is not a number counts as no wait start.
+  sh(`aset WAIT_SINCE 'a[$(touch ${pwned})]'; auto_run`, { RUNNING: "2" });
+  expect(value("WAIT_SINCE")).toMatch(/^\d+$/);
+  expect(read("calls")).toBe("");
+  expect(existsSync(pwned)).toBe(false);
+});
+
+test("only known conclusions from GitHub Actions count, and the head must be on the branch", () => {
+  // A conclusion with a newline cannot add a line to the state file.
+  sh("auto_run", {
+    CHECKS: checkRuns([
+      { name: "check", status: "completed", conclusion: "x\nWAIT_SINCE=0" },
+    ]),
+  });
+  expect(value("LAST_RESULT")).toBe(
+    `no update: ${NEW.slice(0, 12)}: the check check is unknown`,
+  );
+  expect(value("WAIT_SINCE")).toBeUndefined();
+  // A check run with the right name from another app does not count.
+  expect(
+    decide({
+      CHECKS: checkRuns([{ ...ok("check"), app: { slug: "some-app" } }]),
+    }),
+  ).toBe(`|${NEW.slice(0, 12)}: the check check is missing`);
+  expect(decide({ CHECKS: '{"check_runs":{}}' })).toBe(
+    `|${NEW.slice(0, 12)}: the check check is unknown`,
+  );
+  // Runs of incus.yml that are not a list do not mean "no run".
+  expect(decide({ RUNS: '{"workflow_runs":{}}' })).toBe(
+    `|${NEW.slice(0, 12)}: the runs of incus.yml from the GitHub API are not a list`,
+  );
+  expect(decide({ OFF_BRANCH: "1" })).toBe(
+    `|${NEW.slice(0, 12)} is not on origin/main`,
+  );
+});
+
+test("a run with no target clears the wait start", () => {
+  sh("aset WAIT_SINCE 1000; auto_run", {
+    CHECKS: checkRuns([{ name: "check", status: "queued", conclusion: null }]),
+  });
+  expect(value("WAIT_SINCE")).toBeUndefined();
 });
 
 test("the update stops at its first failed step", () => {
