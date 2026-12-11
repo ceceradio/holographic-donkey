@@ -19,7 +19,7 @@ Run `bun run check` before you open a pull request. CI runs the same command on 
 | Command | What it checks |
 | --- | --- |
 | `bun run lint` | Biome lint and formatting for code and config files. `bunx biome check --write .` fixes most findings. |
-| `bun run typecheck` | `tsc` in strict mode with the root `tsconfig.json` |
+| `bun run typecheck` | `tsc` in strict mode, first with the root `tsconfig.json`, then with `apps/web/tsconfig.json` |
 | `bun run test` | `bun test`, which runs every `*.test.ts` file |
 
 A new orb runs `.agents/setup`, which installs Bun and the dependencies. Elsewhere, run `bun install` first.
