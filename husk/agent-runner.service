@@ -35,6 +35,16 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=/workspace/repo /home/husk /tmp
+# ProtectSystem=strict leaves /dev, /proc, and /sys writable, so uid 0 could
+# write the raw disk, sysctls, and cgroups without a capability. These give
+# the unit a /dev with only pseudo devices, and make /proc/sys, /sys, and
+# /sys/fs/cgroup read-only. Only the unit's own cgroup stays writable, so the
+# runner can manage the processes it starts. uid 0 can also write it, but it
+# holds only this unit's processes.
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ReadWritePaths=/sys/fs/cgroup/system.slice/agent-runner.service
 StateDirectory=hd-runner
 StateDirectoryMode=0700
 Environment=HD_AGENT_RUNNER_STATE_DIR=/var/lib/hd-runner
