@@ -10,6 +10,7 @@ import type { GithubApp } from "./github.ts";
 import type { HostHub } from "./hub.ts";
 import type { Kv } from "./kv.ts";
 import type { Logger } from "./log.ts";
+import type { Secrets } from "./secrets.ts";
 import type { Turns } from "./turns.ts";
 
 /** Everything a route or service needs, built once in app.ts. */
@@ -28,6 +29,7 @@ export interface Services {
   github?: GithubApp;
   hub: HostHub;
   turns: Turns;
+  secrets: Secrets;
   events: ThreadEvents;
   now: () => Date;
 }

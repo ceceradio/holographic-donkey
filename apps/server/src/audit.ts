@@ -12,6 +12,8 @@ export type AuditAction =
   | "password.changed"
   | "credential.changed"
   | "credential.removed"
+  | "secret.changed"
+  | "secret.removed"
   | "github.connected"
   | "github.disconnected"
   | "invite.created"

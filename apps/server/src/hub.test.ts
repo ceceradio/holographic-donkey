@@ -33,6 +33,7 @@ beforeEach(async () => {
     createLogger(() => {}),
   );
   hub.handlers = {
+    env: async () => ({ ok: true, entries: [] }),
     token: async () => ({
       ok: false,
       error: { code: "no-active-turn", message: "none" },

@@ -19,6 +19,9 @@ export const SECURITY_HEADERS: Record<string, string> = {
 export type ErrorCode =
   | "invalid-request"
   | "weak-password"
+  | "invalid-name"
+  | "reserved-name"
+  | "invalid-value"
   | "unauthenticated"
   | "invalid-credentials"
   | "origin-mismatch"
@@ -37,6 +40,7 @@ export type ErrorCode =
   | "anthropic-credential-missing"
   | "turn-ended"
   | "project-has-threads"
+  | "too-many-secrets"
   | "unsupported-media-type"
   | "rate-limited"
   | "internal";
@@ -44,6 +48,9 @@ export type ErrorCode =
 const STATUS: Record<ErrorCode, number> = {
   "invalid-request": 400,
   "weak-password": 400,
+  "invalid-name": 400,
+  "reserved-name": 400,
+  "invalid-value": 400,
   unauthenticated: 401,
   "invalid-credentials": 401,
   "origin-mismatch": 403,
@@ -62,6 +69,7 @@ const STATUS: Record<ErrorCode, number> = {
   "anthropic-credential-missing": 409,
   "turn-ended": 409,
   "project-has-threads": 409,
+  "too-many-secrets": 409,
   "unsupported-media-type": 415,
   "rate-limited": 429,
   internal: 500,
