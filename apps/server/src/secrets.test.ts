@@ -339,6 +339,15 @@ describe("env.request", () => {
     expect(await other.agent.requestEnv(huskId as string)).toEqual(notFound);
     expect(await other.agent.requestEnv("no-such-husk")).toEqual(notFound);
 
+    // A deleted thread's husk gets nothing, also before the host deletes it.
+    await h.db.query("UPDATE threads SET deleted_at = now() WHERE id = $1", [
+      threadId,
+    ]);
+    expect(await host.agent.requestEnv(huskId as string)).toEqual(notFound);
+    await h.db.query("UPDATE threads SET deleted_at = NULL WHERE id = $1", [
+      threadId,
+    ]);
+
     // A sealed value moved to another name does not open.
     await h.db.query(
       "UPDATE secrets SET name = 'MOVED' WHERE scope = 'project' AND name = 'PROJECT_ONLY'",

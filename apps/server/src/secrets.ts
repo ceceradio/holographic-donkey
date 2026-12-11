@@ -138,7 +138,8 @@ export class Secrets {
 
   /**
    * Answers `env.request` for a husk at spawn or wake. Only for a husk on
-   * `hostId` that is not `deleted` or `failed`. Gives the project's secrets
+   * `hostId` that is not `deleted` or `failed`, in a thread that is not
+   * deleted. A deleted thread's husk can run until the host deletes it. Gives the project's secrets
    * and the thread creator's personal secrets; the personal value wins.
    * Reserved names are skipped.
    */
@@ -147,7 +148,8 @@ export class Secrets {
       this.deps.db,
       `SELECT t.project_id, t.creator_user_id
        FROM husks h JOIN threads t ON t.id = h.thread_id
-       WHERE h.id = $1 AND h.host_id = $2 AND h.state NOT IN ('deleted', 'failed')`,
+       WHERE h.id = $1 AND h.host_id = $2 AND h.state NOT IN ('deleted', 'failed')
+         AND t.deleted_at IS NULL`,
       [huskId, hostId],
     );
     if (!husk) {
