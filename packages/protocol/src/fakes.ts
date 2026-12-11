@@ -9,6 +9,7 @@ import {
   type TurnStart,
 } from "./agent-events.ts";
 import type {
+  Backup,
   Capacity,
   ControlPlaneMessage,
   EnvRequest,
@@ -17,6 +18,7 @@ import type {
   HuskState,
   HuskStateReport,
   Job,
+  JobError,
   JobMessage,
   JobResult,
   JobResultMessage,
@@ -131,6 +133,17 @@ export interface FakeHostAgentOptions {
    * `template-<project ID>-<12 characters of the commit>-s<secrets version>`.
    */
   buildTemplate?: (job: Extract<Job, { kind: "build-template" }>) => JobResult;
+  /**
+   * The backup a `stop` job writes, or `null` for none.
+   * Default: 1024 bytes, nothing dropped.
+   */
+  backup?: (job: Extract<Job, { kind: "stop" }>) => Backup | null;
+  /**
+   * The templates the host has. When set, a `spawn` from another template
+   * fails with `no-template`, and each successful `build-template` adds its
+   * template. Default: every template exists.
+   */
+  templates?: string[];
   /** Serves a channel the control plane opens. Default: echo every byte back. */
   onStream?: (open: StreamOpen, channel: StreamChannel) => void;
 }
@@ -152,6 +165,10 @@ export class FakeHostAgent {
   readonly husks = new Map<string, HuskState>();
   /** How many times each job ID started running. A retried job ID stays at 1. */
   readonly runs = new Map<string, number>();
+  /** Each husk's backup, kept by `stop` and by `delete` with `keepBackup`. */
+  readonly backups = new Map<string, Backup>();
+  /** The templates the host has, if the `templates` option is set. */
+  readonly templates?: Set<string>;
   /** The rejection, if the control plane refused `register`. */
   rejected?: RegisterRejected;
   private transport?: Transport;
@@ -170,7 +187,9 @@ export class FakeHostAgent {
   private nextRequestId = 1;
   private registered?: (reply: RegisterAccepted | RegisterRejected) => void;
 
-  constructor(private readonly options: FakeHostAgentOptions) {}
+  constructor(private readonly options: FakeHostAgentOptions) {
+    if (options.templates) this.templates = new Set(options.templates);
+  }
 
   get connected(): boolean {
     return this.transport !== undefined && !this.transport.closed;
@@ -329,21 +348,23 @@ export class FakeHostAgent {
 
   private run(job: Job): JobResult {
     if (job.kind === "build-template") {
-      return (
-        this.options.buildTemplate?.(job) ?? {
-          ok: true,
-          output: {
-            kind: "build-template",
-            template: `template-${job.project.id}-${job.baseCommit.slice(0, 12)}-s${job.secretsVersion}`,
-          },
-        }
-      );
+      const result = this.options.buildTemplate?.(job) ?? {
+        ok: true,
+        output: {
+          kind: "build-template",
+          template: `template-${job.project.id}-${job.baseCommit.slice(0, 12)}-s${job.secretsVersion}`,
+        },
+      };
+      if (result.ok && result.output.kind === "build-template") {
+        this.templates?.add(result.output.template);
+      }
+      return result;
     }
     const state = this.husks.get(job.huskId);
-    const fail = (
-      code: "husk-not-found" | "invalid-state",
-      message: string,
-    ): JobResult => ({ ok: false, error: { code, message } });
+    const fail = (code: JobError["code"], message: string): JobResult => ({
+      ok: false,
+      error: { code, message },
+    });
     if (job.kind !== "spawn" && (!state || state === "deleted")) {
       return fail("husk-not-found", `no husk ${job.huskId}`);
     }
@@ -352,9 +373,22 @@ export class FakeHostAgent {
         if (this.husks.has(job.huskId)) {
           return fail("invalid-state", `husk ${job.huskId} already exists`);
         }
+        if (this.templates && !this.templates.has(job.template)) {
+          return fail("no-template", `no template ${job.template}`);
+        }
         this.setState(job.huskId, "creating");
         this.setState(job.huskId, "running");
-        return { ok: true, output: { kind: "spawn", huskId: job.huskId } };
+        return {
+          ok: true,
+          output: {
+            kind: "spawn",
+            huskId: job.huskId,
+            // A restore uses the backup up.
+            restored:
+              job.restoreFrom !== undefined &&
+              this.backups.delete(job.restoreFrom),
+          },
+        };
       case "pause":
         if (state !== "running") {
           return fail("invalid-state", `husk ${job.huskId} is ${state}`);
@@ -367,7 +401,23 @@ export class FakeHostAgent {
         }
         this.setState(job.huskId, "running");
         return { ok: true, output: { kind: "wake", huskId: job.huskId } };
+      case "stop": {
+        if (state !== "running" && state !== "paused") {
+          return fail("invalid-state", `husk ${job.huskId} is ${state}`);
+        }
+        const backup =
+          this.options.backup === undefined
+            ? { bytes: 1024, dropped: [] }
+            : this.options.backup(job);
+        if (backup) this.backups.set(job.huskId, backup);
+        this.setState(job.huskId, "stopped");
+        return {
+          ok: true,
+          output: { kind: "stop", huskId: job.huskId, backup },
+        };
+      }
       case "delete":
+        if (!job.keepBackup) this.backups.delete(job.huskId);
         this.setState(job.huskId, "deleted");
         return { ok: true, output: { kind: "delete", huskId: job.huskId } };
       case "exec": {
@@ -451,6 +501,8 @@ export class FakeControlPlane {
   private readonly connections = new Map<string, Transport>();
   private readonly channels = new Map<string, Channels>();
   private readonly pending = new Map<string, PendingJob>();
+  /** Each `build-template` job sent, by job ID, for the token rule. */
+  private readonly builds = new Map<string, { hostId: string; repo: string }>();
   private readonly heartbeatTimers = new Map<
     Transport,
     ReturnType<typeof setInterval>
@@ -510,6 +562,9 @@ export class FakeControlPlane {
         resolve,
       };
       this.pending.set(jobId, pending);
+      if (job.kind === "build-template") {
+        this.builds.set(jobId, { hostId, repo: job.project.repo });
+      }
     }
     this.send(hostId, pending.message);
     return pending.result;
@@ -622,7 +677,9 @@ export class FakeControlPlane {
         this.send(hostId, {
           type: "token.response",
           requestId: message.requestId,
-          response: (this.options.tokens ?? defaultTokens)(message),
+          response:
+            this.refuseBuildToken(hostId, message) ??
+            (this.options.tokens ?? defaultTokens)(message),
         });
         return;
       case "env.request":
@@ -638,6 +695,43 @@ export class FakeControlPlane {
       case "stream.credit":
         return;
     }
+  }
+
+  /**
+   * The token rule for a `build-template` job, whose ID is in `huskId`: only
+   * a `github` `read` token for the project's repo, while the job runs, to
+   * the host that runs it. Returns the refusal, or undefined to answer.
+   */
+  private refuseBuildToken(
+    hostId: string,
+    message: TokenRequest,
+  ): TokenResponse["response"] | undefined {
+    const build = this.builds.get(message.huskId);
+    if (!build) return undefined;
+    const { request } = message;
+    if (
+      build.hostId !== hostId ||
+      !this.pending.has(message.huskId) ||
+      request.kind !== "github"
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: "no-active-turn",
+          message: `build ${message.huskId} is not running on this host`,
+        },
+      };
+    }
+    if (request.repo !== build.repo || request.permission !== "read") {
+      return {
+        ok: false,
+        error: {
+          code: "repo-not-allowed",
+          message: `a build gets only read access to ${build.repo}`,
+        },
+      };
+    }
+    return undefined;
   }
 }
 

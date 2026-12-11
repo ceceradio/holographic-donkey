@@ -175,6 +175,141 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
     { type: "job", jobId: "", job: { kind: "delete", huskId: "husk-1" } },
   ],
   [
+    "job (spawn with restoreFrom)",
+    JobMessageSchema,
+    {
+      type: "job",
+      jobId: "job-7",
+      job: {
+        kind: "spawn",
+        huskId: "husk-2",
+        project,
+        template: "template-project-1",
+        size: project.huskSize,
+        gpus: 0,
+        restoreFrom: "husk-1",
+      },
+    },
+    {
+      type: "job",
+      jobId: "job-7",
+      job: {
+        kind: "spawn",
+        huskId: "husk-2",
+        project,
+        template: "template-project-1",
+        size: project.huskSize,
+        gpus: 0,
+        restoreFrom: "",
+      },
+    },
+  ],
+  [
+    "job (stop)",
+    JobMessageSchema,
+    { type: "job", jobId: "job-8", job: { kind: "stop", huskId: "husk-1" } },
+    { type: "job", jobId: "job-8", job: { kind: "stop" } },
+  ],
+  [
+    "job (delete with keepBackup)",
+    JobMessageSchema,
+    {
+      type: "job",
+      jobId: "job-9",
+      job: { kind: "delete", huskId: "husk-1", keepBackup: true },
+    },
+    {
+      type: "job",
+      jobId: "job-9",
+      job: { kind: "delete", huskId: "husk-1", keepBackup: "yes" },
+    },
+  ],
+  [
+    "job.result (spawn)",
+    JobResultMessageSchema,
+    {
+      type: "job.result",
+      jobId: "job-7",
+      result: {
+        ok: true,
+        output: { kind: "spawn", huskId: "husk-2", restored: true },
+      },
+    },
+    {
+      type: "job.result",
+      jobId: "job-7",
+      result: { ok: true, output: { kind: "spawn", huskId: "husk-2" } },
+    },
+  ],
+  [
+    "job.result (stop)",
+    JobResultMessageSchema,
+    {
+      type: "job.result",
+      jobId: "job-8",
+      result: {
+        ok: true,
+        output: {
+          kind: "stop",
+          huskId: "husk-1",
+          backup: { bytes: 52_428_800, dropped: ["untracked"] },
+        },
+      },
+    },
+    {
+      type: "job.result",
+      jobId: "job-8",
+      result: { ok: true, output: { kind: "stop", huskId: "husk-1" } },
+    },
+  ],
+  [
+    "job.result (stop without a backup)",
+    JobResultMessageSchema,
+    {
+      type: "job.result",
+      jobId: "job-8",
+      result: {
+        ok: true,
+        output: { kind: "stop", huskId: "husk-1", backup: null },
+      },
+    },
+    {
+      type: "job.result",
+      jobId: "job-8",
+      result: {
+        ok: true,
+        output: {
+          kind: "stop",
+          huskId: "husk-1",
+          backup: { bytes: -1, dropped: [] },
+        },
+      },
+    },
+  ],
+  [
+    "job.result (no-template)",
+    JobResultMessageSchema,
+    {
+      type: "job.result",
+      jobId: "job-7",
+      result: {
+        ok: false,
+        error: {
+          code: "no-template",
+          message: "template tpl-1a2b3c4d was made from another husk-base",
+        },
+      },
+    },
+    {
+      type: "job.result",
+      jobId: "job-7",
+      result: {
+        ok: false,
+        error: { code: "template-missing", message: "no template" },
+      },
+    },
+  ],
+  [
     "job (exec)",
     JobMessageSchema,
     {

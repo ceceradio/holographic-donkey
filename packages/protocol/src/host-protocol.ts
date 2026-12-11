@@ -117,18 +117,51 @@ export const SpawnJobSchema = z.strictObject({
   size: HuskSizeSchema,
   /** How many GPUs to pass through. 0 for none. */
   gpus: z.int().min(0),
+  /**
+   * The ID of an earlier husk of the same thread. The host agent restores
+   * that husk's backup (see `stop`) as the `husk` user after the clone, and
+   * then deletes the backup. The output's `restored` says if it did. If the
+   * host has no backup for that husk, the spawn still succeeds, with
+   * `restored: false`.
+   */
+  restoreFrom: IdSchema.optional(),
 });
 export const PauseJobSchema = z.strictObject({
   kind: z.literal("pause"),
   huskId: IdSchema,
 });
+/**
+ * Starts a paused or stopped husk. Before the VM starts, the host agent
+ * sends `env.request`, and sets a stopped husk's size back from the size
+ * that `stop` saved. If the project has no room for that size, the job
+ * fails with `no-capacity` and the husk stays stopped.
+ */
 export const WakeJobSchema = z.strictObject({
   kind: z.literal("wake"),
   huskId: IdSchema,
 });
+/**
+ * Stops a running or paused husk, in this order:
+ * 1. Back up the husk to the host's state directory. The backup replaces
+ *    the husk's earlier backup. A paused husk is resumed for the backup.
+ * 2. Stop the VM.
+ * 3. Shrink its quota: save its size on the instance, and set it to
+ *    256 MiB and 1 CPU, so a stopped husk holds little of the project's
+ *    limits. `wake` sets the size back.
+ */
+export const StopJobSchema = z.strictObject({
+  kind: z.literal("stop"),
+  huskId: IdSchema,
+});
+/**
+ * Deletes a husk. With `keepBackup`, the host agent keeps the husk's backup
+ * for a later `spawn` with `restoreFrom`, as when the control plane deletes
+ * an idle husk. Without it, the backup goes too, as when a thread is deleted.
+ */
 export const DeleteJobSchema = z.strictObject({
   kind: z.literal("delete"),
   huskId: IdSchema,
+  keepBackup: z.boolean().optional(),
 });
 export const ExecJobSchema = z.strictObject({
   kind: z.literal("exec"),
@@ -171,6 +204,7 @@ export const JobSchema = z.discriminatedUnion("kind", [
   SpawnJobSchema,
   PauseJobSchema,
   WakeJobSchema,
+  StopJobSchema,
   DeleteJobSchema,
   ExecJobSchema,
   BuildTemplateJobSchema,
@@ -197,13 +231,38 @@ export const JobMessageSchema = z.strictObject({
 });
 export type JobMessage = z.infer<typeof JobMessageSchema>;
 
-const HuskJobOutputSchema = (kind: "spawn" | "pause" | "wake" | "delete") =>
+const HuskJobOutputSchema = (kind: "pause" | "wake" | "delete") =>
   z.strictObject({ kind: z.literal(kind), huskId: IdSchema });
 
+/** The backup that a `stop` wrote. */
+export const BackupSchema = z.strictObject({
+  /** The size of the backup file. */
+  bytes: z.int().min(0),
+  /**
+   * The parts left out to stay under the host's size limit, in the order
+   * the host agent dropped them: `untracked` (untracked files that git does
+   * not ignore), then `orb-backup` (`.amp/in/orb-backup/`). Git refs and the
+   * Claude Code session are never dropped. Empty when nothing was dropped.
+   */
+  dropped: z.array(z.string().min(1)),
+});
+export type Backup = z.infer<typeof BackupSchema>;
+
 export const JobOutputSchema = z.discriminatedUnion("kind", [
-  HuskJobOutputSchema("spawn"),
+  z.strictObject({
+    kind: z.literal("spawn"),
+    huskId: IdSchema,
+    /** True if the host agent restored the `restoreFrom` husk's backup. */
+    restored: z.boolean(),
+  }),
   HuskJobOutputSchema("pause"),
   HuskJobOutputSchema("wake"),
+  z.strictObject({
+    kind: z.literal("stop"),
+    huskId: IdSchema,
+    /** `null` if the host agent wrote no backup, such as for a husk with no repo. */
+    backup: BackupSchema.nullable(),
+  }),
   HuskJobOutputSchema("delete"),
   z.strictObject({
     kind: z.literal("exec"),
@@ -221,10 +280,18 @@ export const JobOutputSchema = z.discriminatedUnion("kind", [
 export type JobOutput = z.infer<typeof JobOutputSchema>;
 
 export const JobErrorSchema = z.strictObject({
+  /**
+   * `no-capacity`: the host or its Incus project has no room, such as for a
+   * `spawn`, or for a `wake` that sets a stopped husk's size back.
+   * `no-template`: a `spawn`'s template does not exist on the host, or the
+   * host agent made it from another base VM and deleted it. The control
+   * plane then builds a new template with `build-template`.
+   */
   code: z.enum([
     "husk-not-found",
     "invalid-state",
     "no-capacity",
+    "no-template",
     "timeout",
     "internal",
   ]),
@@ -350,6 +417,14 @@ export type TerminalResize = z.infer<typeof TerminalResizeSchema>;
 // Tokens for helpers inside a husk, relayed by the host agent. The host agent
 // fills in `huskId` itself, so a husk cannot ask for another husk's tokens.
 
+/**
+ * In a `build-template` job, the host agent asks for the clone token itself,
+ * with the build job's ID in `huskId`. The control plane then answers only
+ * `github` with `read` for the project's repo, only while that job runs, and
+ * only to the host it sent the job to. It answers other requests for that ID
+ * with `repo-not-allowed` or `no-active-turn`. `env.request` has the same
+ * rule.
+ */
 export const TokenRequestSchema = z.strictObject({
   type: z.literal("token.request"),
   /** Unique per connection; matches the response. */

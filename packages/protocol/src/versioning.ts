@@ -4,7 +4,7 @@
  * message in this package that an older host agent or control plane would
  * misread.
  */
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 
 export type VersionCheck = { ok: true } | { ok: false; message: string };
 

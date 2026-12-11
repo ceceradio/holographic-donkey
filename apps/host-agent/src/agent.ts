@@ -50,6 +50,8 @@ export const RELAY_SOCKET = "/run/holographic-donkey/relay.sock";
 export const RUNNER_SOCKET = "/run/holographic-donkey/agent-runner.sock";
 export const BUILD_TEMPLATE_NOT_SUPPORTED_REASON =
   "This host agent cannot build templates yet. Run `host-agent build-template` on the host.";
+export const STOP_NOT_SUPPORTED_REASON =
+  "This host agent cannot stop husks yet (#113).";
 export const NOT_SUPPORTED_REASON =
   "This host agent does not serve terminal and portal channels until phase 3.";
 
@@ -362,6 +364,10 @@ export class HostAgent {
           void this.sendCapacity();
           return { kind: "wake", huskId };
         });
+      case "stop":
+        return Promise.reject(
+          new JobFailure("internal", STOP_NOT_SUPPORTED_REASON),
+        );
       case "delete":
         return this.withLock(huskId, async () => {
           this.expectState(huskId);
@@ -425,7 +431,8 @@ export class HostAgent {
     }
     this.setState(huskId, "running");
     void this.sendCapacity();
-    return { kind: "spawn", huskId };
+    // This host agent keeps no backups yet (#113), so it restores none.
+    return { kind: "spawn", huskId, restored: false };
   }
 
   /**
