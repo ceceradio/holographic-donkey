@@ -4,9 +4,13 @@
 # Usage: install.sh control <commit>   in hd-control: the server, Postgres, Redis, Caddy
 #        install.sh host <commit>      in hd-host: the host agent and the Incus client
 #
-# Run it as root, from a copy of this deploy/ directory (the host prompt in
-# README.md pushes it to /opt/holographic-donkey/deploy). <commit> must be on
-# origin/main. The app checkout is /opt/holographic-donkey/app, owned by root.
+# Run it as root, from a copy of this deploy/ directory, which hd-setup pushes
+# to /opt/holographic-donkey/deploy. <commit> is a commit on origin/main, or
+# origin/main itself. The app checkout is /opt/holographic-donkey/app, owned
+# by root.
+#
+# The first control install needs HD_WEB_HOST, such as hd.chocolate.local.
+# Later runs take it from server.env. The first host install needs HD_HOST_ID.
 #
 # The same command updates: it refuses to move to an older commit, dumps the
 # database before the checkout moves (control only), runs `bun install
@@ -46,7 +50,7 @@ packages=(git ca-certificates curl unzip jq)
 if [[ $role == control ]]; then
   packages+=(postgresql redis-server caddy)
 else
-  # The Incus client comes from Zabbly, the same source as Incus on chocolate.
+  # The Incus client comes from Zabbly, the same source as hd-setup uses.
   if [[ ! -f /etc/apt/sources.list.d/zabbly-incus-stable.sources ]]; then
     apt-get update -q
     apt-get install -yq curl ca-certificates
@@ -116,10 +120,13 @@ if [[ $role == control ]]; then
   grep -Eq '^bind 127\.0\.0\.1 -::1$' /etc/redis/redis.conf
   systemctl enable --now postgresql redis-server
 
-  if [[ ! -f $etc/server.env ]]; then
+  if [[ -f $etc/server.env ]]; then
+    HD_WEB_HOST=$(sed -n 's|^WEB_ORIGIN=https://||p' "$etc/server.env")
+  else
+    : "${HD_WEB_HOST:?Set HD_WEB_HOST for the first install}"
     DB_PASSWORD=$(openssl rand -hex 24)
     umask 077
-    render "$deploy/server.env.example" DB_PASSWORD >"$etc/server.env"
+    render "$deploy/server.env.example" DB_PASSWORD HD_WEB_HOST >"$etc/server.env"
     umask 022
     runuser -u postgres -- psql -q -v ON_ERROR_STOP=1 \
       -c "CREATE ROLE hd LOGIN PASSWORD '$DB_PASSWORD'" -c "CREATE DATABASE hd OWNER hd"
@@ -146,16 +153,7 @@ if [[ $role == control ]]; then
   hd migrate
 
   step "Caddy"
-  # The first install keeps the names in caddy.env, so an update uses them
-  # again. Set HD_WEB_HOST or HD_HUSK_ADDRESS to change them.
-  if [[ -f $etc/caddy.env ]]; then
-    HD_WEB_HOST=${HD_WEB_HOST:-$(sed -n 's/^HD_WEB_HOST=//p' "$etc/caddy.env")}
-    HD_HUSK_ADDRESS=${HD_HUSK_ADDRESS:-$(sed -n 's/^HD_HUSK_ADDRESS=//p' "$etc/caddy.env")}
-  fi
-  HD_WEB_HOST=${HD_WEB_HOST:-hd.chocolate.local}
-  HD_HUSK_ADDRESS=${HD_HUSK_ADDRESS:-10.77.0.10:8443}
-  printf 'HD_WEB_HOST=%s\nHD_HUSK_ADDRESS=%s\n' "$HD_WEB_HOST" "$HD_HUSK_ADDRESS" >"$etc/caddy.env"
-  render "$deploy/Caddyfile" HD_WEB_HOST HD_HUSK_ADDRESS >/etc/caddy/Caddyfile
+  render "$deploy/Caddyfile" HD_WEB_HOST >/etc/caddy/Caddyfile
   caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
   systemctl enable caddy
   systemctl reload-or-restart caddy
@@ -173,7 +171,8 @@ else
   # The Incus client config with the restricted certificate for `husks`.
   install -d -m 0700 -o hdhost -g hdhost "$etc/incus"
   if [[ ! -f $etc/host-agent.env ]]; then
-    install -m 0644 "$deploy/host-agent.env.example" "$etc/host-agent.env"
+    : "${HD_HOST_ID:?Set HD_HOST_ID for the first install}"
+    render "$deploy/host-agent.env.example" HD_HOST_ID >"$etc/host-agent.env"
   fi
 
   step "Host agent build"

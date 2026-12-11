@@ -1,18 +1,18 @@
-# On chocolate (the host): announces hd.chocolate.local over mDNS as an alias
-# for the LAN address where the proxy device on hd-control listens.
-# Set HD_MDNS_ADDRESS in /etc/default/hd-mdns.
+# On the control plane's machine: announces the web UI's name over mDNS, as an
+# alias for the machine's LAN address, where the proxy device of hd-control
+# listens. hd-setup writes HD_MDNS_NAME and HD_MDNS_ADDRESS in /etc/default/hd-mdns.
 [Unit]
-Description=mDNS alias hd.chocolate.local for Holographic Donkey
+Description=mDNS alias for the Holographic Donkey web UI
 After=avahi-daemon.service
 Requires=avahi-daemon.service
 
 [Service]
 EnvironmentFile=/etc/default/hd-mdns
-# --no-reverse: no PTR record, because chocolate.local already owns it.
-ExecStart=/usr/bin/avahi-publish --address --no-reverse hd.chocolate.local ${HD_MDNS_ADDRESS}
+# --no-reverse: no PTR record, because the machine's own name already owns it.
+ExecStart=/usr/bin/avahi-publish --address --no-reverse ${HD_MDNS_NAME} ${HD_MDNS_ADDRESS}
 Restart=always
 RestartSec=5
-DynamicUser=yes
+User=nobody
 
 [Install]
 WantedBy=multi-user.target

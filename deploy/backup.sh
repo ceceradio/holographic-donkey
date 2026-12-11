@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The nightly database backup, on chocolate (the host). hd-backup.timer runs it.
+# The nightly database backup, on the control plane's machine. hd-backup.timer runs it.
 # It dumps the database in hd-control to /var/backups/holographic-donkey on the
 # host and keeps the 14 newest dumps. The credential key is a file in
 # hd-control, not in the database, so it is never in these dumps.

@@ -1,4 +1,4 @@
-# On chocolate (the host): the nightly database backup.
+# On the control plane's machine: the nightly database backup.
 [Unit]
 Description=Nightly Holographic Donkey database backup
 

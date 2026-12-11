@@ -1,18 +1,19 @@
-# The ACL on hdhusk0, the bridge of the Incus project husks. Load it with
-#   incus network acl create hd-husks < husks-acl.yaml
+# The ACL on hdhusk0, the bridge of the Incus project husks. hd-setup replaces
+# @HD_CONTROL_IP@ with the address of the husk listener: hd-control on this
+# machine, or the control plane's LAN address for a machine from add-host.
 # Incus runs every reject and drop rule before any allow rule, so this ACL has
 # only allow rules, and the bridge rejects all other traffic (the default
 # action). Incus always lets DHCP and DNS to the bridge address through.
-# Husks reach the husk listener on hd-control and public IPv4 addresses. They
+# Husks reach the husk listener and public IPv4 addresses. They
 # do not reach the web listener, the host, the LAN, or other bridges, because
 # all of those are on private addresses that no rule allows.
 name: hd-husks
 description: Husks reach only the husk listener on hd-control, DNS, and the internet (holographic-donkey#51)
 egress:
   - action: allow
-    description: The husk listener (Caddy, TLS) on hd-control
+    description: The husk listener (Caddy, TLS)
     protocol: tcp
-    destination: 10.77.0.10
+    destination: "@HD_CONTROL_IP@"
     destination_port: "8443"
     state: enabled
   - action: allow

@@ -1,0 +1,16 @@
+# On a machine with Docker: Docker sets the iptables FORWARD policy to DROP,
+# which stops the traffic of the Incus bridges. This lets hdctl0 and hdhusk0
+# through DOCKER-USER. The Incus network ACLs still filter that traffic.
+# hd-setup installs it only when the chain DOCKER-USER exists.
+[Unit]
+Description=Let Docker forward the Holographic Donkey bridges
+After=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for b in hdctl0 hdhusk0; do for d in -i -o; do iptables -C DOCKER-USER $$d $$b -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER $$d $$b -j ACCEPT; done; done'
+ExecStop=/bin/sh -c 'for b in hdctl0 hdhusk0; do for d in -i -o; do iptables -D DOCKER-USER $$d $$b -j ACCEPT 2>/dev/null || true; done; done'
+
+[Install]
+WantedBy=multi-user.target docker.service

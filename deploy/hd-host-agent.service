@@ -1,5 +1,5 @@
 # The host agent in hd-host. install.sh installs it.
-# It drives Incus on chocolate with the restricted certificate in
+# It drives Incus on the machine with the restricted certificate in
 # /etc/holographic-donkey/incus, which works only in the project husks.
 [Unit]
 Description=Holographic Donkey host agent
