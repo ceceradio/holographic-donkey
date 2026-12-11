@@ -706,7 +706,8 @@ test.skipIf(!canDelegate)(
       cwd: shared,
       anthropicBaseUrl: "http://127.0.0.1:1",
       apiKeyHelper: "/bin/false",
-      killGraceMs: 500,
+      // Long, so a slow runner still checks inside the grace time (see #53).
+      killGraceMs: 3000,
       claudeUser: { uid: 65534, gid: 65534, home: "/nonexistent" },
       env: { PATH: "/usr/bin:/bin", FAKE_CLAUDE_DIR: shared },
     };
@@ -782,10 +783,11 @@ test.skipIf(!canDelegate)(
         outcome: { status: "cancelled" },
       });
       await until(() => client.ended("turn-escape") !== undefined);
-      // Both ignore SIGTERM, so both live until the grace time ends.
-      await Bun.sleep(200);
+      // Both ignore SIGTERM, so both live until the grace time ends. A kill
+      // at once would end them well inside these 300 ms.
+      await Bun.sleep(300);
       expect(procAlive(leader) && procAlive(escaped)).toBe(true);
-      await until(() => !procAlive(leader) && !procAlive(escaped), 3000);
+      await until(() => !procAlive(leader) && !procAlive(escaped), 6000);
       await until(() => !existsSync(`/sys/fs/cgroup${turnCgroup}`), 3000);
       client.destroy();
     } finally {
