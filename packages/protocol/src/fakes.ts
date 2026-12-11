@@ -123,6 +123,11 @@ export interface FakeHostAgentOptions {
     stdout: string;
     stderr: string;
   };
+  /**
+   * Answers `build-template` jobs, such as with a failure and its reason.
+   * Default: success, with the template `template-<project ID>-<12 characters of the commit>`.
+   */
+  buildTemplate?: (job: Extract<Job, { kind: "build-template" }>) => JobResult;
   /** Serves a channel the control plane opens. Default: echo every byte back. */
   onStream?: (open: StreamOpen, channel: StreamChannel) => void;
 }
@@ -296,6 +301,17 @@ export class FakeHostAgent {
   }
 
   private run(job: Job): JobResult {
+    if (job.kind === "build-template") {
+      return (
+        this.options.buildTemplate?.(job) ?? {
+          ok: true,
+          output: {
+            kind: "build-template",
+            template: `template-${job.project.id}-${job.baseCommit.slice(0, 12)}`,
+          },
+        }
+      );
+    }
     const state = this.husks.get(job.huskId);
     const fail = (
       code: "husk-not-found" | "invalid-state",
@@ -371,7 +387,10 @@ export class FakeHostAgent {
 export interface FakeControlPlaneOptions {
   /** The protocol version this control plane speaks. Default: PROTOCOL_VERSION. */
   protocolVersion?: number;
+  /** Sent in `register.accepted`; the fake sends `heartbeat` this often. Default 10 s. */
   heartbeatIntervalMs?: number;
+  /** When false, never sends `heartbeat`, as a control plane that hangs would. Default true. */
+  heartbeats?: boolean;
   /** Answers token requests. Default: a fresh turn token, and a fake GitHub token as the creator. */
   tokens?: (request: TokenRequest) => TokenResponse["response"];
 }
@@ -398,6 +417,10 @@ export class FakeControlPlane {
   private readonly connections = new Map<string, Transport>();
   private readonly channels = new Map<string, Channels>();
   private readonly pending = new Map<string, PendingJob>();
+  private readonly heartbeats = new Map<
+    Transport,
+    ReturnType<typeof setInterval>
+  >();
   private nextChannelId = 1;
 
   constructor(private readonly options: FakeControlPlaneOptions = {}) {}
@@ -418,6 +441,8 @@ export class FakeControlPlane {
       }
     };
     transport.onClose = () => {
+      clearInterval(this.heartbeats.get(transport));
+      this.heartbeats.delete(transport);
       if (hostId && this.connections.get(hostId) === transport) {
         this.connections.delete(hostId);
         this.channels.get(hostId)?.dropAll();
@@ -518,10 +543,24 @@ export class FakeControlPlane {
       message.hostId,
       new Channels(() => this.connections.get(message.hostId)),
     );
+    const heartbeatIntervalMs = this.options.heartbeatIntervalMs ?? 10_000;
     this.send(message.hostId, {
       type: "register.accepted",
-      heartbeatIntervalMs: this.options.heartbeatIntervalMs ?? 10_000,
+      heartbeatIntervalMs,
     });
+    // Like a real control plane, send a heartbeat every interval, so a host
+    // agent that drops a silent connection stays connected.
+    clearInterval(this.heartbeats.get(transport));
+    if (this.options.heartbeats !== false) {
+      const timer = setInterval(() => {
+        if (!transport.closed) {
+          transport.send(encodeControl({ type: "heartbeat", sentAt: now() }));
+        }
+      }, heartbeatIntervalMs);
+      // A test that leaves a connection open does not keep the process running.
+      timer.unref();
+      this.heartbeats.set(transport, timer);
+    }
     for (const pending of this.pending.values()) {
       if (pending.hostId === message.hostId) {
         this.send(message.hostId, pending.message);

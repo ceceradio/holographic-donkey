@@ -138,6 +138,22 @@ export const ExecJobSchema = z.strictObject({
   env: z.record(z.string(), z.string()).optional(),
   timeoutMs: z.int().min(1).optional(),
 });
+/**
+ * Builds a setup snapshot: the host agent clones the project's repo at
+ * `baseCommit`, runs its `.agents/setup` as root, checks the result, and
+ * keeps the stopped VM as a template. Only the control plane sends it, as it
+ * sends every job. The output names the template, which later `spawn` jobs
+ * give as `template`. A failed build has no template, and its error message
+ * says why it failed, such as a failed setup or a changed runner unit.
+ */
+export const BuildTemplateJobSchema = z.strictObject({
+  kind: z.literal("build-template"),
+  project: ProjectSchema,
+  /** The full SHA of the base branch commit to build from. */
+  baseCommit: z
+    .string()
+    .regex(/^[0-9a-f]{40}$/, "expected a full lowercase commit SHA"),
+});
 
 export const JobSchema = z.discriminatedUnion("kind", [
   SpawnJobSchema,
@@ -145,6 +161,7 @@ export const JobSchema = z.discriminatedUnion("kind", [
   WakeJobSchema,
   DeleteJobSchema,
   ExecJobSchema,
+  BuildTemplateJobSchema,
 ]);
 export type Job = z.infer<typeof JobSchema>;
 export type JobKind = Job["kind"];
@@ -182,6 +199,11 @@ export const JobOutputSchema = z.discriminatedUnion("kind", [
     exitCode: z.int(),
     stdout: z.string(),
     stderr: z.string(),
+  }),
+  z.strictObject({
+    kind: z.literal("build-template"),
+    /** The stopped VM the build made. */
+    template: z.string().min(1),
   }),
 ]);
 export type JobOutput = z.infer<typeof JobOutputSchema>;

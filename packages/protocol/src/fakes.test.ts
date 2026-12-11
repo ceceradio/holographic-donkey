@@ -46,6 +46,119 @@ const spawn: Job = {
   gpus: 0,
 };
 
+test("a build-template job returns the template it made, or the reason it failed", async () => {
+  const baseCommit = "0123456789abcdef0123456789abcdef01234567";
+  const build: Job = { kind: "build-template", project, baseCommit };
+  const host = new FakeHostAgent({
+    hostId: "chocolate",
+    buildTemplate: (job) =>
+      job.baseCommit === baseCommit
+        ? { ok: true, output: { kind: "build-template", template: "t-good" } }
+        : {
+            ok: false,
+            error: {
+              code: "internal",
+              message: "agent-runner.service differs from husk/",
+            },
+          },
+  });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+
+  expect(await cp.sendJob("chocolate", build, "build-1")).toEqual({
+    ok: true,
+    output: { kind: "build-template", template: "t-good" },
+  });
+  expect(
+    await cp.sendJob("chocolate", { ...build, baseCommit: "f".repeat(40) }),
+  ).toEqual({
+    ok: false,
+    error: {
+      code: "internal",
+      message: "agent-runner.service differs from husk/",
+    },
+  });
+  // A retried build runs once, like every job.
+  await cp.sendJob("chocolate", build, "build-1");
+  expect(host.runs.get("build-1")).toBe(1);
+  expect(cp.stateReports).toEqual([]);
+});
+
+test("by default a build-template job names its template after the project and commit", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  const result = await cp.sendJob("chocolate", {
+    kind: "build-template",
+    project,
+    baseCommit: "0123456789abcdef0123456789abcdef01234567",
+  });
+  expect(result).toEqual({
+    ok: true,
+    output: {
+      kind: "build-template",
+      template: "template-project-1-0123456789ab",
+    },
+  });
+});
+
+test("the control plane sends a heartbeat every interval until the connection closes", async () => {
+  const cp = new FakeControlPlane({ heartbeatIntervalMs: 100 });
+  const [hostEnd, cpEnd] = createTransportPair();
+  cp.accept(cpEnd);
+  const received: string[] = [];
+  hostEnd.onFrame = (frame) => {
+    if (typeof frame === "string") received.push(JSON.parse(frame).type);
+  };
+  hostEnd.send(
+    encodeControl({
+      type: "register",
+      hostId: "chocolate",
+      hostAgentVersion: "0.0.0-test",
+      protocolVersion: PROTOCOL_VERSION,
+      husks: [],
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 350));
+  const heartbeats = received.filter((type) => type === "heartbeat").length;
+  expect(received[0]).toBe("register.accepted");
+  expect(heartbeats).toBeGreaterThanOrEqual(2);
+  expect(heartbeats).toBeLessThanOrEqual(4);
+
+  hostEnd.close();
+  await settle();
+  const before = received.length;
+  await new Promise((r) => setTimeout(r, 250));
+  expect(received.length).toBe(before);
+});
+
+test("a control plane with heartbeats off stays silent but still resends jobs", async () => {
+  const cp = new FakeControlPlane({
+    heartbeatIntervalMs: 100,
+    heartbeats: false,
+  });
+  const host = new FakeHostAgent({ hostId: "chocolate", autoComplete: false });
+  await connect(host, cp);
+  const result = cp.sendJob("chocolate", spawn, "job-quiet");
+  await settle();
+  host.disconnect();
+  await settle();
+  const [hostEnd, cpEnd] = createTransportPair();
+  cp.accept(cpEnd);
+  const types: string[] = [];
+  const reply = host.connect(hostEnd);
+  const onFrame = hostEnd.onFrame;
+  hostEnd.onFrame = (frame) => {
+    if (typeof frame === "string") types.push(JSON.parse(frame).type);
+    onFrame?.(frame);
+  };
+  await reply;
+  await new Promise((r) => setTimeout(r, 350));
+  expect(types).toEqual(["register.accepted", "job"]);
+  host.completeJobs();
+  expect((await result).ok).toBe(true);
+});
+
 test("a husk goes through spawn, exec, pause, wake, and delete", async () => {
   const host = new FakeHostAgent({ hostId: "chocolate" });
   const cp = new FakeControlPlane();
