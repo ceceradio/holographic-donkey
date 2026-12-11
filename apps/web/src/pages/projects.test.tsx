@@ -1,12 +1,14 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import {
+  button,
   type FakeFetch,
   render,
   resetNetwork,
   settle,
   setupDom,
+  step,
 } from "../test-dom.tsx";
-import { GithubPage, isGithubUrl } from "./projects.tsx";
+import { GithubPage, githubAppSetupPrompt, isGithubUrl } from "./projects.tsx";
 
 setupDom();
 
@@ -27,10 +29,26 @@ async function openGithubPage(installUrl: string | null) {
 }
 
 describe("Settings › GitHub", () => {
-  test("says the server has no GitHub App when installUrl is null", async () => {
+  test("with no GitHub App, disables Connect GitHub and shows the reason and the setup prompt", async () => {
     const page = await openGithubPage(null);
-    expect(page.textContent).toContain("This server has no GitHub App");
+    expect(button(page, "Connect GitHub").disabled).toBe(true);
+    expect(page.textContent).toContain("This server has no GitHub App yet");
     expect(page.querySelectorAll("a")).toHaveLength(0);
+    const prompt = page.querySelector("pre")?.textContent ?? "";
+    expect(prompt).toBe(githubAppSetupPrompt("http://localhost"));
+
+    let copied = "";
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          copied = text;
+        },
+      },
+    });
+    await step(() => button(page, "Copy prompt").click());
+    expect(copied).toBe(prompt);
+    expect(button(page, "Copied")).toBeDefined();
   });
 
   test("links to the GitHub App install page on github.com", async () => {
@@ -40,12 +58,56 @@ describe("Settings › GitHub", () => {
     expect(links).toHaveLength(1);
     expect(links[0]?.getAttribute("href")).toBe(url);
     expect(page.textContent).not.toContain("no GitHub App");
+    expect(page.querySelector("pre")).toBeNull();
+    expect(button(page, "Connect GitHub").disabled).toBe(false);
+  });
+
+  test("shows the server's message when connect answers 409", async () => {
+    const page = await openGithubPage(
+      "https://github.com/apps/hd/installations/new",
+    );
+    net.answer("POST /api/github/connect", {
+      status: 409,
+      body: {
+        error: {
+          code: "github-not-connected",
+          message: "No GitHub App is configured.",
+        },
+      },
+    });
+    await step(() => button(page, "Connect GitHub").click());
+    await settle();
+    const alert = page.querySelector('[role="alert"]');
+    expect(alert?.textContent).toBe("No GitHub App is configured.");
   });
 
   test("shows no install link for a URL that is not on github.com", async () => {
     const page = await openGithubPage("https://github.test/apps/hd");
     expect(page.querySelectorAll("a")).toHaveLength(0);
     expect(page.textContent).not.toContain("no GitHub App");
+  });
+});
+
+describe("githubAppSetupPrompt", () => {
+  // The values that apps/server uses: the callback route in routes/github.ts,
+  // repoPermissions in github.ts, and the variables in config.ts.
+  test("names the server's URLs, permissions, and variables", () => {
+    const prompt = githubAppSetupPrompt("https://hd.example.lan");
+    for (const part of [
+      "Homepage URL: https://hd.example.lan\n",
+      "Callback URL: https://hd.example.lan/api/github/callback\n",
+      "The server has no webhook URL.",
+      "Contents: Read and write.",
+      "Pull requests: Read and write.",
+      "GITHUB_APP_ID:",
+      "GITHUB_APP_SLUG:",
+      "GITHUB_APP_CLIENT_ID:",
+      "GITHUB_APP_CLIENT_SECRET:",
+      "GITHUB_APP_PRIVATE_KEY_FILE:",
+      "WEB_ORIGIN must be https://hd.example.lan.",
+    ]) {
+      expect(prompt).toContain(part);
+    }
   });
 });
 

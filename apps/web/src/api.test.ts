@@ -10,8 +10,8 @@ import {
 const ORIGIN = "http://localhost";
 
 /** An Api on the fake server, with a cookie jar in place of a browser's. */
-function setup() {
-  const fake = createFakeApi({ webOrigin: ORIGIN });
+function setup({ githubApp = true } = {}) {
+  const fake = createFakeApi({ webOrigin: ORIGIN, githubApp });
   const jar = new Map<string, string>();
   const sent: { path: string; csrf: string | null }[] = [];
   const api = new Api("", async (path, init) => {
@@ -121,6 +121,26 @@ describe("Api", () => {
       credentialPath,
     );
     expect(credential.last4).toBe("x9Qa");
+  });
+});
+
+describe("fake API with no GitHub App", () => {
+  test("answers like the server: no installUrl, and connect is 409", async () => {
+    const { api } = setup({ githubApp: false });
+    await logIn(api);
+    const { installUrl } = await api.get<{ installUrl: string | null }>(
+      "/api/github/connection",
+    );
+    expect(installUrl).toBeNull();
+    const error = await api
+      .post("/api/github/connect")
+      .catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({
+      status: 409,
+      code: "github-not-connected",
+      message: "No GitHub App is configured.",
+    });
   });
 });
 
