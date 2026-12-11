@@ -14,6 +14,8 @@ function setup({ githubApp = true } = {}) {
   const fake = createFakeApi({ webOrigin: ORIGIN, githubApp });
   const jar = new Map<string, string>();
   const sent: { path: string; csrf: string | null }[] = [];
+  /** The text of each response body, in order. */
+  const received: string[] = [];
   const api = new Api("", async (path, init) => {
     const headers = new Headers(init.headers);
     headers.set("Origin", ORIGIN);
@@ -28,6 +30,7 @@ function setup({ githubApp = true } = {}) {
       {} as never,
     );
     if (!response) throw new Error("unexpected upgrade");
+    received.push(await response.clone().text());
     for (const cookie of response.headers.getSetCookie()) {
       const [pair = ""] = cookie.split(";");
       const at = pair.indexOf("=");
@@ -38,12 +41,12 @@ function setup({ githubApp = true } = {}) {
     }
     return response;
   });
-  return { api, fake, jar, sent };
+  return { api, fake, jar, sent, received };
 }
 
-async function logIn(api: Api) {
+async function logIn(api: Api, username = "alice") {
   await api.post<AuthResult>("/api/auth/login", {
-    username: "alice",
+    username,
     password: FAKE_PASSWORD,
   });
   await api.post("/api/auth/second-factor/totp", { code: "123456" });
@@ -121,6 +124,76 @@ describe("Api", () => {
       credentialPath,
     );
     expect(credential.last4).toBe("x9Qa");
+  });
+});
+
+describe("fake API secrets", () => {
+  /** null if the request worked, else "<status> <code>". */
+  const outcome = (request: Promise<unknown>) =>
+    request.then(
+      () => null,
+      (error: ApiError) => `${error.status} ${error.code}`,
+    );
+
+  test("adds, replaces, and deletes secrets, and never sends a value back", async () => {
+    const { api, received } = setup();
+    await logIn(api);
+    const names = async (base: string) =>
+      (await api.get<{ secrets: { name: string }[] }>(base)).secrets.map(
+        (s) => s.name,
+      );
+    for (const base of ["/api/me/secrets", "/api/projects/proj-1/secrets"]) {
+      await api.put(`${base}/PROBE_TOKEN`, { value: "first-not-real" });
+      await api.put(`${base}/PROBE_TOKEN`, { value: "second-not-real" });
+      expect(await names(base)).toContain("PROBE_TOKEN");
+      await api.delete(`${base}/PROBE_TOKEN`);
+      expect(await names(base)).not.toContain("PROBE_TOKEN");
+    }
+    expect(received.join("\n")).not.toContain("not-real");
+  });
+
+  test("lists names in code point order, as ORDER BY name on the server", async () => {
+    const { api } = setup();
+    await logIn(api);
+    for (const name of ["b", "B", "_a"]) {
+      await api.put(`/api/me/secrets/${name}`, { value: "v-not-real" });
+    }
+    const { secrets } = await api.get<{ secrets: { name: string }[] }>(
+      "/api/me/secrets",
+    );
+    expect(secrets.map((s) => s.name)).toEqual(["B", "_a", "b"]);
+  });
+
+  test("refuses names and values as the spec says", async () => {
+    const { api } = setup();
+    await logIn(api);
+    const code = (path: string, value: unknown = "value-not-real") =>
+      outcome(api.put(path, { value }));
+    expect(await code("/api/me/secrets/1BAD")).toBe("400 invalid-name");
+    expect(await code("/api/me/secrets/ANTHROPIC_API_KEY")).toBe(
+      "400 reserved-name",
+    );
+    expect(await code("/api/me/secrets/PATH")).toBe("400 reserved-name");
+    expect(await code("/api/me/secrets/OK", "")).toBe("400 invalid-value");
+    expect(await code("/api/me/secrets/OK", "a\0b")).toBe("400 invalid-value");
+    for (let i = 0; i < 100; i++) {
+      expect(await code(`/api/me/secrets/S${i}`)).toBeNull();
+    }
+    expect(await code("/api/me/secrets/S100")).toBe("409 too-many-secrets");
+    expect(await code("/api/me/secrets/S5")).toBeNull();
+  });
+
+  test("answers 404 to a user who does not own the project", async () => {
+    const { api } = setup();
+    await logIn(api, "bob");
+    const base = "/api/projects/proj-1/secrets";
+    expect(await outcome(api.get(base))).toBe("404 not-found");
+    expect(await outcome(api.put(`${base}/OK`, { value: "v-not-real" }))).toBe(
+      "404 not-found",
+    );
+    expect(await outcome(api.delete(`${base}/NPM_TOKEN`))).toBe(
+      "404 not-found",
+    );
   });
 });
 

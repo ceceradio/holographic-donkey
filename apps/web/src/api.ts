@@ -1,4 +1,9 @@
-import type { HuskSize } from "@holographic-donkey/protocol";
+import {
+  ENV_VALUE_MAX_BYTES,
+  type HuskSize,
+  RESERVED_ENV_NAME_PREFIXES,
+  RESERVED_ENV_NAMES,
+} from "@holographic-donkey/protocol";
 import type {
   PublicKeyCredentialCreationOptionsJSON,
   PublicKeyCredentialRequestOptionsJSON,
@@ -101,6 +106,8 @@ export type AnthropicCredential = {
   last4: string;
   updatedAt: string;
 };
+/** A personal or project secret. The API never sends its value. */
+export type SecretInfo = { name: string; updatedAt: string };
 export type AdminUser = User & { hasSecondFactor: boolean; createdAt: string };
 export type InviteInfo = {
   id: string;
@@ -269,6 +276,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /** The client the web UI uses: same origin, the browser's own fetch. */
 export const api = new Api();
 
+/** "a, b, or c" */
+const orList = (items: readonly string[]) =>
+  new Intl.ListFormat("en-US", { type: "disjunction" }).format(items);
+
 const errorTexts: Record<string, string> = {
   "invalid-credentials": "The username, password, or code is not correct.",
   "weak-password":
@@ -282,6 +293,11 @@ const errorTexts: Record<string, string> = {
     "Add your Anthropic credential in Account settings before you send a message.",
   "last-second-factor":
     "You cannot remove your last second factor. Add another one first.",
+  "invalid-name":
+    "A name starts with a letter or _, and has only letters, digits, and _ (128 characters or fewer).",
+  "reserved-name": `That name is reserved. Do not use ${orList(RESERVED_ENV_NAMES)}, or a name that starts with ${orList(RESERVED_ENV_NAME_PREFIXES)}.`,
+  "invalid-value": `A value must have 1 to ${ENV_VALUE_MAX_BYTES.toLocaleString("en-US")} bytes and no NUL character.`,
+  "too-many-secrets": "This scope has 100 secrets. Delete one first.",
   "turn-ended": "This turn already ended.",
   "project-has-threads": "Delete the threads of this project first.",
   "reauth-required": "You must confirm your identity to do this.",

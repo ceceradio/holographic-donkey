@@ -15,13 +15,30 @@ import {
   useAction,
   useLoad,
 } from "../ui.tsx";
+import { SecretsEditor } from "./secrets.tsx";
 
-/** Settings › Account: password, Anthropic credential, usage, and sessions. */
+/**
+ * Settings › Account: Anthropic credential, personal secrets, usage,
+ * sessions, and password.
+ */
 export function AccountPage({ onLoggedOut }: { onLoggedOut: () => void }) {
   return (
     <>
       <h1>Account</h1>
       <CredentialPanel />
+      <section className="panel">
+        <h2>Secrets</h2>
+        <SecretsEditor
+          path="/api/me/secrets"
+          about={
+            <>
+              Values go to <code>~/.env</code> in the husks of threads you
+              create. Anyone you share a thread with can read them in its
+              terminal. Changes reach a husk the next time it starts or wakes.
+            </>
+          }
+        />
+      </section>
       <UsagePanel />
       <SessionsPanel onLoggedOut={onLoggedOut} />
       <PasswordPanel />
