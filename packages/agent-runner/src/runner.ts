@@ -1,4 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   AGENT_EVENTS_CLOSED_REASON,
   type AgentEvent,
@@ -57,6 +60,14 @@ export interface AgentRunnerOptions {
    * runner's socket or its turn log. `HOME` is set to the user's home.
    */
   claudeUser?: { uid: number; gid: number; home: string };
+  /**
+   * The runner's own delegated cgroup v2 directory, such as
+   * `/sys/fs/cgroup/system.slice/agent-runner.service` (see `ownCgroupDir`).
+   * When set, each turn runs in a new child cgroup, and a stop kills that
+   * whole cgroup after the grace time, which also reaches tools that left
+   * Claude Code's process group. Without it, a stop kills the process group.
+   */
+  cgroupDir?: string;
   /** How long Claude Code gets to exit after SIGTERM before SIGKILL. Default 5 s. */
   killGraceMs?: number;
   /** Diagnostics. Never gets a token or message text. */
@@ -66,6 +77,8 @@ export interface AgentRunnerOptions {
 interface RunningTurn {
   start: TurnStart;
   child: ChildProcess;
+  /** The turn's own cgroup directory, when the runner has `cgroupDir`. */
+  cgroup?: string;
   /** The `result` event's outcome, once Claude Code printed it. */
   result?: TurnOutcome;
   /** Set when `turn.stop` or a closed channel ends the turn first. */
@@ -154,17 +167,19 @@ export class AgentRunner {
           turn.child.once("close", () => resolve()),
         ),
     );
-    const groups = [...this.running.values()].flatMap((turn) =>
-      turn.child.pid === undefined ? [] : [turn.child.pid],
-    );
-    for (const turn of this.running.values()) {
+    const turns = [...this.running.values()];
+    for (const turn of turns) {
       turn.ended = true;
-      this.kill(turn.child);
+      this.kill(turn);
     }
     await Promise.all(exits);
-    // The runner is exiting, so end what is left of each group now.
-    for (const group of groups) {
-      if (groupExists(group)) this.signal(group, "SIGKILL");
+    // The runner is exiting, so end what is left of each turn now.
+    for (const turn of turns) {
+      const group = turn.child.pid;
+      if (turn.cgroup) this.killCgroup(turn.cgroup);
+      else if (group !== undefined && groupExists(group)) {
+        this.signal(group, "SIGKILL");
+      }
     }
     this.log.close();
   }
@@ -219,29 +234,46 @@ export class AgentRunner {
       senderUserId: start.senderUserId,
     });
     let child: ChildProcess;
+    let cgroup: string | undefined;
     try {
-      const [command, commandArgs] = this.asClaudeUser(
+      let [command, commandArgs] = this.asClaudeUser(
         this.options.claudePath,
         args,
       );
+      if (this.options.cgroupDir) {
+        // A shell moves itself into the turn's new cgroup, then runs Claude
+        // Code, so every process the turn starts begins in that cgroup. If
+        // the move fails, nothing starts.
+        cgroup = join(this.options.cgroupDir, `turn-${randomUUID()}`);
+        mkdirSync(cgroup);
+        commandArgs = [
+          "-c",
+          'echo 0 > "$0/cgroup.procs" && exec "$@"',
+          cgroup,
+          command,
+          ...commandArgs,
+        ];
+        command = "sh";
+      }
       child = spawn(command, commandArgs, {
         cwd: this.options.cwd,
         env,
         stdio: ["pipe", "pipe", "pipe"],
-        // Its own process group, so a stop also ends the tools it started.
+        // Its own process group, so a stop's SIGTERM also reaches its tools.
         detached: true,
       });
     } catch (error) {
       this.diag(
         `turn ${start.turnId}: could not start Claude Code: ${(error as Error).message}`,
       );
+      if (cgroup) removeCgroup(cgroup);
       this.end(start.turnId, {
         status: "failed",
         reason: CANNOT_START_REASON,
       });
       return;
     }
-    const turn: RunningTurn = { start, child, ended: false };
+    const turn: RunningTurn = { start, child, cgroup, ended: false };
     this.running.set(start.turnId, turn);
 
     const lines = new LineDecoder();
@@ -261,6 +293,9 @@ export class AgentRunner {
     });
     child.on("close", (code, signal) => {
       this.running.delete(start.turnId);
+      // A tool can outlive a turn that ended by itself. Its cgroup stays
+      // until the unit stops.
+      if (cgroup) removeCgroup(cgroup);
       if (turn.ended) return;
       turn.ended = true;
       if (turn.result) {
@@ -330,24 +365,46 @@ export class AgentRunner {
     const turn = this.running.get(turnId);
     if (!turn || turn.ended) return;
     turn.ended = true;
-    this.kill(turn.child);
+    this.kill(turn);
     this.end(turnId, outcome);
   }
 
-  /** Sends SIGTERM to Claude Code's process group, then SIGKILL after the grace time. */
   /**
-   * Sends SIGTERM to Claude Code's process group, then SIGKILL to the group
-   * after the grace time if any process in it is left. The group can outlive
+   * Sends SIGTERM to Claude Code's process group, so Claude Code can stop
+   * its tools. After the grace time, it kills every process left in the
+   * turn's cgroup, or without a cgroup, in the group. The group can outlive
    * its leader: a tool that ignores SIGTERM stays after Claude Code exits.
+   * A tool in a new session is not in the group, but it is in the cgroup.
    */
-  private kill(child: ChildProcess): void {
-    const group = child.pid;
+  private kill(turn: RunningTurn): void {
+    const group = turn.child.pid;
     if (group === undefined) return;
     this.signal(group, "SIGTERM");
     const timer = setTimeout(() => {
-      if (groupExists(group)) this.signal(group, "SIGKILL");
+      if (turn.cgroup) this.killCgroup(turn.cgroup);
+      else if (groupExists(group)) this.signal(group, "SIGKILL");
     }, this.options.killGraceMs ?? 5000);
     timer.unref?.();
+  }
+
+  /** Sends SIGKILL to every process in a turn's cgroup, then removes it once it is empty. */
+  private killCgroup(cgroup: string): void {
+    try {
+      writeFileSync(join(cgroup, "cgroup.kill"), "1");
+    } catch (error) {
+      // ENOENT: the turn ended and its empty cgroup is already gone.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        this.diag(`could not kill ${cgroup}: ${(error as Error).message}`);
+      }
+      return;
+    }
+    // The processes exit soon after cgroup.kill, but not at once.
+    let tries = 0;
+    const remove = () => {
+      if (removeCgroup(cgroup) || ++tries >= 50) return;
+      setTimeout(remove, 100).unref?.();
+    };
+    remove();
   }
 
   /**
@@ -425,6 +482,29 @@ function resultReason(result: {
     : "";
   const text = result.result?.trim().slice(0, 500);
   return `Claude Code ended the turn with an error${status}${text ? `: ${text}` : "."}`;
+}
+
+/**
+ * The cgroup v2 directory of this process, such as
+ * `/sys/fs/cgroup/system.slice/agent-runner.service`. The runner can make
+ * turn cgroups in it only when systemd delegates it (`Delegate=yes`).
+ */
+export function ownCgroupDir(): string {
+  const line = readFileSync("/proc/self/cgroup", "utf8")
+    .split("\n")
+    .find((l) => l.startsWith("0::"));
+  if (!line) throw new Error("this process is not in a cgroup v2 hierarchy");
+  return join("/sys/fs/cgroup", line.slice(3));
+}
+
+/** Removes an empty turn cgroup. Returns false while a process is left in it. */
+function removeCgroup(cgroup: string): boolean {
+  try {
+    rmdirSync(cgroup);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
 }
 
 /** True while a process group has a process, even one of another user. */

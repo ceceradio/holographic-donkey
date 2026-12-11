@@ -666,6 +666,139 @@ test.skipIf(!canDropPrivileges)(
   20_000,
 );
 
+// The runner runs as this user in a transient systemd service with
+// Delegate=yes, like agent-runner.service, so it can make turn cgroups. This
+// needs passwordless sudo, systemd, and cgroup v2, as on GitHub's ubuntu runners.
+const canDelegate =
+  canDropPrivileges &&
+  existsSync("/sys/fs/cgroup/cgroup.controllers") &&
+  Bun.spawnSync(["sudo", "-n", "systemd-run", "--version"], {
+    stdout: "ignore",
+    stderr: "ignore",
+  }).exitCode === 0;
+
+/** The session ID of a process, from /proc/<pid>/stat. */
+function sessionOf(pid: number): string | undefined {
+  const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+  return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[3];
+}
+
+test.skipIf(!canDelegate)(
+  "a stop kills a tool in a new session that ignores SIGTERM, under a Claude Code that does not exit",
+  async () => {
+    const shared = join(dir, "shared");
+    mkdirSync(shared);
+    chmodSync(dir, 0o755);
+    chmodSync(shared, 0o777);
+    const fake = join(dir, "fake-claude.sh");
+    writeFileSync(
+      fake,
+      readFileSync(join(import.meta.dir, "test", "fake-claude.sh")),
+    );
+    chmodSync(fake, 0o755);
+    const socketPath = join(dir, "runner.sock");
+    const unit = `hd-runner-test-${process.pid}-${Date.now()}.service`;
+    const config = {
+      socketPath,
+      ownCgroup: true,
+      stateDir: join(dir, "state"),
+      claudePath: fake,
+      cwd: shared,
+      anthropicBaseUrl: "http://127.0.0.1:1",
+      apiKeyHelper: "/bin/false",
+      // Long, so a slow runner still checks inside the grace time (see #53).
+      killGraceMs: 3000,
+      claudeUser: { uid: 65534, gid: 65534, home: "/nonexistent" },
+      env: { PATH: "/usr/bin:/bin", FAKE_CLAUDE_DIR: shared },
+    };
+    const harness = Bun.spawn(
+      [
+        "sudo",
+        "-n",
+        "systemd-run",
+        "--wait",
+        "--pipe",
+        "--quiet",
+        "--collect",
+        "--expand-environment=no",
+        `--unit=${unit}`,
+        "-p",
+        "TimeoutStopSec=5",
+        "-p",
+        "Delegate=yes",
+        "-p",
+        `User=${process.getuid?.()}`,
+        "-p",
+        `Group=${process.getgid?.()}`,
+        "-p",
+        "AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_SETPCAP",
+        `--setenv=HOME=${dir}`,
+        "--",
+        process.execPath,
+        join(import.meta.dir, "test", "run-runner.ts"),
+        JSON.stringify(config),
+      ],
+      { stdout: "pipe", stderr: "inherit" },
+    );
+    const stdout = harness.stdout.getReader();
+    let first = "";
+    while (!first.includes("\n")) {
+      const chunk = await stdout.read();
+      if (chunk.done) throw new Error("the runner did not start");
+      first += new TextDecoder().decode(chunk.value);
+    }
+    const { pid: runnerPid } = JSON.parse(first.split("\n")[0] as string) as {
+      pid: number;
+    };
+    try {
+      const runnerCgroup = readFileSync(`/proc/${runnerPid}/cgroup`, "utf8")
+        .trim()
+        .slice(3);
+      const client = await socketClient(socketPath);
+      client.send(start("turn-escape", "escape"));
+      const escapedFile = () =>
+        readdirSync(shared).find((f) => f.startsWith("escaped-"));
+      await until(() => {
+        const f = escapedFile();
+        return f !== undefined && readFileSync(join(shared, f), "utf8") !== "";
+      });
+      const leader = Number(escapedFile()?.slice("escaped-".length));
+      const escaped = Number(
+        readFileSync(join(shared, escapedFile() as string), "utf8"),
+      );
+      // The tool left Claude Code's session and process group, but not the
+      // turn's cgroup.
+      expect(sessionOf(escaped)).not.toBe(sessionOf(leader));
+      const turnCgroup = readFileSync(`/proc/${escaped}/cgroup`, "utf8")
+        .trim()
+        .slice(3);
+      expect(turnCgroup).toStartWith(`${runnerCgroup}/turn-`);
+      expect(readFileSync(`/proc/${leader}/cgroup`, "utf8").trim()).toBe(
+        `0::${turnCgroup}`,
+      );
+
+      client.send({
+        type: "turn.stop",
+        turnId: "turn-escape",
+        outcome: { status: "cancelled" },
+      });
+      await until(() => client.ended("turn-escape") !== undefined);
+      // Both ignore SIGTERM, so both live until the grace time ends. A kill
+      // at once would end them well inside these 300 ms.
+      await Bun.sleep(300);
+      expect(procAlive(leader) && procAlive(escaped)).toBe(true);
+      await until(() => !procAlive(leader) && !procAlive(escaped), 6000);
+      await until(() => !existsSync(`/sys/fs/cgroup${turnCgroup}`), 3000);
+      client.destroy();
+    } finally {
+      // systemd sends the runner SIGTERM, and after 5 s kills what is left.
+      Bun.spawnSync(["sudo", "-n", "systemctl", "stop", unit]);
+      await harness.exited;
+    }
+  },
+  20_000,
+);
+
 test("a Claude Code that cannot start fails the turn", async () => {
   // Bun 1.4.4 reports a missing executable after spawn, through `error` and
   // `close`. It throws from spawn itself for an argument with a NUL byte.

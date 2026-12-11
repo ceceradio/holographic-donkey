@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { AgentRunner } from "./runner.ts";
+import { AgentRunner, ownCgroupDir } from "./runner.ts";
 import { AGENT_RUNNER_SOCKET, listenAgentRunner } from "./server.ts";
 
 // The husk's systemd unit starts this. Each setting has a default for the
@@ -44,6 +44,9 @@ if (env.LISTEN_FDS !== "1" || env.LISTEN_PID !== String(process.pid)) {
 
 const runner = new AgentRunner({
   claudeUser: claudeUser(),
+  // agent-runner.service has Delegate=yes, so the runner owns its cgroup
+  // and puts each turn in a child cgroup that a stop can kill.
+  cgroupDir: ownCgroupDir(),
   stateDir: env.HD_AGENT_RUNNER_STATE_DIR ?? "/var/lib/hd-runner",
   claudePath: env.HD_CLAUDE_PATH ?? "claude",
   cwd: env.HD_WORKSPACE ?? "/workspace/repo",
