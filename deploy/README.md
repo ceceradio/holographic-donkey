@@ -40,7 +40,7 @@ At the end, it prints the next steps:
 2. **Make the first admin.** This reads the password without an echo:
 
    ```sh
-   sudo incus exec --project hd hd-control -- sh -c 'read -rs p; printf %s "$p" | hd admin create <name>'
+   sudo incus exec --project hd hd-control -- bash -c 'read -rsp "Password: " p; echo; printf %s "$p" | hd admin create <name>'
    ```
 
 3. **Make a GitHub App** on GitHub, under Settings, Developer settings, GitHub Apps. Set the callback URL to `https://<web host>/api/github/callback`, turn off the webhook, and give it these repository permissions: Contents read and write, Pull requests read and write, Metadata read. Put its private key in `/etc/holographic-donkey/github-app.pem` in `hd-control` (owner `hd`, mode 600), set the `GITHUB_APP_*` lines in `/etc/holographic-donkey/server.env` there, and restart the server:

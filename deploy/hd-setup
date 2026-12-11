@@ -777,7 +777,7 @@ cmd_install() {
 Next steps (README.md explains each one):
 1. Trust $ca_file on each device that uses the web UI.
 2. Make the first admin; the password is read without an echo:
-   sudo incus exec --project hd hd-control -- sh -c 'read -rs p; printf %s "\$p" | hd admin create <name>'
+   sudo incus exec --project hd hd-control -- bash -c 'read -rsp "Password: " p; echo; printf %s "\$p" | hd admin create <name>'
 3. Make a GitHub App, put its settings in /etc/holographic-donkey/server.env in
    hd-control, and restart hd-server.
 4. Back up the credential key one time, to a place away from $backups:
