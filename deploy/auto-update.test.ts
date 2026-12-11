@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -135,7 +136,7 @@ call() { printf '%s\\n' "$*" >>"$state_dir/calls"; }
 git() { if [[ $1 == check-ref-format ]]; then printf '%s\\n' "$3"; fi; }
 in_ctl() {
   printf '%s\\n' "$*" >>"$state_dir/ctl"
-  [[ $1 != test || -n \${DUMP_MADE:-} ]]
+  [[ $1 != test || ( $2 == -f && -n \${DUMP_MADE:-} ) ]]
 }
 commit_on_branch() { [[ -z \${OFF_BRANCH:-} ]]; }
 commits_after() { printf '%s\\n' \${CANDIDATES:-$HEAD}; }
@@ -169,7 +170,7 @@ update_containers() {
 services_healthy() { [[ -z \${FAIL_HEALTH:-} ]]; }
 rollback_containers() { call "rollback $1 $2"; }
 rebuild_template() { call "rebuild $1 $2"; }
-auto_update_off() { call "off"; }
+auto_update_off() { call "off $*"; }
 `;
   const r = Bun.spawnSync(["bash", "-c", prelude + body], {
     env: {
@@ -359,12 +360,10 @@ test("a failed update rolls back, restores only its own dump, and turns auto-upd
         ...(made ? { DUMP_MADE: "1" } : {}),
       });
       expect(r.code).toBe(1);
-      // A dump with the same name from an earlier try goes first, so the
-      // rollback cannot restore it.
-      expect(read("ctl").split("\n")[0]).toBe(`rm -f ${dump}`);
       const calls = read("calls").split("\n");
       expect(calls).toContain(`rollback ${OLD} ${made ? dump : ""}`);
-      expect(calls).toContain("off");
+      // The check cannot wait for itself, so it keeps the service file.
+      expect(calls).toContain("off keep");
       expect(calls.some((c) => c.startsWith("rebuild"))).toBe(false);
       const why =
         fail === "FAIL_UPDATE"
@@ -401,14 +400,59 @@ test("a failed rollback says so, and names the dump only if this run made it", (
   expect(read("auto-update.failed")).not.toContain("dump");
 });
 
-test("a run after an update that stopped in the middle does not update again", () => {
-  // A reboot stopped the run after it wrote UPDATING.
-  const r = sh(`aset UPDATING "from aaaa to bbbb"; auto_run`);
+test("a run after an update that stopped in the middle does not update again, and names its dump", () => {
+  // A reboot stops the run in the install.
+  sh(`update_containers() { exit 9; }; auto_run`);
+  rmSync(join(dir, "calls"), { force: true });
+  const r = sh("auto_run");
   expect(r.code).toBe(1);
-  expect(read("calls")).toBe("off\n");
+  expect(read("calls")).toBe("off keep\n");
   expect(read("auto-update.failed")).toContain(
-    "The update from aaaa to bbbb stopped before it ended",
+    `An update stopped before it ended, for example because of a reboot: from ${OLD.slice(0, 12)} to ${NEW.slice(0, 12)}, with the pre-update dump ${dump} in hd-control. If that dump exists,`,
   );
+  expect(value("UPDATING")).toBeUndefined();
+});
+
+test("a new try keeps the dump of an earlier try with another name, and restores only its own dump", () => {
+  // in_ctl runs on this machine, in a backups directory in the test dir.
+  const backups = join(dir, "backups");
+  const own = join(
+    backups,
+    `pre-update-${OLD.slice(0, 12)}-${NEW.slice(0, 12)}.dump`,
+  );
+  for (const made of [true, false]) {
+    rmSync(backups, { recursive: true, force: true });
+    mkdirSync(backups);
+    rmSync(join(dir, "calls"), { force: true });
+    writeFileSync(own, "earlier try\n");
+    // The install makes its dump, as install.sh does, and then fails.
+    const install = made ? `printf 'this try\\n' >${own};` : "";
+    const r = sh(`backups=${backups}
+in_ctl() { "$@"; }
+update_containers() { call "update $1"; ${install} false; }
+auto_run`);
+    expect(r.code).toBe(1);
+    const kept = readdirSync(backups).filter((f) =>
+      /^pre-update-a{12}-b{12}-\d+\.dump$/.test(f),
+    );
+    expect(kept).toHaveLength(1);
+    expect(readFileSync(join(backups, kept[0] ?? ""), "utf8")).toBe(
+      "earlier try\n",
+    );
+    expect(r.out).toContain(
+      `Kept the dump of an earlier try as ${join(backups, kept[0] ?? "")}`,
+    );
+    expect(read("calls")).toContain(`rollback ${OLD} ${made ? own : ""}\n`);
+  }
+});
+
+test("a failed check for an earlier dump stops the update", () => {
+  const r = sh(`in_ctl() { [[ $1 != sh ]]; }; auto_run`);
+  expect(r.code).toBe(1);
+  expect(value("LAST_RESULT")).toBe(
+    `error: cannot check or rename the old dump ${dump} in hd-control`,
+  );
+  expect(read("calls")).toBe("");
   expect(value("UPDATING")).toBeUndefined();
 });
 
@@ -937,4 +981,99 @@ test("auto-update on reads the gate flags, and stops for bad values before it ch
   }
   // A flag without a value is a usage error.
   expect(on("--approvers").code).not.toBe(0);
+});
+
+test("auto-update on does nothing while another update holds the lock", () => {
+  writeFileSync(
+    join(dir, "setup-state"),
+    `set ROLE=control\nset APPROVERS=${APPROVER_ID}\n`,
+  );
+  mkdirSync(join(dir, "src/.git"), { recursive: true });
+  const r = sh(
+    `exec 8>"$state_dir/update.lock"; flock 8
+git() { if [[ $1 == check-ref-format ]]; then printf '%s\\n' "$3"; else call "git $*"; fi; }
+systemctl() { :; }; install() { :; }; main auto-update on --approvers 42`,
+    gateEnv,
+    true,
+  );
+  expect(r.code).toBe(1);
+  expect(r.out).toContain("another hd-setup command or an auto-update runs");
+  expect(read("calls")).toBe("");
+  expect(read("api")).toBe("");
+  expect(setting("APPROVERS")).toBe(String(APPROVER_ID));
+});
+
+test("auto-update off stops the timer first, and waits for a check that runs, up to a limit", () => {
+  // The real auto_update_off, with the units in the test dir. The check
+  // runs for ACTIVE polls of its state.
+  const off = (args: string, active: number) => {
+    const units = join(dir, "units");
+    rmSync(units, { recursive: true, force: true });
+    mkdirSync(units);
+    for (const f of ["hd-auto-update.timer", "hd-auto-update.service"]) {
+      writeFileSync(join(units, f), "");
+    }
+    writeFileSync(
+      join(dir, "setup-state"),
+      "set ROLE=control\nunit hd-auto-update.timer\nunit hd-auto-update.service\n",
+    );
+    for (const f of ["calls", "polls"]) rmSync(join(dir, f), { force: true });
+    const r = sh(
+      `. ${lib}
+auto_unit_dir=${units} auto_off_wait=2
+systemctl() {
+  call "systemctl $*"
+  if [[ $1 == show ]]; then
+    local n=$(( $(cat "$state_dir/polls" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" >"$state_dir/polls"
+    if ((n <= ${active})); then echo activating; else echo inactive; fi
+  fi
+}
+sleep() { call "sleep $*"; command sleep 0.1; }
+auto_update_off ${args}`,
+      {},
+      true,
+    );
+    return {
+      code: r.code,
+      out: r.out,
+      calls: read("calls").trim().split("\n"),
+      timer: existsSync(join(units, "hd-auto-update.timer")),
+      service: existsSync(join(units, "hd-auto-update.service")),
+      records: read("setup-state")
+        .split("\n")
+        .filter((l) => l.startsWith("unit ")),
+    };
+  };
+  const never = 1_000_000;
+
+  // auto_fail, inside the check: no wait, and the service file and its
+  // record stay.
+  const keep = off("keep", never);
+  expect(keep.code).toBe(0);
+  expect([keep.timer, keep.service]).toEqual([false, true]);
+  expect(keep.records).toEqual(["unit hd-auto-update.service"]);
+  expect(keep.calls.some((c) => c.startsWith("sleep"))).toBe(false);
+
+  // A check that ends after 3 polls: the timer stops before the first
+  // poll, and both units go after the check.
+  const ends = off("", 3);
+  expect(ends.code).toBe(0);
+  expect(ends.calls[0]).toBe(
+    "systemctl disable --now --quiet hd-auto-update.timer",
+  );
+  expect(ends.calls.filter((c) => c.startsWith("sleep")).length).toBe(2);
+  expect([ends.timer, ends.service]).toEqual([false, false]);
+  expect(ends.records).toEqual([]);
+  expect(ends.out).toContain("Auto-update is off.");
+
+  // A check that never ends: off stops at the limit and keeps the service.
+  const hung = off("", never);
+  expect(hung.code).toBe(1);
+  expect([hung.timer, hung.service]).toEqual([false, true]);
+  expect(hung.records).toEqual(["unit hd-auto-update.service"]);
+  expect(hung.out).toContain(
+    "When the check ends, run again: sudo deploy/hd-setup auto-update off",
+  );
+  expect(hung.out).not.toContain("Auto-update is off.");
 });

@@ -35,6 +35,10 @@
 auto_max_wait=${HD_AUTO_MAX_WAIT:-3600}
 auto_api_budget=30
 auto_units=(hd-auto-update.timer hd-auto-update.service)
+# The directory of the units. The tests use another directory.
+auto_unit_dir=/etc/systemd/system
+# The longest time in seconds that `auto-update off` waits for a check.
+auto_off_wait=600
 
 # --- Auto-update state: key=value lines in $state_dir/auto-update -----------
 
@@ -433,8 +437,8 @@ rebuild_template() {
 
 # --- Shared with hd-setup ---------------------------------------------------
 
-# Takes the lock that install, add-host, update, uninstall, and the timer
-# share. Fails if another one holds it.
+# Takes the lock that install, add-host, update, uninstall, auto-update on,
+# and the timer share. Fails if another one holds it.
 update_lock() {
   exec 9>"$state_dir/update.lock"
   flock -n 9
@@ -461,10 +465,11 @@ auto_run() {
   aset LAST_CHECK "$now"
 
   # An update that a reboot or a kill stopped in the middle can have run
-  # migrate. A new try would dump that database over the good dump.
+  # migrate. A new try would dump that database, and a rollback would
+  # restore that dump in place of the good one.
   updating=$(aget UPDATING)
   if [[ -n $updating ]]; then
-    auto_fail "The update $updating stopped before it ended, for example because of a reboot. Look at journalctl -u hd-auto-update, and check the install by hand."
+    auto_fail "An update stopped before it ended, for example because of a reboot: $updating. If that dump exists, it can be the only clean copy of the database: keep it. Look at journalctl -u hd-auto-update, and check the install by hand."
     return 1
   fi
 
@@ -554,7 +559,7 @@ auto_run() {
 
 # Updates from $1 to $2, and rolls back if the update or the services fail.
 auto_apply() {
-  local old=$1 new=$2 why='' dump made_dump=''
+  local old=$1 new=$2 why='' dump kept moved made_dump=''
   aunset WAIT_SINCE
   dump=$backups/pre-update-${old:0:12}-${new:0:12}.dump
   say "Update from ${old:0:12} to ${new:0:12}."
@@ -562,13 +567,19 @@ auto_apply() {
     auto_result "error: cannot check out ${new:0:12} in $src"
     return 1
   fi
-  # A dump with this name from an earlier try is older than the database. If
-  # it stayed, a rollback could restore it and lose the writes since then.
-  if ! in_ctl rm -f "$dump"; then
-    auto_result "error: cannot remove the old dump $dump in hd-control"
+  # A dump with this name is from an earlier try, and is older than the
+  # database. A rollback must not restore it, so it gets another name. It
+  # stays, because it can be the only clean dump if that try stopped in the
+  # middle. install.sh keeps the 5 newest dumps, with this one. The check and
+  # the rename are one call: if the call fails, the update does not start,
+  # so install.sh cannot write its dump over the old one.
+  kept=${dump%.dump}-$(date +%s).dump
+  if ! moved=$(in_ctl sh -c 'if [ -e "$1" ]; then mv -- "$1" "$2" && echo moved; fi' sh "$dump" "$kept"); then
+    auto_result "error: cannot check or rename the old dump $dump in hd-control"
     return 1
   fi
-  aset UPDATING "from ${old:0:12} to ${new:0:12}"
+  if [[ $moved == moved ]]; then say "Kept the dump of an earlier try as $kept in hd-control."; fi
+  aset UPDATING "from ${old:0:12} to ${new:0:12}, with the pre-update dump $dump in hd-control"
   if ! update_containers "$new" "$src/deploy"; then
     why="the install of ${new:0:12} failed"
   elif ! services_healthy; then
@@ -615,7 +626,7 @@ auto_rollback() {
 auto_fail() {
   printf '%s %s\n' "$(date -u '+%F %T UTC')" "$*" >"$state_dir/auto-update.failed"
   aunset UPDATING
-  auto_update_off
+  auto_update_off keep
   auto_result "failed: $* Auto-update is off."
 }
 
@@ -660,19 +671,51 @@ auto_update_on() {
   say "Auto-update is on. It follows $branch of $gh_repo, and deploys a commit only after a person with the GitHub user ID $approvers approves it in the environment $approval_env."
 }
 
+# True while hd-auto-update.service runs a check. A oneshot service is
+# "activating" until its ExecStart ends.
+auto_service_active() {
+  local active
+  active=$(systemctl show -P ActiveState hd-auto-update.service 2>/dev/null) || true
+  [[ -n $active && $active != inactive && $active != failed ]]
+}
+
+# Turns auto-update off. $1 is "keep" when auto_fail calls it from inside
+# the check, which cannot wait for itself.
+#
+# It stops the timer first, so no new check starts, and it never stops a
+# check that runs. If the service file goes away while a check runs, systemd
+# forgets that the service is oneshot: the check goes on, but its last
+# journal line is "Started" and not "Finished". So it waits until the check
+# ends, for $auto_off_wait seconds at most. With "keep", or if the check
+# still runs at the limit, the service file stays. Without the timer,
+# nothing starts it, and the next off, on, or uninstall takes care of it.
+# Returns 1 if the check still runs at the limit.
 auto_update_off() {
-  local unit
+  local mode=${1:-} unit stuck='' end=$((SECONDS + auto_off_wait))
   for unit in "${auto_units[@]}"; do
-    if [[ -f /etc/systemd/system/$unit ]]; then
-      # Only the timer stops: the service can be the caller, after a failed
-      # update, or an update that runs now.
-      if [[ $unit == *.timer ]]; then systemctl disable --now --quiet "$unit"; fi
-      rm -f "/etc/systemd/system/$unit"
+    if [[ -f $auto_unit_dir/$unit ]]; then
+      if [[ $unit == *.timer ]]; then
+        systemctl disable --now --quiet "$unit"
+      elif auto_service_active; then
+        if [[ $mode != keep ]]; then
+          say "An auto-update check runs now. Wait until it ends, for $auto_off_wait seconds at most."
+          while auto_service_active && ((SECONDS < end)); do sleep 5; done
+        fi
+        if auto_service_active; then
+          [[ $mode == keep ]] || stuck=1
+          continue
+        fi
+      fi
+      rm -f "$auto_unit_dir/$unit"
       change "removed $unit"
     fi
     unmade "unit $unit"
   done
   systemctl daemon-reload
+  if [[ -n $stuck ]]; then
+    say "The timer is off, but the check still runs after $auto_off_wait seconds, so hd-auto-update.service stays. Look at journalctl -u hd-auto-update. When the check ends, run again: sudo deploy/hd-setup auto-update off"
+    return 1
+  fi
   say "Auto-update is off."
 }
 
