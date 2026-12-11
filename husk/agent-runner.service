@@ -66,6 +66,11 @@ EnvironmentFile=/etc/holographic-donkey/agent-runner.env
 ExecStart=/usr/local/bin/hd-agent-runner
 Restart=always
 RestartSec=1
+# If the runner dies during a turn, systemd stops the unit before the
+# restart: SIGTERM to every process left, then SIGKILL after this time. A
+# hung Claude Code and its tools ignore SIGTERM, so a short time keeps them
+# and the turn cgroups for 10 s, not the default 90 s.
+TimeoutStopSec=10
 
 [Install]
 WantedBy=multi-user.target
