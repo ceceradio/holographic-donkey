@@ -17,12 +17,17 @@ import {
   FakeControlPlane,
   type Frame,
   type Job,
+  type JobResult,
   STREAM_INITIAL_WINDOW,
   type TokenRequest,
   type TokenResponse,
   type Transport,
 } from "@holographic-donkey/protocol";
-import { HostAgent, NOT_SUPPORTED_REASON } from "./agent.ts";
+import {
+  BUILD_TEMPLATE_NOT_SUPPORTED_REASON,
+  HostAgent,
+  NOT_SUPPORTED_REASON,
+} from "./agent.ts";
 import { keepConnected } from "./connection.ts";
 import { spawnProcess } from "./driver.ts";
 import { FakeDriver, FakeProcess } from "./fake-driver.ts";
@@ -251,6 +256,31 @@ test("a husk goes through spawn, exec, pause, wake, and delete", async () => {
     huskId: "husk-1",
   });
   expect(missing.ok ? undefined : missing.error.code).toBe("husk-not-found");
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a build-template job fails with a reason, once per job ID, and later jobs still run", async () => {
+  const { cp, driver, wire } = await setup();
+  const build: Job = {
+    kind: "build-template",
+    project,
+    baseCommit: "0123456789abcdef0123456789abcdef01234567",
+  };
+  const refused: JobResult = {
+    ok: false,
+    error: { code: "internal", message: BUILD_TEMPLATE_NOT_SUPPORTED_REASON },
+  };
+  expect(await cp.sendJob("chocolate", build, "job-build")).toEqual(refused);
+  // A retried job ID gets the stored result.
+  expect(await cp.sendJob("chocolate", build, "job-build")).toEqual(refused);
+  // The refusal touched no VM.
+  expect(driver.execs).toEqual([]);
+  expect(cp.stateReports).toEqual([]);
+
+  expect(await cp.sendJob("chocolate", spawn)).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-1" },
+  });
   expect(wire.invalid).toEqual([]);
 });
 

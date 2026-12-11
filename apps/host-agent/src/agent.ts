@@ -42,7 +42,7 @@ export const RELAY_SOCKET = "/run/holographic-donkey/relay.sock";
  */
 export const RUNNER_SOCKET = "/run/holographic-donkey/agent-runner.sock";
 export const BUILD_TEMPLATE_NOT_SUPPORTED_REASON =
-  "This host agent does not run build-template jobs yet. Use the build-template command.";
+  "This host agent cannot build templates yet. Run `host-agent build-template` on the host.";
 export const NOT_SUPPORTED_REASON =
   "This host agent does not serve terminal and portal channels until phase 3.";
 

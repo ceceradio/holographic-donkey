@@ -417,7 +417,7 @@ export class FakeControlPlane {
   private readonly connections = new Map<string, Transport>();
   private readonly channels = new Map<string, Channels>();
   private readonly pending = new Map<string, PendingJob>();
-  private readonly heartbeats = new Map<
+  private readonly heartbeatTimers = new Map<
     Transport,
     ReturnType<typeof setInterval>
   >();
@@ -441,8 +441,8 @@ export class FakeControlPlane {
       }
     };
     transport.onClose = () => {
-      clearInterval(this.heartbeats.get(transport));
-      this.heartbeats.delete(transport);
+      clearInterval(this.heartbeatTimers.get(transport));
+      this.heartbeatTimers.delete(transport);
       if (hostId && this.connections.get(hostId) === transport) {
         this.connections.delete(hostId);
         this.channels.get(hostId)?.dropAll();
@@ -550,7 +550,7 @@ export class FakeControlPlane {
     });
     // Like a real control plane, send a heartbeat every interval, so a host
     // agent that drops a silent connection stays connected.
-    clearInterval(this.heartbeats.get(transport));
+    clearInterval(this.heartbeatTimers.get(transport));
     if (this.options.heartbeats !== false) {
       const timer = setInterval(() => {
         if (!transport.closed) {
@@ -559,7 +559,7 @@ export class FakeControlPlane {
       }, heartbeatIntervalMs);
       // A test that leaves a connection open does not keep the process running.
       timer.unref();
-      this.heartbeats.set(transport, timer);
+      this.heartbeatTimers.set(transport, timer);
     }
     for (const pending of this.pending.values()) {
       if (pending.hostId === message.hostId) {
