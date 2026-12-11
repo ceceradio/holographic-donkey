@@ -55,6 +55,24 @@ describe("Settings › GitHub", () => {
     }
   });
 
+  test("tells the user to copy the prompt by hand if the copy fails", async () => {
+    const page = await openGithubPage(null);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: () => Promise.reject(new Error("denied")) },
+    });
+    try {
+      await step(() => button(page, "Copy prompt").click());
+      await settle();
+      expect(page.querySelector('[role="status"]')?.textContent).toBe(
+        "The copy did not work. Select the prompt and copy it by hand.",
+      );
+      expect(button(page, "Copy prompt")).toBeDefined();
+    } finally {
+      Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
   test("links to the GitHub App install page on github.com", async () => {
     const url = "https://github.com/apps/hd/installations/new";
     const page = await openGithubPage(url);
