@@ -268,6 +268,10 @@ a {
   flex-wrap: wrap;
 }
 
+.row.bottom {
+  align-items: flex-end;
+}
+
 .stack {
   display: flex;
   flex-direction: column;
@@ -643,9 +647,14 @@ tr.total td {
   margin-bottom: 12px;
 }
 
-.share summary {
+.share summary,
+.secrets summary {
   cursor: pointer;
   font-weight: 600;
+}
+
+.secrets {
+  margin-top: 8px;
 }
 
 .turn-queued {

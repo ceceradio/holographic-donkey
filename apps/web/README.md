@@ -12,7 +12,7 @@ The fake has three accounts, each with the password `periwinkle-notes-2026`:
 
 | Username | Has |
 | --- | --- |
-| `alice` | Admin, an authenticator app and a passkey, GitHub, an Anthropic credential, and the recorded thread shared with Bob |
+| `alice` | Admin, an authenticator app and a passkey, GitHub, an Anthropic credential, a project with the secret `NPM_TOKEN`, and the recorded thread shared with Bob |
 | `bob` | An authenticator app and an Anthropic credential, no GitHub |
 | `carol` | No second factor, so login goes to setup |
 

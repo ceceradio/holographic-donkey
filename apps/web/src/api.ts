@@ -101,6 +101,8 @@ export type AnthropicCredential = {
   last4: string;
   updatedAt: string;
 };
+/** A personal or project secret. The API never sends its value. */
+export type SecretInfo = { name: string; updatedAt: string };
 export type AdminUser = User & { hasSecondFactor: boolean; createdAt: string };
 export type InviteInfo = {
   id: string;
@@ -282,6 +284,12 @@ const errorTexts: Record<string, string> = {
     "Add your Anthropic credential in Account settings before you send a message.",
   "last-second-factor":
     "You cannot remove your last second factor. Add another one first.",
+  "invalid-name":
+    "A name starts with a letter or _, and has only letters, digits, and _ (128 characters or fewer).",
+  "reserved-name":
+    "That name is reserved. Do not use HOME, PATH, USER, LOGNAME, SHELL, or a name that starts with HD_, ANTHROPIC_, or CLAUDE_.",
+  "invalid-value": "A value must have 1 to 65,536 bytes and no NUL character.",
+  "too-many-secrets": "You have 100 secrets here. Delete one first.",
   "turn-ended": "This turn already ended.",
   "project-has-threads": "Delete the threads of this project first.",
   "reauth-required": "You must confirm your identity to do this.",

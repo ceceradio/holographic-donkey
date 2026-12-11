@@ -354,6 +354,56 @@ describe("reply box", () => {
   });
 });
 
+describe("share warning", () => {
+  const warning =
+    "Members can read your personal secrets and this project's secrets through the terminal.";
+  const secretsAnswer = (...names: string[]) => ({
+    status: 200,
+    body: {
+      secrets: names.map((name) => ({ name, updatedAt: "2026-12-10T00:00Z" })),
+    },
+  });
+  const note = (page: Element) =>
+    page.querySelector('[role="note"]')?.textContent?.replace(/\s+/g, " ");
+
+  test("shows when the creator has a personal secret", async () => {
+    net.answer("GET /api/me/secrets", secretsAnswer("NPM_TOKEN"));
+    net.answer("GET /api/projects/proj-1/secrets", secretsAnswer());
+    const { page } = await openThread();
+    await settle();
+    expect(note(page)).toBe(warning);
+    expect(button(page, "Share").disabled).toBe(false);
+  });
+
+  test("shows when the project has a secret", async () => {
+    net.answer("GET /api/me/secrets", secretsAnswer());
+    net.answer("GET /api/projects/proj-1/secrets", secretsAnswer("DB_URL"));
+    const { page } = await openThread();
+    await settle();
+    expect(note(page)).toBe(warning);
+  });
+
+  test("does not show without secrets", async () => {
+    net.answer("GET /api/me/secrets", secretsAnswer());
+    // A creator who does not own the project gets 404: no project secrets.
+    net.answer("GET /api/projects/proj-1/secrets", {
+      status: 404,
+      body: { error: { code: "not-found", message: "Not found." } },
+    });
+    const { page } = await openThread();
+    await settle();
+    expect(note(page)).toBeUndefined();
+    expect(button(page, "Share").disabled).toBe(false);
+  });
+
+  test("does not check secrets for a member who is not the creator", async () => {
+    const { page } = await openThread(thread({ creatorUserId: mallory.id }));
+    await settle();
+    expect(note(page)).toBeUndefined();
+    expect(net.sent("GET /api/me/secrets")).toHaveLength(0);
+  });
+});
+
 describe("cancel", () => {
   const cancelPath = (id: string) =>
     `POST /api/threads/thread-1/turns/${id}/cancel`;

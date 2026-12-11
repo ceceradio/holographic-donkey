@@ -10,6 +10,7 @@ import {
   type ApiTurn,
   api,
   type Project,
+  type SecretInfo,
   type Thread,
   type User,
 } from "../api.ts";
@@ -357,11 +358,40 @@ function ReplyBox({ threadId, busy }: { threadId: string; busy: boolean }) {
   );
 }
 
+const nothing = Promise.resolve(false);
+
+/**
+ * True if the user has a personal secret or the project has a secret. The
+ * husk gets both, so a member can read them in its terminal. A 404 on the
+ * project's secrets means the user does not own the project, so it has none
+ * for this user to warn about.
+ */
+async function creatorHasSecrets(projectId: string): Promise<boolean> {
+  const count = (path: string) =>
+    api.get<{ secrets: SecretInfo[] }>(path).then((r) => r.secrets.length);
+  const [mine, project] = await Promise.all([
+    count("/api/me/secrets"),
+    count(`/api/projects/${encodeURIComponent(projectId)}/secrets`).catch(
+      (error: unknown) => {
+        if (error instanceof ApiError && error.status === 404) return 0;
+        throw error;
+      },
+    ),
+  ]);
+  return mine + project > 0;
+}
+
 function SharePanel({ thread, me }: { thread: Thread; me: User }) {
   const [username, setUsername] = useState("");
   const action = useAction();
   const isCreator = thread.creatorUserId === me.id;
   const base = `/api/threads/${encodeURIComponent(thread.id)}/members`;
+  const secrets = useLoad(
+    () => (isCreator ? creatorHasSecrets(thread.projectId) : nothing),
+    [isCreator, thread.projectId],
+  );
+  // If the check fails, warn: a missing warning is worse than an extra one.
+  const warn = isCreator && (secrets.data === true || secrets.error !== null);
 
   const add = (event: FormEvent) => {
     event.preventDefault();
@@ -412,6 +442,12 @@ function SharePanel({ thread, me }: { thread: Thread; me: User }) {
           </li>
         ))}
       </ul>
+      {warn && (
+        <p className="notice" role="note">
+          Members can read your personal secrets and this project's secrets
+          through the terminal.
+        </p>
+      )}
       {isCreator && (
         <form className="row" onSubmit={add}>
           <input
@@ -423,7 +459,8 @@ function SharePanel({ thread, me }: { thread: Thread; me: User }) {
             value={username}
             onChange={(event) => setUsername(event.target.value)}
           />
-          <button type="submit" disabled={action.busy}>
+          {/* Wait for the secrets check, so the warning shows before a share. */}
+          <button type="submit" disabled={action.busy || secrets.loading}>
             Share
           </button>
         </form>

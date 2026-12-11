@@ -10,6 +10,7 @@ import {
 } from "../api.ts";
 import { Link, navigate, useLocation } from "../router.tsx";
 import { ErrorText, Field, formatTime, useAction, useLoad } from "../ui.tsx";
+import { SecretsEditor } from "./secrets.tsx";
 
 type Connection = {
   connection: { login: string; connectedAt: string } | null;
@@ -265,6 +266,7 @@ export function ProjectsPage() {
                 ? "the thread's creator"
                 : "the GitHub App bot"}
             </div>
+            <ProjectSecrets projectId={project.id} />
           </li>
         ))}
       </ul>
@@ -272,6 +274,33 @@ export function ProjectsPage() {
         <p className="muted">No projects yet.</p>
       )}
     </>
+  );
+}
+
+/** A project's secrets, loaded when the user opens the section. */
+function ProjectSecrets({ projectId }: { projectId: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details
+      className="secrets"
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary>Secrets</summary>
+      {open && (
+        <SecretsEditor
+          path={`/api/projects/${encodeURIComponent(projectId)}/secrets`}
+          about={
+            <>
+              Values go to <code>~/.env</code> in each husk of this project, and{" "}
+              <code>.agents/setup</code> gets them during a template build.
+              Anyone you share a thread with can read them in its terminal. A
+              change rebuilds the project's template, so the next new husk waits
+              for setup.
+            </>
+          }
+        />
+      )}
+    </details>
   );
 }
 

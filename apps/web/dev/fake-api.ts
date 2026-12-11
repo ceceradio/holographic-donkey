@@ -1,6 +1,9 @@
 import {
   type AgentEvent,
+  EnvNameSchema,
+  EnvValueSchema,
   HUSK_DELETED_REASON,
+  isReservedEnvName,
   recordedAgentEvents,
   streamJsonExamples,
 } from "@holographic-donkey/protocol";
@@ -15,7 +18,8 @@ import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
 // verified.
 //
 // Seed accounts, all with the password FAKE_PASSWORD:
-// - alice: admin, TOTP and a passkey, GitHub and an Anthropic credential.
+// - alice: admin, TOTP and a passkey, GitHub and an Anthropic credential,
+//   and a project with the secret NPM_TOKEN.
 // - bob: TOTP and an Anthropic credential, no GitHub.
 // - carol: no second factor, so login goes to stage `enroll`.
 // Every 6-digit TOTP code except 000000 is valid, one time per 30 seconds.
@@ -104,6 +108,8 @@ type FakeProject = {
   ownerUserId: string;
   createdAt: string;
 };
+/** The fake keeps the value, as the server keeps it sealed, but never sends it. */
+type FakeSecret = { value: string; updatedAt: string };
 type FakeInvite = {
   id: string;
   token: string;
@@ -138,6 +144,8 @@ type Route = {
 };
 
 const DAY = 24 * 60 * 60 * 1000;
+/** The most secrets in one scope (#80 D7). */
+const MAX_SECRETS = 100;
 const REAUTH_MS = 10 * 60 * 1000;
 const COMMON_PASSWORDS = new Set([
   "password1234",
@@ -233,6 +241,7 @@ export function createFakeApi({
     { kind: "api-key" | "subscription"; last4: string; updatedAt: string }
   >();
   const projects = new Map<string, FakeProject>();
+  const secrets = new Map<string, Map<string, FakeSecret>>();
   const threads = new Map<string, FakeThread>();
   const turns = new Map<string, FakeTurn>();
   const failures = new Map<string, { count: number; until: number }>();
@@ -302,6 +311,12 @@ export function createFakeApi({
     ownerUserId: "user-alice",
     createdAt: created,
   });
+  secrets.set(
+    "project:proj-1",
+    new Map([
+      ["NPM_TOKEN", { value: "npm-token-not-real", updatedAt: created }],
+    ]),
+  );
   const recordedUsage = (usage: Record<string, unknown>): Usage => {
     const count = (key: string) =>
       typeof usage[key] === "number" ? usage[key] : 0;
@@ -680,6 +695,44 @@ export function createFakeApi({
     return thread?.memberIds.includes(c.me().user.id) ? thread : null;
   };
   const notFound = () => fail(404, "not-found", "Not found.");
+
+  /** The secrets of one scope, by `user:<id>` or `project:<id>`. */
+  const scopeSecrets = (scope: string) => {
+    const found = secrets.get(scope) ?? new Map<string, FakeSecret>();
+    secrets.set(scope, found);
+    return found;
+  };
+  const secretView = (name: string, secret: FakeSecret) => ({
+    name,
+    updatedAt: secret.updatedAt,
+  });
+  const listSecrets = (scope: string) =>
+    json(200, {
+      secrets: [...scopeSecrets(scope)]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([name, secret]) => secretView(name, secret)),
+    });
+  /** Adds or replaces a secret. Like the server, it never returns the value. */
+  const putSecret = (c: Ctx, scope: string, name = "") => {
+    if (!EnvNameSchema.safeParse(name).success) {
+      return fail(400, "invalid-name", "The name is not valid.");
+    }
+    if (isReservedEnvName(name)) {
+      return fail(400, "reserved-name", "The name is reserved.");
+    }
+    if (!EnvValueSchema.safeParse(c.body.value).success) {
+      return fail(400, "invalid-value", "The value is not valid.");
+    }
+    const all = scopeSecrets(scope);
+    if (!all.has(name) && all.size >= MAX_SECRETS) {
+      return fail(409, "too-many-secrets", "Too many secrets.");
+    }
+    const secret = { value: String(c.body.value), updatedAt: iso() };
+    all.set(name, secret);
+    return json(200, { secret: secretView(name, secret) });
+  };
+  const deleteSecret = (scope: string, name = "") =>
+    scopeSecrets(scope).delete(name) ? json(204, null) : notFound();
 
   route("GET", "/api/auth/csrf", "none", () => {
     const csrfToken = randomToken();
@@ -1100,6 +1153,23 @@ export function createFakeApi({
     },
     { reauth: true },
   );
+  route("GET", "/api/me/secrets", active, (c) =>
+    listSecrets(`user:${c.me().user.id}`),
+  );
+  route(
+    "PUT",
+    "/api/me/secrets/:name",
+    active,
+    (c) => putSecret(c, `user:${c.me().user.id}`, c.params[0]),
+    { reauth: true },
+  );
+  route(
+    "DELETE",
+    "/api/me/secrets/:name",
+    active,
+    (c) => deleteSecret(`user:${c.me().user.id}`, c.params[0]),
+    { reauth: true },
+  );
   route("GET", "/api/me/usage", active, (c) => {
     const me = c.me().user.id;
     const total = noUsage();
@@ -1324,8 +1394,35 @@ export function createFakeApi({
       return fail(409, "project-has-threads", "Project has threads.");
     }
     projects.delete(project.id);
+    secrets.delete(`project:${project.id}`);
     return json(204, null);
   });
+  route("GET", "/api/projects/:id/secrets", active, (c) => {
+    const project = ownProject(c);
+    return project ? listSecrets(`project:${project.id}`) : notFound();
+  });
+  route(
+    "PUT",
+    "/api/projects/:id/secrets/:name",
+    active,
+    (c) => {
+      const project = ownProject(c);
+      if (!project) return notFound();
+      return putSecret(c, `project:${project.id}`, c.params[1]);
+    },
+    { reauth: true },
+  );
+  route(
+    "DELETE",
+    "/api/projects/:id/secrets/:name",
+    active,
+    (c) => {
+      const project = ownProject(c);
+      if (!project) return notFound();
+      return deleteSecret(`project:${project.id}`, c.params[1]);
+    },
+    { reauth: true },
+  );
 
   // Threads.
 
