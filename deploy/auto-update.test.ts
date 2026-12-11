@@ -446,6 +446,16 @@ auto_run`);
   }
 });
 
+test("a failed check for an earlier dump stops the update", () => {
+  const r = sh(`in_ctl() { [[ $1 != sh ]]; }; auto_run`);
+  expect(r.code).toBe(1);
+  expect(value("LAST_RESULT")).toBe(
+    `error: cannot check or rename the old dump ${dump} in hd-control`,
+  );
+  expect(read("calls")).toBe("");
+  expect(value("UPDATING")).toBeUndefined();
+});
+
 test("a run refuses data from GitHub or hd-control that is not in the expected form", () => {
   const pwned = join(dir, "pwned");
   const bad: [Record<string, string>, string][] = [
@@ -991,4 +1001,79 @@ systemctl() { :; }; install() { :; }; main auto-update on --approvers 42`,
   expect(read("calls")).toBe("");
   expect(read("api")).toBe("");
   expect(setting("APPROVERS")).toBe(String(APPROVER_ID));
+});
+
+test("auto-update off stops the timer first, and waits for a check that runs, up to a limit", () => {
+  // The real auto_update_off, with the units in the test dir. The check
+  // runs for ACTIVE polls of its state.
+  const off = (args: string, active: number) => {
+    const units = join(dir, "units");
+    rmSync(units, { recursive: true, force: true });
+    mkdirSync(units);
+    for (const f of ["hd-auto-update.timer", "hd-auto-update.service"]) {
+      writeFileSync(join(units, f), "");
+    }
+    writeFileSync(
+      join(dir, "setup-state"),
+      "set ROLE=control\nunit hd-auto-update.timer\nunit hd-auto-update.service\n",
+    );
+    for (const f of ["calls", "polls"]) rmSync(join(dir, f), { force: true });
+    const r = sh(
+      `. ${lib}
+auto_unit_dir=${units} auto_off_wait=2
+systemctl() {
+  call "systemctl $*"
+  if [[ $1 == show ]]; then
+    local n=$(( $(cat "$state_dir/polls" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" >"$state_dir/polls"
+    if ((n <= ${active})); then echo activating; else echo inactive; fi
+  fi
+}
+sleep() { call "sleep $*"; command sleep 0.1; }
+auto_update_off ${args}`,
+      {},
+      true,
+    );
+    return {
+      code: r.code,
+      out: r.out,
+      calls: read("calls").trim().split("\n"),
+      timer: existsSync(join(units, "hd-auto-update.timer")),
+      service: existsSync(join(units, "hd-auto-update.service")),
+      records: read("setup-state")
+        .split("\n")
+        .filter((l) => l.startsWith("unit ")),
+    };
+  };
+  const never = 1_000_000;
+
+  // auto_fail, inside the check: no wait, and the service file and its
+  // record stay.
+  const keep = off("keep", never);
+  expect(keep.code).toBe(0);
+  expect([keep.timer, keep.service]).toEqual([false, true]);
+  expect(keep.records).toEqual(["unit hd-auto-update.service"]);
+  expect(keep.calls.some((c) => c.startsWith("sleep"))).toBe(false);
+
+  // A check that ends after 3 polls: the timer stops before the first
+  // poll, and both units go after the check.
+  const ends = off("", 3);
+  expect(ends.code).toBe(0);
+  expect(ends.calls[0]).toBe(
+    "systemctl disable --now --quiet hd-auto-update.timer",
+  );
+  expect(ends.calls.filter((c) => c.startsWith("sleep")).length).toBe(2);
+  expect([ends.timer, ends.service]).toEqual([false, false]);
+  expect(ends.records).toEqual([]);
+  expect(ends.out).toContain("Auto-update is off.");
+
+  // A check that never ends: off stops at the limit and keeps the service.
+  const hung = off("", never);
+  expect(hung.code).toBe(1);
+  expect([hung.timer, hung.service]).toEqual([false, true]);
+  expect(hung.records).toEqual(["unit hd-auto-update.service"]);
+  expect(hung.out).toContain(
+    "When the check ends, run again: sudo deploy/hd-setup auto-update off",
+  );
+  expect(hung.out).not.toContain("Auto-update is off.");
 });

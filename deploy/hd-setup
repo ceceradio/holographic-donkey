@@ -768,8 +768,8 @@ repo_settings() {
   src=$state_dir/src
 }
 
-# The lock that install, add-host, update, uninstall, and the auto-update
-# timer share, so no two of them change the install at the same time.
+# The lock that install, add-host, update, uninstall, auto-update on, and
+# the auto-update timer share, so no two of them change the install at the same time.
 take_lock() {
   update_lock || die "another hd-setup command or an auto-update runs. Try again later."
 }
@@ -888,10 +888,10 @@ cmd_auto_update() {
   [[ -n $(setting ROLE) ]] || die "nothing is installed. Run install first."
   repo_settings
   gate_settings
-  case "$1" in
   # on fetches into $src, which a check of the timer uses too. off takes no
   # lock, because auto_fail calls it while the check holds the lock. It
   # waits for a check that runs.
+  case "$1" in
   on)
     take_lock
     auto_update_on
