@@ -1,0 +1,8 @@
+# On the control plane's machine: runs backup.sh, installed as /usr/local/sbin/hd-backup.
+[Unit]
+Description=Holographic Donkey database backup
+After=incus.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hd-backup

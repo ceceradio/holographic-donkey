@@ -1,0 +1,23 @@
+# Keeps husks away from the machine itself. hd-setup replaces
+# @HD_HUSK_GATEWAY@ and installs this as /etc/hd-husk-input.nft;
+# hd-husk-input.service loads it.
+#
+# The input hook sees only traffic to an address of this machine. From
+# hdhusk0 it lets through DHCP and DNS to the bridge's own gateway, and drops
+# the rest, for IPv4 and IPv6. The network ACL cannot do this: it allows
+# public IPv4, which includes a public address of this machine, and Incus
+# lets DNS reach every address of the machine before the ACL runs, so a husk
+# could ask the DNS server of another bridge for its instances' names.
+# Forwarded traffic, such as to the husk listener and the internet, does not
+# use this hook. A drop in this table is final, also when the incus table
+# accepts the packet. The first two lines make the file safe to load again.
+table inet hd_husks
+delete table inet hd_husks
+table inet hd_husks {
+  chain input {
+    type filter hook input priority -10; policy accept;
+    iifname "hdhusk0" udp dport 67 accept
+    iifname "hdhusk0" ip daddr @HD_HUSK_GATEWAY@ meta l4proto { tcp, udp } th dport 53 accept
+    iifname "hdhusk0" drop
+  }
+}

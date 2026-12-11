@@ -1,0 +1,30 @@
+# The ACL on hdctl0, the bridge of the Incus project hd (hd-control and
+# hd-host). hd-setup replaces @HD_CONTROL_IP@ with the address of hd-control,
+# @HD_LAN_SUBNET@ with the LAN subnet, @HD_HUSK_SUBNET@ with the subnet of
+# hdhusk0, and @HD_REMOTE_SOURCES@ with ",<LAN subnet>" for --remote-hosts or
+# with nothing.
+# The bridge sets security.acls.default.ingress.action=reject and
+# security.acls.default.egress.action=allow, so the containers reach the
+# internet and the Incus API, and only these connections reach them. Other
+# bridges on the machine are not in these sources, so they reach neither
+# port, also when the host firewall lets them route. Bridge ACLs do not
+# filter traffic between hd-control and hd-host, because they are on the same
+# bridge, so hd-host needs no rule here.
+name: hd-control
+description: Only Caddy on hd-control takes connections (holographic-donkey#51)
+egress: []
+ingress:
+  - action: allow
+    description: The web listener, from the LAN through the proxy device, which keeps the client's address
+    protocol: tcp
+    source: "@HD_LAN_SUBNET@"
+    destination: "@HD_CONTROL_IP@"
+    destination_port: "443"
+    state: enabled
+  - action: allow
+    description: The husk listener, from husks, and from host agents on the LAN with --remote-hosts
+    protocol: tcp
+    source: "@HD_HUSK_SUBNET@@HD_REMOTE_SOURCES@"
+    destination: "@HD_CONTROL_IP@"
+    destination_port: "8443"
+    state: enabled

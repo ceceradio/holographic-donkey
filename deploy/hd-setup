@@ -1,0 +1,1033 @@
+#!/usr/bin/env bash
+# Sets up Holographic Donkey on one machine with Incus. Run it as root on
+# Ubuntu 24.04 or Debian 12, from a clone of the repo. README.md explains each
+# step.
+#
+#   hd-setup install    the control plane and a host agent on this machine
+#   hd-setup add-host   only a host agent, for an existing control plane
+#   hd-setup update     move to a newer commit on main and migrate
+#   hd-setup status     show what runs
+#   hd-setup uninstall  remove what install or add-host made
+#
+# It is safe to run again. Each step checks the current state first and
+# changes only what is not correct. It records each Incus object and host
+# file that it makes in /var/lib/holographic-donkey/setup-state, never
+# changes an object that is not in that file, and uninstall removes only
+# what is in it.
+set -euo pipefail
+
+deploy=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=lib.sh
+. "$deploy/lib.sh"
+state_dir=/var/lib/holographic-donkey
+state=$state_dir/setup-state
+backups=/var/backups/holographic-donkey
+key_keep=/var/backups/holographic-donkey-key
+image=images:ubuntu/24.04
+control_internal_name=hd-control.internal
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: hd-setup <command> [options]
+
+Commands:
+  install    The control plane (container hd-control) and a host agent
+             (container hd-host) on this machine.
+  add-host   Only a host agent on this machine, for a control plane on
+             another machine. Give the host token on stdin or at the prompt.
+  update     Move to a newer commit on main, migrate, and restart.
+  status     Show the containers, projects, services, and connection.
+  uninstall  Remove what install or add-host made. Keeps a final database
+             dump and the credential key unless you give --purge.
+
+Options:
+  --yes                  Use the defaults and do not ask.
+  --commit <commit>      A commit on main for install, add-host, or update.
+                         Default: origin/main.
+  --web-host <name>      install: the web UI's host name.
+                         Default: hd-<this host's name>.local.
+  --lan-address <ip>     This machine's LAN address. Default: the address of
+                         the default route.
+  --lan-subnet <cidr>    The LAN that may reach the web UI (and port 8443 with
+                         --remote-hosts). Default: the subnet of the LAN address.
+  --net <a.b>            The first two parts of the two /24 networks, a.b.0.0/24
+                         and a.b.1.0/24. Default: 10.77.
+  --husk-cpu <n>, --husk-memory <size>, --husk-instances <n>, --husk-disk <size>
+                         The limits of the project husks. Default: from the
+                         free CPU and memory of this machine.
+  --remote-hosts         install: let host agents on other machines connect,
+                         on port 8443 of the LAN address.
+  --control-address <ip> add-host: the LAN address of the control plane.
+  --ca-file <file>       add-host: the control plane's Caddy root certificate.
+  --host-id <id>         The host's ID. Default: this host's name.
+  --purge                uninstall: also delete the database dumps and the key.
+EOF
+  exit 2
+}
+
+# --- Output and state ----------------------------------------------------
+
+changes=0
+say() { printf '%s\n' "$*"; }
+step() { printf '\n== %s\n' "$*"; }
+change() {
+  changes=$((changes + 1))
+  printf '  + %s\n' "$*"
+}
+die() {
+  printf 'hd-setup: %s\n' "$*" >&2
+  exit 1
+}
+
+# Records an object that hd-setup made, one line each, in the order made.
+made() { grep -qxF -- "$*" "$state" 2>/dev/null || printf '%s\n' "$*" >>"$state"; }
+ours() { grep -qxF -- "$*" "$state" 2>/dev/null; }
+# Removes a record of an object that hd-setup removed.
+unmade() {
+  local rest
+  rest=$(grep -vxF -- "$*" "$state" || true)
+  printf '%s\n' "$rest" | sed '/^$/d' >"$state"
+}
+setting() {
+  if [[ -f $state ]]; then sed -n "s/^set $1=//p" "$state" | tail -n 1; fi
+}
+save_setting() {
+  if [[ $(setting "$1") != "$2" ]]; then
+    sed -i "/^set $1=/d" "$state"
+    printf 'set %s=%s\n' "$1" "$2" >>"$state"
+  fi
+}
+
+# Asks for a value. A flag or an earlier run gives it without a question.
+ask() {
+  local var=$1 question=$2 default=$3 answer
+  if [[ -n ${!var:-} ]]; then return; fi
+  if [[ $assume_yes == 1 || ! -t 0 ]]; then
+    printf -v "$var" '%s' "$default"
+    return
+  fi
+  read -rp "$question [$default]: " answer </dev/tty
+  printf -v "$var" '%s' "${answer:-$default}"
+}
+
+# --- Incus helpers -------------------------------------------------------
+
+exists() { incus "$@" >/dev/null 2>&1; }
+
+# Fails unless the object is missing or hd-setup made it.
+claim() {
+  local kind=$1 name=$2
+  shift 2
+  if exists "$@" && ! ours "$kind $name"; then
+    die "$kind $name exists, and hd-setup did not make it. Remove it or use other names (--net)."
+  fi
+}
+
+# Sets each key=value that differs. Words: [--project p] <noun...> <name...> --
+converge() {
+  local -a target=()
+  while [[ $1 != -- ]]; do
+    target+=("$1")
+    shift
+  done
+  shift
+  local -a head=("${target[@]:0:${#target[@]}-1}") kv
+  local name=${target[-1]} key value
+  for kv in "$@"; do
+    key=${kv%%=*}
+    value=${kv#*=}
+    if [[ $(incus "${head[@]}" get "$name" "$key" 2>/dev/null) != "$value" ]]; then
+      incus "${head[@]}" set "$name" "$key=$value"
+      change "${target[*]}: $key=$value"
+    fi
+  done
+}
+
+# Adds a device to a profile or an instance if it is missing, then sets its keys.
+ensure_device() {
+  local project=$1 noun=$2 name=$3 device=$4 type=$5
+  shift 5
+  if ! exists --project "$project" "$noun" device get "$name" "$device" type; then
+    incus --project "$project" "$noun" device add "$name" "$device" "$type" "$@"
+    change "$noun $name ($project): device $device"
+  fi
+  local kv key value
+  for kv in "$@"; do
+    key=${kv%%=*}
+    value=${kv#*=}
+    if [[ $(incus --project "$project" "$noun" device get "$name" "$device" "$key") != "$value" ]]; then
+      incus --project "$project" "$noun" device set "$name" "$device" "$key=$value"
+      change "$noun $name ($project): $device.$key=$value"
+    fi
+  done
+}
+
+in_ctl() { incus exec --project hd hd-control -- "$@"; }
+in_host() { incus exec --project hd hd-host -- "$@"; }
+
+wait_for() {
+  local tries=$1
+  shift
+  for _ in $(seq "$tries"); do
+    "$@" >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# Installs a host file if its content differs.
+put_file() {
+  local src=$1 dst=$2 mode=$3
+  if ! cmp -s "$src" "$dst"; then
+    install -m "$mode" "$src" "$dst"
+    change "file $dst"
+  fi
+  made "file $dst"
+}
+
+put_unit() {
+  local unit=$1 src=$2
+  if ! cmp -s "$src" "/etc/systemd/system/$unit"; then
+    install -m 0644 "$src" "/etc/systemd/system/$unit"
+    systemctl daemon-reload
+    change "unit $unit"
+  fi
+  made "unit $unit"
+  if ! systemctl is-enabled --quiet "$unit" || ! systemctl is-active --quiet "$unit"; then
+    systemctl enable --now --quiet "$unit"
+    change "started $unit"
+  fi
+}
+
+# --- Steps ---------------------------------------------------------------
+
+preflight() {
+  [[ $(id -u) == 0 ]] || die "run hd-setup as root."
+  # shellcheck source=/dev/null
+  . /etc/os-release
+  case "$ID $VERSION_ID" in
+  "ubuntu 24.04" | "debian 12") ;;
+  *) say "Warning: hd-setup is tested on Ubuntu 24.04 and Debian 12, not $PRETTY_NAME." ;;
+  esac
+  install -d -m 0700 "$state_dir"
+  touch "$state"
+  chmod 0600 "$state"
+  local role
+  role=$(setting ROLE)
+  if [[ -n $role && $role != "$1" ]]; then
+    die "this machine has the role $role. Run uninstall first to change it."
+  fi
+  save_setting ROLE "$1"
+}
+
+ensure_incus() {
+  step "Incus"
+  local tool
+  for tool in jq curl nftables:nft; do
+    if ! command -v "${tool#*:}" >/dev/null; then
+      apt-get install -yq "${tool%%:*}"
+      made "package ${tool%%:*}"
+      change "installed ${tool%%:*}"
+    fi
+  done
+  if ! command -v incus >/dev/null; then
+    add_zabbly_repo
+    made "package incus"
+    apt-get install -yq incus
+    change "installed Incus"
+  fi
+  wait_for 30 incus info || die "the Incus daemon does not answer."
+  say "Incus $(incus version | sed -n 's/^Server version: //p')"
+
+  pool=$(setting POOL)
+  if [[ -z $pool ]]; then
+    pool=$(incus profile device get default root pool 2>/dev/null || true)
+    pool=${pool:-$(incus storage list -f csv -c n | head -n 1)}
+  fi
+  if [[ -z $pool ]]; then
+    pool=hd
+    made "pool $pool"
+    incus storage create "$pool" dir
+    change "storage pool $pool (dir)"
+  fi
+  exists storage show "$pool" || die "the storage pool $pool is missing."
+  save_setting POOL "$pool"
+  say "Storage pool: $pool"
+}
+
+ensure_api() {
+  local address
+  address=$(incus config get core.https_address)
+  if [[ -z $address ]]; then
+    address=$gateway:8443
+    made "config core.https_address"
+    incus config set core.https_address "$address"
+    change "Incus API on $address"
+  fi
+  api_port=${address##*:}
+  api_host=${address%:*}
+  api_host=${api_host#[}
+  api_host=${api_host%]}
+  case "$api_host" in
+  "" | "::" | 0.0.0.0) api_host=$gateway ;;
+  127.* | ::1) die "the Incus API listens only on $api_host. hd-host cannot reach it." ;;
+  esac
+  api_url=https://$api_host:$api_port
+  say "Incus API for hd-host: $api_url"
+}
+
+# True if UFW has the rule, in the words that `ufw show added` prints.
+ufw_has() { ufw show added 2>/dev/null | grep -qxF "ufw $*"; }
+
+# Deletes one UFW rule. Route rules use `ufw route delete`.
+ufw_delete() {
+  local rule="$*"
+  # shellcheck disable=SC2086 # the rule is words for ufw
+  if [[ $rule == "route "* ]]; then ufw route delete ${rule#route } >/dev/null; else ufw delete $rule >/dev/null; fi
+}
+
+# Adds one UFW rule. The words must be in the form that `ufw show added`
+# prints, so a second run finds the rule. A rule that was there before
+# hd-setup is not recorded, so uninstall keeps it.
+ufw_rule() {
+  local rule="$*"
+  ufw_wanted+=("ufw $rule")
+  if ufw_has "$rule"; then
+    ours "ufw $rule" || say "UFW already had: $rule"
+    return
+  fi
+  made "ufw $rule"
+  # shellcheck disable=SC2086 # the rule is words for ufw
+  ufw $rule >/dev/null
+  change "UFW: $rule"
+}
+
+# UFW denies incoming traffic by default, and often routed traffic too.
+# The bridges need DHCP and DNS to the machine's dnsmasq, and routed traffic
+# out (hdctl0 egress is open; the hd-husks ACL filters hdhusk0); hd-host needs
+# the Incus API; and LAN clients need the proxy devices, which route to
+# hd-control. Only traffic in on the LAN interface may use the proxy rules, so
+# other bridges on this machine get no path to hd-control. Husks get nothing
+# on the machine beyond DHCP and DNS, the same as husk-input.nft lets through.
+ensure_ufw() {
+  if ! command -v ufw >/dev/null || ! ufw status | grep -qx 'Status: active'; then return; fi
+  step "UFW"
+  ufw_wanted=()
+  local bridge gw
+  for bridge in hdctl0 hdhusk0; do
+    gw=$net.0.1
+    [[ $bridge == hdhusk0 ]] && gw=$net.1.1
+    ufw_rule allow in on "$bridge" to any port 67 proto udp
+    ufw_rule allow in on "$bridge" to "$gw" port 53 proto udp
+    ufw_rule allow in on "$bridge" to "$gw" port 53 proto tcp
+    ufw_rule route allow in on "$bridge"
+  done
+  ufw_rule allow in on hdctl0 to "$api_host" port "$api_port" proto tcp
+  if [[ $role == control ]]; then
+    ufw_rule route allow in on "$lan_if" out on hdctl0 to "$control_ip" port 443 proto tcp
+    if [[ $remote_hosts == 1 ]]; then
+      ufw_rule route allow in on "$lan_if" out on hdctl0 to "$control_ip" port 8443 proto tcp
+    fi
+  fi
+  # Remove a rule that an earlier run or version recorded but this run does
+  # not want, such as the proxy rules without `in on` from 8af52e2.
+  local line
+  while read -r line; do
+    printf '%s\n' "${ufw_wanted[@]}" | grep -qxF -- "$line" && continue
+    if ufw_has "${line#ufw }"; then
+      ufw_delete "${line#ufw }"
+      change "UFW: removed ${line#ufw }"
+    fi
+    unmade "$line"
+  done < <(grep '^ufw ' "$state" || true)
+}
+
+ensure_acl() {
+  local name=$1 file=$2 rendered sum
+  claim acl "$name" network acl show "$name"
+  rendered=$(render "$file" HD_CONTROL_IP HD_HUSK_SUBNET HD_LAN_SUBNET HD_REMOTE_SOURCES)
+  made "acl $name"
+  if ! exists network acl show "$name"; then
+    incus network acl create "$name"
+    change "network ACL $name"
+  fi
+  sum=$(sha256sum <<<"$rendered" | cut -d' ' -f1)
+  if [[ $(setting "ACL_$name") != "$sum" ]]; then
+    incus network acl edit "$name" <<<"$rendered"
+    save_setting "ACL_$name" "$sum"
+    change "network ACL $name: rules"
+  fi
+}
+
+ensure_bridge() {
+  local name=$1 subnet=$2 egress=$3 acl=$4
+  claim network "$name" network show "$name"
+  made "network $name"
+  if ! exists network show "$name"; then
+    incus network create "$name" ipv4.address="$subnet.1/24" ipv6.address=none
+    change "network $name"
+  fi
+  converge network "$name" -- \
+    ipv4.address="$subnet.1/24" ipv4.nat=true ipv6.address=none \
+    security.acls="$acl" \
+    security.acls.default.ingress.action=reject \
+    security.acls.default.egress.action="$egress" \
+    raw.dnsmasq="host-record=$control_internal_name,$control_ip"
+}
+
+ensure_networks() {
+  step "Networks and ACLs"
+  local route
+  for subnet in "$net.0" "$net.1"; do
+    route=$(ip -4 route show "$subnet.0/24" | grep -vE 'dev (hdctl0|hdhusk0)( |$)' || true)
+    [[ -z $route ]] || die "$subnet.0/24 is in use ($route). Choose other networks with --net."
+  done
+  HD_CONTROL_IP=$control_ip
+  HD_HUSK_SUBNET=$net.1.0/24
+  HD_LAN_SUBNET=$lan_subnet
+  HD_REMOTE_SOURCES=
+  if [[ $remote_hosts == 1 ]]; then HD_REMOTE_SOURCES=,$lan_subnet; fi
+  ensure_acl hd-control "$deploy/control-acl.yaml"
+  ensure_acl hd-husks "$deploy/husks-acl.yaml"
+  ensure_bridge hdctl0 "$net.0" allow hd-control
+  ensure_bridge hdhusk0 "$net.1" reject hd-husks
+  local tmp before=$changes HD_HUSK_GATEWAY=$net.1.1
+  tmp=$(mktemp)
+  render "$deploy/husk-input.nft" HD_HUSK_GATEWAY >"$tmp"
+  put_file "$tmp" /etc/hd-husk-input.nft 0644
+  rm -f "$tmp"
+  if ((changes > before)); then systemctl restart hd-husk-input.service 2>/dev/null || true; fi
+  put_unit hd-husk-input.service "$deploy/hd-husk-input.service"
+  # After the bridges, so the API can listen on the address of hdctl0.
+  ensure_api
+}
+
+ensure_project() {
+  local name=$1 network=$2 root_size=$3
+  shift 3
+  claim project "$name" project show "$name"
+  made "project $name"
+  if ! exists project show "$name"; then
+    incus project create "$name" -c features.images=true -c features.profiles=true \
+      -c features.storage.volumes=true -c features.networks=false
+    change "project $name"
+  fi
+  converge project "$name" -- restricted=true restricted.networks.access="$network" \
+    restricted.devices.disk=managed restricted.devices.gpu=block "$@"
+  ensure_device "$name" profile default eth0 nic network="$network" name=eth0
+  ensure_device "$name" profile default root disk pool="$pool" path=/ size="$root_size"
+}
+
+ensure_projects() {
+  step "Projects"
+  local hd_limits=(limits.cpu=1 limits.memory=1GiB limits.instances=1)
+  if [[ $role == control ]]; then hd_limits=(limits.cpu=3 limits.memory=7GiB limits.instances=2); fi
+  ensure_project hd hdctl0 20GiB restricted.devices.proxy=allow "${hd_limits[@]}"
+  ensure_project husks hdhusk0 10GiB limits.cpu="$husk_cpu" limits.memory="$husk_memory" \
+    limits.instances="$husk_instances" limits.disk="$husk_disk"
+  # Bridge ACLs do not filter traffic inside one bridge, so port isolation
+  # keeps the husks of different people away from each other.
+  ensure_device husks profile default eth0 nic network=hdhusk0 name=eth0 security.port_isolation=true
+}
+
+ensure_container() {
+  local name=$1 address=$2 cpu=$3 memory=$4
+  made "instance hd/$name"
+  if ! exists --project hd info "$name"; then
+    incus init --project hd "$image" "$name" -c limits.cpu="$cpu" \
+      -c limits.memory="$memory" -c boot.autostart=true
+    change "container $name"
+  fi
+  converge --project hd config "$name" -- limits.cpu="$cpu" limits.memory="$memory" boot.autostart=true
+  if [[ $(incus --project hd config device get "$name" eth0 ipv4.address 2>/dev/null) != "$address" ]]; then
+    if ! exists --project hd config device get "$name" eth0 type; then
+      incus --project hd config device override "$name" eth0 ipv4.address="$address"
+    else
+      incus --project hd config device set "$name" eth0 ipv4.address="$address"
+    fi
+    incus --project hd restart --force "$name" 2>/dev/null || true
+    change "$name: address $address"
+  fi
+  if [[ $(incus --project hd list "$name" -f csv -c s) != RUNNING ]]; then
+    incus --project hd start "$name"
+    change "started $name"
+  fi
+  wait_for 60 incus exec --project hd "$name" -- true || die "$name does not start."
+  wait_for 60 incus exec --project hd "$name" -- getent hosts github.com ||
+    die "$name has no internet. If Docker runs on this machine, see README.md, Docker."
+}
+
+proxy_device() {
+  local name=$1 port=$2
+  if ! exists --project hd config device get hd-control "$name" type; then
+    # Only a listener on the LAN address or on all addresses conflicts.
+    if ss -ltnH "( sport = :$port )" | awk '{ print $4 }' |
+      grep -qE "^(\\*|0\\.0\\.0\\.0|\\[::\\]|${lan_address//./\\.}):$port\$"; then
+      die "a program listens on port $port of this machine. Stop it, or ask for help on the issue tracker."
+    fi
+  fi
+  ensure_device hd config hd-control "$name" proxy \
+    listen="tcp:$lan_address:$port" connect="tcp:$control_ip:$port" nat=true
+}
+
+ensure_containers() {
+  step "Containers"
+  if [[ $role == control ]]; then
+    ensure_container hd-control "$net.0.10" 2 6GiB
+    proxy_device hd-web 443
+    if [[ $remote_hosts == 1 ]]; then proxy_device hd-husk 8443; fi
+  fi
+  ensure_container hd-host "$net.0.11" 1 1GiB
+}
+
+# Runs install.sh in a container, unless it already installed a commit.
+install_app() {
+  local name=$1 role=$2
+  shift 2
+  if incus exec --project hd "$name" -- test -f /opt/holographic-donkey/installed-commit; then
+    say "$name: installed $(incus exec --project hd "$name" -- cat /opt/holographic-donkey/installed-commit)"
+    return
+  fi
+  incus exec --project hd "$name" -- mkdir -p /opt/holographic-donkey
+  incus file push --project hd -r "$deploy" "$name/opt/holographic-donkey/" >/dev/null
+  incus exec --project hd "$name" -- env "$@" /opt/holographic-donkey/deploy/install.sh "$role" "$commit"
+  change "$name: installed $commit"
+}
+
+ensure_control() {
+  step "Control plane in hd-control"
+  install_app hd-control control HD_WEB_HOST="$web_host" HD_REPO_URL="$repo_url"
+  local root=/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt
+  wait_for 30 in_ctl test -f "$root" || die "Caddy made no root certificate."
+  local tmp
+  tmp=$(mktemp)
+  incus file pull --project hd "hd-control$root" "$tmp"
+  if ! cmp -s "$tmp" "$state_dir/caddy-root.crt"; then
+    install -m 0644 "$tmp" "$state_dir/caddy-root.crt"
+    change "Caddy root certificate in $state_dir/caddy-root.crt"
+  fi
+  rm -f "$tmp"
+}
+
+ensure_host_agent() {
+  step "Host agent in hd-host"
+  install_app hd-host host HD_HOST_ID="$host_id" HD_REPO_URL="$repo_url"
+  local etc=/etc/holographic-donkey crt fingerprint
+  if ! in_host test -f "$etc/incus/client.key"; then
+    in_host runuser -u hdhost -- openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 \
+      -nodes -days 3650 -subj /CN=hd-host -keyout "$etc/incus/client.key" -out "$etc/incus/client.crt" 2>/dev/null
+    in_host chmod 0600 "$etc/incus/client.key" "$etc/incus/client.crt"
+    change "hd-host: Incus client certificate"
+  fi
+  crt=$(in_host cat "$etc/incus/client.crt")
+  fingerprint=$(openssl x509 -noout -fingerprint -sha256 <<<"$crt" | cut -d= -f2 | tr -d : | tr 'A-F' 'a-f')
+  made "trust $fingerprint"
+  if ! exists config trust show "$fingerprint"; then
+    local tmp
+    tmp=$(mktemp --suffix=.crt)
+    printf '%s\n' "$crt" >"$tmp"
+    incus config trust add-certificate "$tmp" --name hd-host --restricted --projects husks
+    rm -f "$tmp"
+    change "trusted the hd-host certificate for the project husks only"
+  fi
+
+  local config
+  config=$(
+    cat <<EOF
+default-remote: host
+remotes:
+  host:
+    addr: $api_url
+    auth_type: tls
+    project: husks
+    protocol: incus
+  images:
+    addr: https://images.linuxcontainers.org
+    protocol: simplestreams
+    public: true
+EOF
+  )
+  # The Incus client rewrites config.yml in its own format, so compare only
+  # the values that hd-setup sets.
+  local current
+  current=$(in_host cat "$etc/incus/config.yml" 2>/dev/null || true)
+  if ! grep -qx 'default-remote: host' <<<"$current" ||
+    ! grep -qx "    addr: $api_url" <<<"$current" ||
+    ! grep -qx '    project: husks' <<<"$current"; then
+    sync_host_file "$etc/incus/config.yml" 0600 hdhost "$config"
+  fi
+  sync_host_file "$etc/incus/servercerts/host.crt" 0600 hdhost "$(cat /var/lib/incus/server.crt)"
+  in_host runuser -u hdhost -- env INCUS_CONF="$etc/incus" incus list -f csv >/dev/null ||
+    die "hd-host cannot use the Incus API at $api_url."
+
+  sync_host_file "$etc/control-plane-ca.crt" 0644 root "$(cat "$ca_file")"
+
+  if ! in_host test -s "$etc/host-token"; then
+    if [[ $role == control ]]; then
+      local known
+      known=$(in_ctl runuser -u postgres -- psql -d hd -Atc "SELECT count(*) FROM hosts WHERE id = '$host_id'")
+      [[ $known == 0 ]] || die "the control plane knows the host $host_id, but hd-host has no token. Delete the row in hosts, then run install again."
+      # The token goes from one container to the other and never to the screen.
+      in_ctl hd host add "$host_id" | grep '^hdh_' | write_host_token
+    else
+      local token=${HD_HOST_TOKEN:-}
+      if [[ -z $token ]]; then
+        read -rsp "Host token from 'hd host add $host_id': " token </dev/tty
+        echo
+      fi
+      [[ $token == hdh_* ]] || die "the host token must start with hdh_."
+      printf '%s\n' "$token" | write_host_token
+    fi
+    change "hd-host: host token"
+    in_host systemctl restart hd-host-agent
+  fi
+  if ! in_host systemctl is-active --quiet hd-host-agent; then
+    in_host systemctl restart hd-host-agent
+    change "started hd-host-agent"
+  fi
+}
+
+# Writes the host token from stdin to hd-host, mode 600, owner hdhost.
+write_host_token() {
+  local file=/etc/holographic-donkey/host-token
+  in_host sh -c "umask 077; cat > $file; chown hdhost:hdhost $file"
+}
+
+# Writes a file in hd-host if its content differs.
+sync_host_file() {
+  local path=$1 mode=$2 owner=$3 content=$4
+  if [[ $(in_host cat "$path" 2>/dev/null) != "$content" ]]; then
+    printf '%s\n' "$content" | in_host sh -c \
+      "mkdir -p \$(dirname $path) && umask 077 && cat > $path && chown $owner:$owner $path && chmod $mode $path"
+    change "hd-host: $path"
+  fi
+}
+
+ensure_host_services() {
+  step "Backups and name on this machine"
+  put_file "$deploy/backup.sh" /usr/local/sbin/hd-backup 0755
+  local unit
+  for unit in hd-backup.service hd-backup.timer; do
+    if ! cmp -s "$deploy/$unit" "/etc/systemd/system/$unit"; then
+      install -m 0644 "$deploy/$unit" "/etc/systemd/system/$unit"
+      systemctl daemon-reload
+      change "unit $unit"
+    fi
+    made "unit $unit"
+  done
+  if ! systemctl is-active --quiet hd-backup.timer; then
+    systemctl enable --now --quiet hd-backup.timer
+    change "started hd-backup.timer"
+  fi
+
+  if [[ $web_host == *.local ]]; then
+    if ! command -v avahi-publish >/dev/null || ! systemctl is-active --quiet avahi-daemon; then
+      apt-get install -yq avahi-daemon avahi-utils
+      made "package avahi-utils"
+      change "installed Avahi"
+    fi
+    local tmp
+    tmp=$(mktemp)
+    printf 'HD_MDNS_NAME=%s\nHD_MDNS_ADDRESS=%s\n' "$web_host" "$lan_address" >"$tmp"
+    put_file "$tmp" /etc/default/hd-mdns 0644
+    rm -f "$tmp"
+    put_unit hd-mdns.service "$deploy/hd-mdns.service"
+  else
+    say "$web_host does not end in .local, so no mDNS alias. Add it to your DNS: $web_host -> $lan_address."
+  fi
+}
+
+# Docker sets the iptables FORWARD policy to DROP, which stops the traffic
+# of the Incus bridges. This unit lets the two bridges through DOCKER-USER;
+# the network ACLs still filter that traffic.
+ensure_docker_forward() {
+  if iptables -S DOCKER-USER >/dev/null 2>&1; then
+    step "Docker"
+    put_unit hd-docker-forward.service "$deploy/hd-docker-forward.service"
+  fi
+}
+
+ensure_template() {
+  step "Husk template"
+  if exists --project husks info husk-base; then
+    say "husk-base exists."
+    return
+  fi
+  if [[ $(incus query /1.0 | jq -r .environment.driver) != *qemu* ]]; then
+    die "this machine cannot run VMs (no QEMU driver in Incus), so husks cannot run here."
+  fi
+  in_host runuser -u hdhost -- /opt/holographic-donkey/deploy/build-husk-base.sh
+  change "built husk-base"
+}
+
+# The smallest project husks: the stopped template (2 CPU, 2 GiB, 10 GiB),
+# one default husk (2 CPU, 4 GiB, 20 GiB), and one template rebuild (2 CPU,
+# 2 GiB, 10 GiB). Incus counts stopped instances in each limit too.
+min_cpu=6 min_memory=8 min_instances=3 min_disk=40
+
+# Chooses the limits of the project husks: from flags, from an earlier run, or
+# from the free memory of this machine. It changes nothing, so it runs before
+# preflight, and it stops if the machine is too small.
+plan_limits() {
+  husk_cpu=${husk_cpu:-$(setting HUSK_CPU)}
+  husk_memory=${husk_memory:-$(setting HUSK_MEMORY)}
+  husk_instances=${husk_instances:-$(setting HUSK_INSTANCES)}
+  husk_disk=${husk_disk:-$(setting HUSK_DISK)}
+  if [[ -z $husk_cpu || -z $husk_memory || -z $husk_instances || -z $husk_disk ]]; then
+    local avail reserve real husks
+    avail=$(awk '/MemAvailable/ { print int($2 / 1048576) }' /proc/meminfo)
+    # hd-host (1 GiB) and the system; hd-control adds 6 GiB.
+    reserve=2
+    [[ $role == control ]] && reserve=8
+    real=$((avail - reserve))
+    if [[ -z $husk_memory ]] && ((real < min_memory - 2)); then
+      die "this machine is too small. It has $avail GiB of free memory and needs $((reserve + min_memory - 2)) GiB: $reserve GiB for the containers and the system, 4 GiB for one husk, and 2 GiB for a template rebuild. Nothing was changed."
+    fi
+    husks=$(((real - 2) / 4))
+    ((husks < 1)) && husks=1
+    say "Limits for the project husks, for the template, $husks husk(s) of 2 CPU and 4 GiB, and one rebuild:"
+    ask husk_cpu "CPUs for all husks" "$((2 * husks + 4))"
+    ask husk_memory "Memory for all husks, also the stopped template" "$((real + 2))GiB"
+    ask husk_instances "Instances in husks" "$((husks + 2))"
+    ask husk_disk "Disk for all husks" "$((20 * husks + 20))GiB"
+  fi
+  local memory=0 disk=0
+  [[ $husk_memory =~ ^([0-9]+)GiB$ ]] && memory=${BASH_REMATCH[1]}
+  [[ $husk_disk =~ ^([0-9]+)GiB$ ]] && disk=${BASH_REMATCH[1]}
+  [[ $husk_cpu =~ ^[0-9]+$ && $husk_instances =~ ^[0-9]+$ ]] || die "--husk-cpu and --husk-instances must be numbers."
+  if ((husk_cpu < min_cpu || memory < min_memory || husk_instances < min_instances || disk < min_disk)); then
+    die "the husk limits ($husk_cpu CPU, $husk_memory, $husk_instances instances, $husk_disk) do not fit the template, one husk, and one rebuild. Give at least $min_cpu CPU, ${min_memory}GiB, $min_instances instances, and ${min_disk}GiB. Nothing was changed."
+  fi
+  say "Limits of the project husks: $husk_cpu CPU, $husk_memory memory, $husk_instances instances, $husk_disk disk."
+}
+
+save_limits() {
+  save_setting HUSK_CPU "$husk_cpu"
+  save_setting HUSK_MEMORY "$husk_memory"
+  save_setting HUSK_INSTANCES "$husk_instances"
+  save_setting HUSK_DISK "$husk_disk"
+}
+
+common_settings() {
+  net=${net:-$(setting NET)}
+  net=${net:-10.77}
+  [[ $net =~ ^[0-9]{1,3}\.[0-9]{1,3}$ ]] || die "--net must look like 10.77."
+  save_setting NET "$net"
+  gateway=$net.0.1
+  lan_address=${lan_address:-$(setting LAN_ADDRESS)}
+  lan_address=${lan_address:-$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')}
+  [[ -n $lan_address ]] || die "give the LAN address with --lan-address."
+  save_setting LAN_ADDRESS "$lan_address"
+  # The interface that holds the LAN address, and its subnet. UFW lets only
+  # traffic in on this interface use the proxy devices, and the hd-control
+  # ACL lets only this subnet reach them.
+  lan_if=$(ip -4 -o addr show | awk -v a="$lan_address" '{ split($4, p, "/"); if (p[1] == a) { print $2; exit } }')
+  [[ -n $lan_if ]] || die "no interface has the LAN address $lan_address."
+  save_setting LAN_IF "$lan_if"
+  lan_subnet=${lan_subnet:-$(setting LAN_SUBNET)}
+  lan_subnet=${lan_subnet:-$(ip -4 route show dev "$lan_if" proto kernel scope link | awk -v a="$lan_address" '$0 ~ "src " a "( |$)" { print $1; exit }')}
+  [[ $lan_subnet =~ ^[0-9.]+/[0-9]+$ ]] || die "give the LAN subnet with --lan-subnet, such as 192.168.1.0/24."
+  save_setting LAN_SUBNET "$lan_subnet"
+  host_id=${host_id:-$(setting HOST_ID)}
+  host_id=${host_id:-$(hostname -s)}
+  [[ $host_id =~ ^[A-Za-z0-9._-]{1,128}$ ]] || die "the host ID may have only letters, digits, ., _, and -."
+  save_setting HOST_ID "$host_id"
+  repo_url=${HD_REPO_URL:-https://github.com/ceceradio/holographic-donkey.git}
+  commit=${commit:-origin/main}
+}
+
+summary() {
+  step "Done"
+  if ((changes == 0)); then say "No changes: the setup was already correct."; else say "$changes changes."; fi
+}
+
+# --- Commands ------------------------------------------------------------
+
+cmd_install() {
+  role=control
+  [[ $(id -u) == 0 ]] || die "run hd-setup as root."
+  plan_limits
+  preflight control
+  common_settings
+  save_limits
+  web_host=${web_host:-$(setting WEB_HOST)}
+  ask web_host "Host name of the web UI" "hd-$(hostname -s).local"
+  save_setting WEB_HOST "$web_host"
+  [[ $remote_hosts == 1 ]] && save_setting REMOTE_HOSTS 1
+  [[ $(setting REMOTE_HOSTS) == 1 ]] && remote_hosts=1
+  control_ip=$net.0.10
+  ca_file=$state_dir/caddy-root.crt
+
+  ensure_incus
+  ensure_networks
+  ensure_ufw
+  ensure_projects
+  ensure_docker_forward
+  ensure_containers
+  ensure_control
+  ensure_host_agent
+  ensure_host_services
+  ensure_template
+  summary
+  local first=0
+  [[ $(in_ctl runuser -u postgres -- psql -d hd -Atc "SELECT count(*) FROM users") == 0 ]] && first=1
+  if ((first)); then
+    cat <<EOF
+
+Next steps (README.md explains each one):
+1. Trust $ca_file on each device that uses the web UI.
+2. Make the first admin; the password is read without an echo:
+   sudo incus exec --project hd hd-control -- bash -c 'read -rsp "Password: " p; echo; printf %s "\$p" | hd admin create <name>'
+3. Make a GitHub App, put its settings in /etc/holographic-donkey/server.env in
+   hd-control, and restart hd-server.
+4. Back up the credential key one time, to a place away from $backups:
+   sudo incus exec --project hd hd-control -- cat /etc/holographic-donkey/credential.key
+5. Open https://$web_host.
+EOF
+  fi
+}
+
+cmd_add_host() {
+  role=host
+  [[ $(id -u) == 0 ]] || die "run hd-setup as root."
+  # Read a piped token first: later incus exec calls could read stdin.
+  if [[ -z ${HD_HOST_TOKEN:-} && ! -t 0 ]]; then
+    HD_HOST_TOKEN=$(cat)
+    exec </dev/null
+  fi
+  plan_limits
+  preflight host
+  common_settings
+  save_limits
+  control_ip=${control_address:-$(setting CONTROL_ADDRESS)}
+  ask control_ip "LAN address of the control plane" ""
+  [[ $control_ip =~ ^[0-9.]+$ ]] || die "give the control plane's LAN address with --control-address."
+  save_setting CONTROL_ADDRESS "$control_ip"
+  if [[ -n ${ca_file:-} ]]; then
+    install -m 0644 "$ca_file" "$state_dir/caddy-root.crt"
+  fi
+  ca_file=$state_dir/caddy-root.crt
+  [[ -s $ca_file ]] || die "give the control plane's Caddy root certificate with --ca-file."
+  web_host=
+
+  ensure_incus
+  ensure_networks
+  ensure_ufw
+  ensure_projects
+  ensure_docker_forward
+  ensure_containers
+  ensure_host_agent
+  ensure_template
+  summary
+}
+
+cmd_update() {
+  [[ $(id -u) == 0 ]] || die "run hd-setup as root."
+  role=$(setting ROLE)
+  [[ -n $role ]] || die "nothing is installed. Run install or add-host first."
+  commit=${commit:-origin/main}
+  local name kind old new
+  for name in hd-control hd-host; do
+    [[ $name == hd-control && $role != control ]] && continue
+    kind=host
+    [[ $name == hd-control ]] && kind=control
+    step "Update $name"
+    old=$(incus exec --project hd "$name" -- cat /opt/holographic-donkey/installed-commit)
+    incus file push --project hd -r "$deploy" "$name/opt/holographic-donkey/" >/dev/null
+    incus exec --project hd "$name" -- /opt/holographic-donkey/deploy/install.sh "$kind" "$commit"
+    new=$(incus exec --project hd "$name" -- cat /opt/holographic-donkey/installed-commit)
+  done
+  if [[ $old != "$new" ]] && ! in_host git -C /opt/holographic-donkey/app diff --quiet "$old" "$new" -- husk packages/agent-runner; then
+    step "Rebuild husk-base: husk/ or packages/agent-runner/ changed"
+    in_host runuser -u hdhost -- /opt/holographic-donkey/deploy/build-husk-base.sh
+  fi
+}
+
+cmd_status() {
+  [[ -f $state ]] || die "nothing is installed."
+  step "Settings"
+  sed -n 's/^set \([A-Z_]*\)=/\1 = /p' "$state" | grep -v '^ACL_'
+  step "Objects that hd-setup made"
+  local kind name
+  while read -r kind name; do
+    case "$kind" in
+    pool) exists storage show "$name" && say "ok  pool $name" || say "MISSING pool $name" ;;
+    acl) exists network acl show "$name" && say "ok  ACL $name" || say "MISSING ACL $name" ;;
+    network) exists network show "$name" && say "ok  network $name" || say "MISSING network $name" ;;
+    project) exists project show "$name" && say "ok  project $name" || say "MISSING project $name" ;;
+    trust) exists config trust show "$name" && say "ok  trusted certificate ${name:0:12}" || say "MISSING certificate ${name:0:12}" ;;
+    instance) exists --project "${name%%/*}" info "${name#*/}" && say "ok  container ${name#*/}" || say "MISSING container ${name#*/}" ;;
+    unit) say "$(systemctl is-active "$name")  unit $name" ;;
+    ufw) ufw_has "$name" && say "ok  UFW rule $name" || say "MISSING UFW rule $name" ;;
+    esac
+  done <"$state"
+  step "Instances"
+  incus list --project hd -f compact -c nsN4
+  incus list --project husks -f compact -c nstN
+  step "Services"
+  if exists --project hd info hd-control; then
+    say "hd-control: $(in_ctl systemctl is-active hd-server caddy postgresql redis-server | tr '\n' ' ')"
+    say "installed commit: $(in_ctl cat /opt/holographic-donkey/installed-commit)"
+    step "Hosts"
+    # The server writes last_seen_at only when a host registers, so the
+    # connection state comes from its log: the last register or disconnect.
+    local id event
+    for id in $(in_ctl runuser -u postgres -- psql -d hd -Atc "SELECT id FROM hosts"); do
+      event=$(in_ctl journalctl -u hd-server --no-pager -o cat |
+        jq -rR --arg id "$id" 'fromjson? | select(.hostId == $id and (.message == "host registered" or .message == "host disconnected")) | "\(.message) at \(.at)"' |
+        tail -n 1) || true
+      say "$id: ${event:-no connection since the server started}"
+      say "  capacity: $(in_ctl runuser -u postgres -- psql -d hd -Atc "SELECT capacity FROM hosts WHERE id = '$id'")"
+    done
+  fi
+  if exists --project hd info hd-host; then
+    say "hd-host: $(in_host systemctl is-active hd-host-agent)"
+    in_host journalctl -u hd-host-agent -n 3 --no-pager -o cat
+  fi
+}
+
+cmd_uninstall() {
+  [[ $(id -u) == 0 ]] || die "run hd-setup as root."
+  [[ -f $state ]] || die "nothing is installed."
+  if [[ $assume_yes != 1 ]]; then
+    local answer
+    read -rp "Delete the containers, the husks, and the projects hd and husks? Type yes: " answer </dev/tty
+    [[ $answer == yes ]] || die "stopped."
+  fi
+  if exists --project hd info hd-control && [[ $purge != 1 ]]; then
+    step "Keep the data"
+    install -d -m 0700 "$backups" "$key_keep"
+    local file
+    file=$backups/final-$(date -u +%Y%m%dT%H%M%SZ).dump
+    (
+      umask 077
+      in_ctl runuser -u postgres -- pg_dump --format=custom hd >"$file"
+      in_ctl cat /etc/holographic-donkey/credential.key >"$key_keep/credential.key"
+    )
+    say "Kept $file and $key_keep/credential.key"
+  fi
+  step "Remove"
+  # hd-setup records an object before it makes it, so an object in the state
+  # file may not exist after a kill. Skip it.
+  local kind name item packages=()
+  while read -r kind name; do
+    case "$kind" in
+    unit)
+      if [[ -f /etc/systemd/system/$name ]]; then
+        systemctl disable --now --quiet "$name" 2>/dev/null || true
+        rm -f "/etc/systemd/system/$name"
+        say "  - unit $name"
+      fi
+      ;;
+    file)
+      if [[ -e $name ]]; then rm -f "$name" && say "  - file $name"; fi
+      ;;
+    instance)
+      if exists --project "${name%%/*}" info "${name#*/}"; then
+        incus delete --project "${name%%/*}" --force "${name#*/}"
+        say "  - container ${name#*/}"
+      fi
+      ;;
+    trust)
+      if exists config trust show "$name"; then
+        incus config trust remove "$name"
+        say "  - trusted certificate ${name:0:12}"
+      fi
+      ;;
+    project)
+      if exists project show "$name"; then
+        for item in $(incus list --project "$name" -f csv -c n); do
+          incus delete --project "$name" --force "$item"
+        done
+        for item in $(incus image list --project "$name" -f csv -c F); do
+          incus image delete --project "$name" "$item"
+        done
+        incus project delete "$name" >/dev/null
+        say "  - project $name, with its instances and images"
+      fi
+      ;;
+    network)
+      if exists network show "$name"; then
+        incus network delete "$name" >/dev/null
+        say "  - network $name"
+      fi
+      ;;
+    acl)
+      if exists network acl show "$name"; then
+        incus network acl delete "$name" >/dev/null
+        say "  - network ACL $name"
+      fi
+      ;;
+    ufw)
+      if ufw_has "$name"; then
+        ufw_delete "$name"
+        say "  - UFW rule: $name"
+      fi
+      ;;
+    config)
+      if [[ -n $(incus config get "$name") ]]; then
+        incus config unset "$name"
+        say "  - Incus setting $name"
+      fi
+      ;;
+    pool)
+      if exists storage show "$name"; then
+        if incus storage delete "$name" >/dev/null 2>&1; then
+          say "  - storage pool $name"
+        else
+          say "  Kept the storage pool $name: it is not empty."
+        fi
+      fi
+      ;;
+    package) packages+=("$name") ;;
+    esac
+  done < <(grep -v '^set ' "$state" | tac)
+  systemctl daemon-reload
+  rm -rf "$state_dir"
+  if [[ $purge == 1 ]]; then
+    rm -rf "$backups" "$key_keep"
+    say "  - $backups and $key_keep"
+  fi
+  if ((${#packages[@]})); then
+    say "These packages stay installed: ${packages[*]}. Remove them with apt purge if nothing else uses them."
+  fi
+}
+
+# --- Main ----------------------------------------------------------------
+
+command=${1:-}
+[[ -n $command ]] || usage
+shift
+assume_yes=0 remote_hosts=0 purge=0
+commit='' web_host='' lan_address='' lan_subnet='' net='' host_id='' control_address='' ca_file=''
+husk_cpu='' husk_memory='' husk_instances='' husk_disk=''
+while (($#)); do
+  case "$1" in
+  --yes) assume_yes=1 ;;
+  --remote-hosts) remote_hosts=1 ;;
+  --purge) purge=1 ;;
+  --commit) commit=${2:?} && shift ;;
+  --web-host) web_host=${2:?} && shift ;;
+  --lan-address) lan_address=${2:?} && shift ;;
+  --lan-subnet) lan_subnet=${2:?} && shift ;;
+  --net) net=${2:?} && shift ;;
+  --host-id) host_id=${2:?} && shift ;;
+  --control-address) control_address=${2:?} && shift ;;
+  --ca-file) ca_file=${2:?} && shift ;;
+  --husk-cpu) husk_cpu=${2:?} && shift ;;
+  --husk-memory) husk_memory=${2:?} && shift ;;
+  --husk-instances) husk_instances=${2:?} && shift ;;
+  --husk-disk) husk_disk=${2:?} && shift ;;
+  *) usage ;;
+  esac
+  shift
+done
+
+case "$command" in
+install) cmd_install ;;
+add-host) cmd_add_host ;;
+update) cmd_update ;;
+status) cmd_status ;;
+uninstall) cmd_uninstall ;;
+*) usage ;;
+esac

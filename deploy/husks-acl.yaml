@@ -1,0 +1,23 @@
+# The ACL on hdhusk0, the bridge of the Incus project husks. hd-setup replaces
+# @HD_CONTROL_IP@ with the address of the husk listener: hd-control on this
+# machine, or the control plane's LAN address for a machine from add-host.
+# Incus runs every reject and drop rule before any allow rule, so this ACL has
+# only allow rules, and the bridge rejects all other traffic (the default
+# action). Incus always lets DHCP and DNS to the bridge address through.
+# Husks reach the husk listener and public IPv4 addresses. They
+# do not reach the web listener, the host, the LAN, or other bridges, because
+# all of those are on private addresses that no rule allows.
+name: hd-husks
+description: Husks reach only the husk listener on hd-control, DNS, and the internet (holographic-donkey#51)
+egress:
+  - action: allow
+    description: The husk listener (Caddy, TLS)
+    protocol: tcp
+    destination: "@HD_CONTROL_IP@"
+    destination_port: "8443"
+    state: enabled
+  - action: allow
+    description: Public IPv4. This is every IPv4 address except 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.0.0/24, 192.168/16, 198.18/15, and 224/3.
+    destination: 1.0.0.0/8,2.0.0.0/7,4.0.0.0/6,8.0.0.0/7,11.0.0.0/8,12.0.0.0/6,16.0.0.0/4,32.0.0.0/3,64.0.0.0/3,96.0.0.0/6,100.0.0.0/10,100.128.0.0/9,101.0.0.0/8,102.0.0.0/7,104.0.0.0/5,112.0.0.0/5,120.0.0.0/6,124.0.0.0/7,126.0.0.0/8,128.0.0.0/3,160.0.0.0/5,168.0.0.0/8,169.0.0.0/9,169.128.0.0/10,169.192.0.0/11,169.224.0.0/12,169.240.0.0/13,169.248.0.0/14,169.252.0.0/15,169.255.0.0/16,170.0.0.0/7,172.0.0.0/12,172.32.0.0/11,172.64.0.0/10,172.128.0.0/9,173.0.0.0/8,174.0.0.0/7,176.0.0.0/4,192.0.1.0/24,192.0.2.0/23,192.0.4.0/22,192.0.8.0/21,192.0.16.0/20,192.0.32.0/19,192.0.64.0/18,192.0.128.0/17,192.1.0.0/16,192.2.0.0/15,192.4.0.0/14,192.8.0.0/13,192.16.0.0/12,192.32.0.0/11,192.64.0.0/10,192.128.0.0/11,192.160.0.0/13,192.169.0.0/16,192.170.0.0/15,192.172.0.0/14,192.176.0.0/12,192.192.0.0/10,193.0.0.0/8,194.0.0.0/7,196.0.0.0/7,198.0.0.0/12,198.16.0.0/15,198.20.0.0/14,198.24.0.0/13,198.32.0.0/11,198.64.0.0/10,198.128.0.0/9,199.0.0.0/8,200.0.0.0/5,208.0.0.0/4
+    state: enabled
+ingress: []

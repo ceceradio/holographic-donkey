@@ -1,0 +1,21 @@
+# Caddy in hd-control. install.sh replaces @HD_WEB_HOST@.
+{
+	# Only TCP reaches this container, so no HTTP/3.
+	servers {
+		protocols h1 h2
+	}
+}
+
+# The web listener, for browsers on the LAN.
+@HD_WEB_HOST@ {
+	tls internal
+	reverse_proxy 127.0.0.1:3000
+}
+
+# The husk listener, for host agents and husks. The dnsmasq of their bridge
+# maps hd-control.internal to this container, so clients send the name in
+# TLS and get this certificate.
+hd-control.internal:8443 {
+	tls internal
+	reverse_proxy 127.0.0.1:3001
+}
