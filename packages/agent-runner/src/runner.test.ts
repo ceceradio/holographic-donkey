@@ -20,8 +20,10 @@ import {
   type AgentEvent,
   AgentEventSchema,
   type AgentRunnerInput,
+  EnvNameSchema,
   encodeLine,
   formatEnvFile,
+  isReservedEnvName,
   LineDecoder,
   RUNNER_RESTARTED_REASON,
   type TurnEnded,
@@ -222,7 +224,7 @@ test("each turn loads envFile into Claude Code's environment, and the file canno
     },
   });
   const conn = connectTo(runner);
-  const first = "test-secret-not-real 'a' \"b\" $HOME `id`\nline 2\\";
+  const first = "test-secret-not-real é ✓ 'a' \"b\" $HOME `id`\nline 2\\";
   const fromFile = "test-file-value-not-real";
   writeFileSync(
     envFile,
@@ -325,6 +327,93 @@ function pidsWith(...words: string[]): number[] {
     })
     .map(Number);
 }
+
+test("no value runs as code, and each value reaches Claude Code exactly, also for names that a shell handles specially", async () => {
+  const envFile = join(dir, "husk.env");
+  const marker = join(dir, "code-ran");
+  // Bash's own variables, such as RANDOM, OPTIND, and SHELLOPTS, run
+  // arithmetic or fail on a shell assignment. POSIXLY_CORRECT comes first,
+  // because it makes a later SHELLOPTS assignment end bash.
+  const shellNames = Bun.spawnSync([
+    "env",
+    "-i",
+    "bash",
+    "--norc",
+    "--noprofile",
+    "-c",
+    "compgen -v",
+  ])
+    .stdout.toString()
+    .split("\n")
+    .filter((name) => EnvNameSchema.safeParse(name).success);
+  expect(shellNames).toContain("RANDOM");
+  const names = ["POSIXLY_CORRECT", ...shellNames];
+  const value = `a[$(touch ${marker})]`;
+  writeFileSync(envFile, formatEnvFile(names.map((name) => ({ name, value }))));
+  const conn = connectTo(makeRunner({ envFile }));
+  conn.send(start("turn-shell-names"));
+  await until(() => conn.ended("turn-shell-names").length === 1);
+  expect(conn.ended("turn-shell-names")[0]?.outcome).toEqual({
+    status: "completed",
+  });
+  expect(existsSync(marker)).toBe(false);
+  const vars = claudeRuns().at(-1)?.vars ?? {};
+  const kept = names.filter((name) => !isReservedEnvName(name));
+  expect(kept.length).toBeGreaterThan(40);
+  expect(
+    kept
+      .filter((name) => vars[name] !== value)
+      .map((name) => [name, vars[name]]),
+  ).toEqual([]);
+});
+
+/** Starts a turn on a runner whose env file is a FIFO, and gives the read helper's PID. */
+async function startBlockedRead(
+  conn: ReturnType<typeof connectTo>,
+  envFile: string,
+  turnId: string,
+): Promise<number> {
+  conn.send(start(turnId));
+  await until(() => pidsWith("head", envFile).length === 1);
+  return pidsWith("head", envFile)[0] as number;
+}
+
+test("a closed channel during the read fails the turn, kills the helper, and starts nothing", async () => {
+  const envFile = join(dir, "husk.env");
+  expect(Bun.spawnSync(["mkfifo", envFile]).exitCode).toBe(0);
+  const runner = makeRunner({ envFile });
+  const conn = connectTo(runner);
+  const reader = await startBlockedRead(conn, envFile, "turn-closed");
+  conn.close();
+  // The closed channel gets nothing more; the next channel gets the outcome.
+  expect(connectTo(runner).ended("turn-closed")[0]?.outcome).toEqual({
+    status: "failed",
+    reason: AGENT_EVENTS_CLOSED_REASON,
+  });
+  await until(() => !alive(reader), 2000);
+  await Bun.sleep(300);
+  expect(claudeRuns()).toHaveLength(0);
+});
+
+test("shutdown() during the read kills the helper, and the next runner fails the turn", async () => {
+  const envFile = join(dir, "husk.env");
+  expect(Bun.spawnSync(["mkfifo", envFile]).exitCode).toBe(0);
+  const runner = makeRunner({ envFile });
+  const conn = connectTo(runner);
+  const reader = await startBlockedRead(conn, envFile, "turn-shutdown");
+  await runner.shutdown();
+  runners = [];
+  await until(() => !alive(reader), 2000);
+  await Bun.sleep(300);
+  expect(claudeRuns()).toHaveLength(0);
+  expect(conn.ended("turn-shutdown")).toHaveLength(0);
+
+  const next = connectTo(makeRunner({ envFile }));
+  expect(next.ended("turn-shutdown")[0]?.outcome).toEqual({
+    status: "failed",
+    reason: RUNNER_RESTARTED_REASON,
+  });
+});
 
 test("a read that blocks or is stopped does not block the runner: the turn starts without the file, and turn.stop works during the read", async () => {
   const envFile = join(dir, "husk.env");

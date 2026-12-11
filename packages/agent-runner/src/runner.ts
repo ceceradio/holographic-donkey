@@ -51,17 +51,19 @@ const ENV_FILE_MISSING = 3;
 const READ_ENV_FILE = `[ -e "$1" ] || exit ${ENV_FILE_MISSING}; exec head -c "$2" -- "$1"`;
 
 // Runs as Claude Code's user, after setpriv: reads NAME, NUL, value, NUL
-// pairs from fd 3, exports each, and runs Claude Code. Thus the env file's
-// entries never reach setpriv or the cgroup wrapper, which run with the
-// runner's capabilities. The loop's own variables have the reserved prefix
-// HD_, so no entry can have their names.
+// pairs from fd 3, puts each in %ENV, closes fd 3, and runs Claude Code. Thus
+// the env file's entries never reach setpriv or the cgroup wrapper, which run
+// with the runner's capabilities. Perl sets each value as it is: a shell
+// assignment would run arithmetic for names such as RANDOM and fail for names
+// such as SHELLOPTS. `perl` is in perl-base, an essential Ubuntu package.
 const APPLY_ENV = [
-  "while IFS= read -r -d '' HD_ENV_NAME && IFS= read -r -d '' HD_ENV_VALUE; do",
-  '  export "$HD_ENV_NAME=$HD_ENV_VALUE"',
-  "done <&3",
-  "unset HD_ENV_NAME HD_ENV_VALUE",
-  "exec 3<&-",
-  'exec "$@"',
+  'open(my $in, "<&=", 3) or die "could not open fd 3: $!\\n";',
+  "my $data = do { local $/; <$in> };",
+  "close($in);",
+  "my @pairs = split(/\\0/, $data, -1);",
+  "pop(@pairs);",
+  "while (@pairs >= 2) { my $name = shift(@pairs); $ENV{$name} = shift(@pairs); }",
+  'exec { $ARGV[0] } @ARGV or die "could not run $ARGV[0]: $!\\n";',
 ].join("\n");
 
 const CANNOT_START_REASON = "The agent runner could not start Claude Code.";
@@ -87,7 +89,7 @@ export interface AgentRunnerOptions {
    * Code's environment. It skips reserved names (`isReservedEnvName()`), and
    * the runner's own values come after the file. If the file is missing,
    * does not parse, or cannot be read in `envFileTimeoutMs`, the turn starts
-   * without it. Only a `bash` step that already runs as `claudeUser` gets the
+   * without it. Only a `perl` step that already runs as `claudeUser` gets the
    * entries. Default: no file.
    */
   envFile?: string;
@@ -211,7 +213,10 @@ export class AgentRunner {
     };
   }
 
-  /** Stops every running turn's process, for a runner shutdown. The turns fail on the next start. */
+  /**
+   * Stops every running turn's process, and the env file read of each
+   * starting turn, for a runner shutdown. The turns fail on the next start.
+   */
   async shutdown(): Promise<void> {
     for (const turn of this.starting.values()) {
       turn.ended = true;
@@ -291,8 +296,8 @@ export class AgentRunner {
 
   /**
    * Starts Claude Code for a turn. With `entries` (when the runner has an
-   * `envFile`), a `bash` step after `setpriv` reads them on fd 3, exports
-   * them, and runs Claude Code. The runner's own values are reserved names,
+   * `envFile`), a `perl` step after `setpriv` reads them on fd 3, puts them
+   * in the environment, and runs Claude Code. The runner's own values are reserved names,
    * so no entry can change them.
    */
   private launch(start: TurnStart, entries?: EnvEntry[]): void {
@@ -317,10 +322,10 @@ export class AgentRunner {
     let cgroup: string | undefined;
     try {
       let [command, commandArgs] = entries
-        ? this.asClaudeUser("bash", [
-            "-c",
+        ? this.asClaudeUser("perl", [
+            "-e",
             APPLY_ENV,
-            "bash",
+            "--",
             this.options.claudePath,
             ...args,
           ])
@@ -362,6 +367,7 @@ export class AgentRunner {
     this.running.set(start.turnId, turn);
     if (entries) {
       const pipe = child.stdio[3] as Writable;
+      // EPIPE if the step exits before it reads, for example if perl is missing.
       pipe.on("error", () => {});
       pipe.end(
         entries.map(({ name, value }) => `${name}\0${value}\0`).join(""),
@@ -464,11 +470,11 @@ export class AgentRunner {
           this.signal(helper.pid, "SIGKILL");
         resolve(entries);
       };
-      const ms = this.options.envFileTimeoutMs ?? 5000;
+      const timeoutMs = this.options.envFileTimeoutMs ?? 5000;
       const timer = setTimeout(() => {
-        startsWithout(`it could not be read in ${ms} ms`);
+        startsWithout(`it could not be read in ${timeoutMs} ms`);
         finish([], true);
-      }, ms);
+      }, timeoutMs);
       turn.cancel = () => finish([], true);
       helper.stdout?.on("data", (chunk: Buffer) => {
         size += chunk.length;
@@ -515,13 +521,18 @@ export class AgentRunner {
     path: string,
     entries: EnvEntry[],
   ): EnvEntry[] {
-    const skipped = entries.filter(({ name }) => isReservedEnvName(name));
+    const kept: EnvEntry[] = [];
+    const skipped: string[] = [];
+    for (const entry of entries) {
+      if (isReservedEnvName(entry.name)) skipped.push(entry.name);
+      else kept.push(entry);
+    }
     if (skipped.length > 0) {
       this.diag(
-        `turn ${turnId}: skipped reserved names in ${path}: ${skipped.map(({ name }) => name).join(", ")}`,
+        `turn ${turnId}: skipped reserved names in ${path}: ${skipped.join(", ")}`,
       );
     }
-    return entries.filter(({ name }) => !isReservedEnvName(name));
+    return kept;
   }
 
   private onClaudeLine(turn: RunningTurn, line: string): void {
