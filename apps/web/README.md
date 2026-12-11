@@ -16,7 +16,7 @@ The fake has three accounts, each with the password `periwinkle-notes-2026`:
 | `bob` | An authenticator app and an Anthropic credential, no GitHub |
 | `carol` | No second factor, so login goes to setup |
 
-The fake accepts any 6-digit authenticator code except `000000`, one time in each 30 seconds. "Connect GitHub" goes to a github.com URL, as with the real server. Set `GITHUB_APP=off` to act as a server with no GitHub App, so the fake sends `installUrl: null`. To finish the connection, open `/dev/github-approve` in the same browser; it plays the part of GitHub's approve page. `POST /dev/expire-reauth` ends the recent authentication of every session, to try the reauthentication prompt. `/dev/events` replays the recorded agent events without logging in.
+The fake accepts any 6-digit authenticator code except `000000`, one time in each 30 seconds. "Connect GitHub" goes to a github.com URL, as with the real server. Set `GITHUB_APP=off` to act as a server with no GitHub App, so the fake sends `installUrl: null` and answers "Connect GitHub" with the server's 409 `github-not-connected`. To finish the connection, open `/dev/github-approve` in the same browser; it plays the part of GitHub's approve page. `POST /dev/expire-reauth` ends the recent authentication of every session, to try the reauthentication prompt. `/dev/events` replays the recorded agent events without logging in.
 
 `bun run build` writes the production files to `dist/`.
 

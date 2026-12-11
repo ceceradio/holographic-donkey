@@ -1215,6 +1215,9 @@ export function createFakeApi({
     }),
   );
   route("POST", "/api/github/connect", active, (c) => {
+    if (!githubApp) {
+      return fail(409, "github-not-connected", "No GitHub App is configured.");
+    }
     const { session } = c.me();
     session.githubState = randomToken(16);
     // A URL shaped like GitHub's authorize page. The dev server answers

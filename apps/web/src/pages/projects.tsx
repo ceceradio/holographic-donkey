@@ -1,6 +1,8 @@
 import { type FormEvent, useEffect, useState } from "react";
 import {
+  ApiError,
   api,
+  errorText,
   type HuskSize,
   type Project,
   type Repo,
@@ -29,6 +31,7 @@ export function GithubPage() {
   );
   const action = useAction();
   const connection = github.data?.connection;
+  const noApp = github.data?.installUrl === null;
   const error = result.get("error");
   return (
     <>
@@ -77,33 +80,47 @@ export function GithubPage() {
                 Connect GitHub so agents can clone your repos and push branches
                 as you.
               </p>
-              <button
-                type="button"
-                className="primary"
-                disabled={action.busy}
-                onClick={() =>
-                  action.run(async () => {
-                    const { url } = await api.post<{ url: string }>(
-                      "/api/github/connect",
-                    );
-                    if (!isGithubUrl(url)) {
-                      throw new Error(
-                        "The server sent a URL that is not on GitHub.",
-                      );
-                    }
-                    window.location.assign(url);
-                  })
-                }
-              >
-                Connect GitHub
-              </button>
+              <div className="row wrap">
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={action.busy || noApp}
+                  onClick={() =>
+                    action.run(
+                      async () => {
+                        const { url } = await api.post<{ url: string }>(
+                          "/api/github/connect",
+                        );
+                        if (!isGithubUrl(url)) {
+                          throw new Error(
+                            "The server sent a URL that is not on GitHub.",
+                          );
+                        }
+                        window.location.assign(url);
+                      },
+                      // The server sends this code also when it has no
+                      // GitHub App, so its own message is the correct one.
+                      (cause) =>
+                        cause instanceof ApiError &&
+                        cause.code === "github-not-connected"
+                          ? cause.message
+                          : errorText(cause),
+                    )
+                  }
+                >
+                  Connect GitHub
+                </button>
+                {noApp && (
+                  <span className="notice">
+                    This server has no GitHub App yet, so you cannot connect
+                    GitHub.
+                  </span>
+                )}
+              </div>
             </>
           )}
           {github.data.installUrl === null ? (
-            <p className="notice">
-              This server has no GitHub App, so agents cannot use GitHub repos.
-              Ask an admin to set one up.
-            </p>
+            <GithubAppSetup origin={window.location.origin} />
           ) : (
             isGithubUrl(github.data.installUrl) && (
               <p className="muted small">
@@ -122,6 +139,67 @@ export function GithubPage() {
       )}
     </>
   );
+}
+
+/** The setup prompt for an admin, with a copy button. */
+function GithubAppSetup({ origin }: { origin: string }) {
+  const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
+  const prompt = githubAppSetupPrompt(origin);
+  return (
+    <div className="app-setup">
+      <p className="muted small">
+        An admin can give this prompt to a coding agent, such as Claude Code, to
+        set up a GitHub App for this server.
+      </p>
+      <pre>{prompt}</pre>
+      <button
+        type="button"
+        onClick={() =>
+          navigator.clipboard.writeText(prompt).then(
+            () => {
+              setCopied(true);
+              setCopyFailed(false);
+            },
+            () => setCopyFailed(true),
+          )
+        }
+      >
+        {copied ? "Copied" : "Copy prompt"}
+      </button>
+      {copyFailed && (
+        <p className="notice" role="status">
+          The copy did not work. Select the prompt and copy it by hand.
+        </p>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Tells a coding agent how to register a GitHub App for the server at
+ * `origin`. The URLs, permissions, and variables come from `apps/server`:
+ * the callback route, `repoPermissions`, and `loadConfig`. The server has
+ * no webhook route, because GitHub cannot reach a LAN server (PLAN.md).
+ */
+export function githubAppSetupPrompt(origin: string): string {
+  return `Set up a GitHub App for the Holographic Donkey server at ${origin}.
+
+1. On GitHub, register a new GitHub App (Settings > Developer settings > GitHub Apps > New GitHub App) with these settings:
+   - Homepage URL: ${origin}
+   - Callback URL: ${origin}/api/github/callback
+   - Webhook: clear "Active". The server has no webhook URL. GitHub cannot reach it on the LAN, so it polls GitHub.
+   - Repository permissions: Contents: Read and write. Pull requests: Read and write. GitHub adds Metadata: Read-only.
+2. Generate a client secret and a private key for the app. Do not print them, and do not commit them.
+3. Set these environment variables for the server:
+   - GITHUB_APP_ID: the App ID.
+   - GITHUB_APP_SLUG: the app's slug, from https://github.com/apps/<slug>.
+   - GITHUB_APP_CLIENT_ID: the Client ID.
+   - GITHUB_APP_CLIENT_SECRET: the client secret.
+   - GITHUB_APP_PRIVATE_KEY_FILE: the path of the private key .pem file.
+   - WEB_ORIGIN must be ${origin}.
+4. Restart the server, because it reads these variables when it starts.
+5. Install the app on the accounts or organizations whose repos the agents use.`;
 }
 
 /** True for a URL on GitHub itself, so the UI never follows another link. */

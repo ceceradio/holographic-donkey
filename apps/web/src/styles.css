@@ -157,7 +157,8 @@ a {
 
 .tool-input,
 .tool-result,
-.item-unknown pre {
+.item-unknown pre,
+.app-setup pre {
   background: var(--code-bg);
   border-radius: 4px;
   padding: 8px;
