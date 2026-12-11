@@ -413,7 +413,7 @@ test("a run after an update that stopped in the middle does not update again, an
   expect(value("UPDATING")).toBeUndefined();
 });
 
-test("a new try keeps the dump of an earlier try with another name, and restores only its own dump", () => {
+test("a new try keeps the dump of an earlier try with another name, restores only its own dump, and starts with no earlier dump", () => {
   // in_ctl runs on this machine, in a backups directory in the test dir.
   const backups = join(dir, "backups");
   const own = join(
@@ -444,6 +444,17 @@ auto_run`);
     );
     expect(read("calls")).toContain(`rollback ${OLD} ${made ? own : ""}\n`);
   }
+  // With no earlier dump, the update starts and no file gets a new name.
+  rmSync(backups, { recursive: true, force: true });
+  mkdirSync(backups);
+  rmSync(join(dir, "calls"), { force: true });
+  const r = sh(`backups=${backups}
+in_ctl() { "$@"; }
+auto_run`);
+  expect(r.code).toBe(0);
+  expect(read("calls")).toContain(`update ${NEW}\n`);
+  expect(readdirSync(backups)).toEqual([]);
+  expect(r.out).not.toContain("Kept the dump");
 });
 
 test("a failed check for an earlier dump stops the update", () => {
@@ -954,12 +965,16 @@ test("auto-update on reads the gate flags, and stops for bad values before it ch
     `--approvers 1,22 --approval-env chocolate --approval-workflow ${WF_PATH}`,
   );
   expect([good.code, good.approvers]).toEqual([0, "1,22"]);
+  const ids = (n: number) => Array.from({ length: n }, (_, i) => i + 1).join();
+  expect(on(`--approvers ${ids(20)}`).approvers).toBe(ids(20));
   const bad: [string, string][] = [
     ["", "no approver IDs are set"],
     ["--approvers ceceradio", "the approver IDs must be numeric"],
     ["--approvers 1,,2", "the approver IDs must be numeric"],
     ["--approvers 0", "the approver IDs must be numeric"],
     ["--approvers '1 2'", "the approver IDs must be numeric"],
+    // At most 20 IDs.
+    [`--approvers ${ids(21)}`, "the approver IDs must be numeric"],
     ["--approvers 1 --approval-env ../x", "the environment name must"],
     ["--approvers 1 --approval-env 'a b'", "the environment name must"],
     [
