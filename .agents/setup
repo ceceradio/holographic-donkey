@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
-# Prepares a fresh Amp orb to run `bun run check`.
+# Prepares a fresh Amp orb to run `bun run check`, and on chocolate-incus
+# orbs points `incus` at the orb-vms client config.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 path_line='export PATH="$HOME/.bun/bin:$PATH"'
 eval "$path_line"
+
+# chocolate-incus orbs mount an Incus client config for project orb-vms here.
+# Agent shells do not read ~/.bashrc: they get INCUS_CONF from the Amp project
+# environment variable. This line is for the Terminal tab.
+if [ -r /opt/incus-client/config/config.yml ]; then
+  incus_line='export INCUS_CONF=/opt/incus-client/config'
+  eval "$incus_line"
+  grep -Fqx "$incus_line" "$HOME/.bashrc" 2>/dev/null || echo "$incus_line" >>"$HOME/.bashrc"
+fi
 
 if ! command -v bun >/dev/null 2>&1; then
   version="$(jq -r '.packageManager | sub("^bun@"; "")' package.json)"
