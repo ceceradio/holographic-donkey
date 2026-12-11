@@ -55,16 +55,19 @@ for await (const chunk of process.stdin) {
   });
   if (text.includes("stubborn")) process.on("SIGTERM", () => {});
   if (["hang", "stubborn", "tough"].some((word) => text.includes(word))) {
-    // "tough": the child ignores SIGTERM, though this process does not.
-    const command = text.includes("tough")
-      ? ["sh", "-c", "trap '' TERM; exec sleep 300"]
-      : ["sleep", "300"];
-    const sleeper = Bun.spawn(command, {
-      stdio: ["ignore", "ignore", "ignore"],
-    });
-    appendFileSync(
-      `${process.env.FAKE_CLAUDE_LOG}.child-${process.pid}`,
-      `${sleeper.pid}`,
+    // "tough": the child ignores SIGTERM, though this process does not. The
+    // child writes its PID file itself, after `trap`, so a test that reads
+    // the file knows that the child already ignores SIGTERM.
+    const trap = text.includes("tough") ? "trap '' TERM; " : "";
+    Bun.spawn(
+      [
+        "sh",
+        "-c",
+        `${trap}echo $$ > "$1"; exec sleep 300`,
+        "sh",
+        `${process.env.FAKE_CLAUDE_LOG}.child-${process.pid}`,
+      ],
+      { stdio: ["ignore", "ignore", "ignore"] },
     );
     await new Promise(() => {});
   }
