@@ -7,7 +7,7 @@
 #   hd-setup add-host   only a host agent, for an existing control plane
 #   hd-setup update     move to a newer commit on the branch and migrate
 #   hd-setup auto-update on|off|run
-#                       update by itself when the branch passes CI
+#                       update by itself to approved commits that pass CI
 #   hd-setup status     show what runs
 #   hd-setup uninstall  remove what install or add-host made
 #
@@ -41,8 +41,9 @@ Commands:
              another machine. Give the host token on stdin or at the prompt.
   update     Move to a newer commit on the branch, migrate, and restart.
   auto-update on|off
-             Turn on or off the timer that updates to each new commit on
-             the branch when its CI passes and no turn runs. Off by default.
+             Turn on or off the timer that updates to the newest commit on
+             the branch that a person approved on GitHub, when its CI
+             passes and no turn runs. Off by default.
   status     Show the containers, projects, services, and connection.
   uninstall  Remove what install or add-host made. Keeps a final database
              dump and the credential key unless you give --purge.
@@ -69,6 +70,13 @@ Options:
   --control-address <ip> add-host: the LAN address of the control plane.
   --ca-file <file>       add-host: the control plane's Caddy root certificate.
   --host-id <id>         The host's ID. Default: this host's name.
+  --approvers <ids>      auto-update on: the numeric GitHub user IDs, separated
+                         by commas, whose approval lets a commit deploy.
+  --approval-env <name>  auto-update on: the GitHub environment that approves.
+                         Default: chocolate.
+  --approval-workflow <path>
+                         auto-update on: the workflow file of the approval.
+                         Default: .github/workflows/deploy-approval.yml.
   --purge                uninstall: also delete the database dumps and the key.
 EOF
   exit 2
@@ -879,6 +887,7 @@ cmd_auto_update() {
   [[ $(id -u) == 0 ]] || die "run hd-setup as root."
   [[ -n $(setting ROLE) ]] || die "nothing is installed. Run install first."
   repo_settings
+  gate_settings
   case "$1" in
   on) auto_update_on ;;
   off) auto_update_off ;;
@@ -929,6 +938,7 @@ cmd_status() {
     in_host journalctl -u hd-host-agent -n 3 --no-pager -o cat
   fi
   repo_settings
+  gate_settings
   auto_status
 }
 
@@ -1054,6 +1064,7 @@ fi
 assume_yes=0 remote_hosts=0 purge=0
 commit='' branch='' web_host='' lan_address='' lan_subnet='' net='' host_id='' control_address='' ca_file=''
 husk_cpu='' husk_memory='' husk_instances='' husk_disk=''
+approvers='' approval_env='' approval_workflow=''
 while (($#)); do
   case "$1" in
   --yes) assume_yes=1 ;;
@@ -1072,6 +1083,9 @@ while (($#)); do
   --husk-memory) husk_memory=${2:?} && shift ;;
   --husk-instances) husk_instances=${2:?} && shift ;;
   --husk-disk) husk_disk=${2:?} && shift ;;
+  --approvers) approvers=${2:?} && shift ;;
+  --approval-env) approval_env=${2:?} && shift ;;
+  --approval-workflow) approval_workflow=${2:?} && shift ;;
   *) usage ;;
   esac
   shift

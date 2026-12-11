@@ -15,6 +15,10 @@ import { join } from "node:path";
 const lib = join(import.meta.dir, "auto-update.sh");
 const OLD = "a".repeat(40);
 const NEW = "b".repeat(40);
+const NEWER = "c".repeat(40);
+const ME = 509475;
+const WF = ".github/workflows/deploy-approval.yml";
+const WF_ID = 111;
 
 let dir: string;
 beforeEach(() => {
@@ -52,15 +56,56 @@ const incusRun = JSON.stringify({
   workflow_runs: [{ path: ".github/workflows/incus.yml" }],
 });
 
+type GateRun = {
+  id?: unknown;
+  run_attempt?: unknown;
+  workflow_id?: unknown;
+  path?: unknown;
+  event?: unknown;
+  head_branch?: unknown;
+  head_sha?: unknown;
+  status?: unknown;
+};
+// Runs of the approval workflow, as GET .../actions/workflows/{id}/runs
+// gives them. Each run is a valid run for NEW unless it says otherwise.
+const gateRun = (r: GateRun = {}) => ({
+  id: 900,
+  run_attempt: 1,
+  workflow_id: WF_ID,
+  path: WF,
+  event: "push",
+  head_branch: "main",
+  head_sha: NEW,
+  status: "completed",
+  ...r,
+});
+const gateRuns = (runs: GateRun[]) =>
+  JSON.stringify({ total_count: runs.length, workflow_runs: runs });
+// One entry of GET .../actions/runs/{id}/approvals.
+const review = (
+  r: { state?: unknown; userId?: unknown; env?: unknown } = {},
+) => ({
+  state: r.state ?? "approved",
+  comment: "",
+  environments: [{ id: 7, name: r.env ?? "chocolate" }],
+  user: { login: "someone", id: r.userId ?? ME, type: "User" },
+});
+const approved = JSON.stringify([review()]);
+
 // Runs `body` in bash after the stubs. Each stub records its call in `calls`,
 // and in_ctl records its commands in `ctl`. FAIL_UPDATE and FAIL_HEALTH make
 // the update or the health check fail. DUMP_MADE says that the failed update
 // made its pre-update dump. OFF_BRANCH puts the head off the branch.
+// github_api records each path in `api`. CANDIDATES are the commits after the
+// deployed one, newest first. GATE_RUNS are the runs of the approval
+// workflow, APPROVALS the review record of each run, and APPROVALS_<id> the
+// review record of the run <id>.
 function sh(body: string, env: Record<string, string> = {}) {
   const prelude = `
 set -euo pipefail
 state_dir=${dir} backups=/var/backups/holographic-donkey deploy=${dir}/deploy
 src=${dir}/src branch=main gh_repo=owner/repo state=${dir}/setup-state
+approval_env=chocolate approvers=${ME} approval_workflow=${WF} approval_workflow_id=\${WF_ID_SET-${WF_ID}}
 say() { printf '%s\\n' "$*"; }
 step() { say "== $*"; }
 change() { say "+ $*"; }
@@ -73,14 +118,26 @@ in_ctl() {
   [[ $1 != test || -n \${DUMP_MADE:-} ]]
 }
 commit_on_branch() { [[ -z \${OFF_BRANCH:-} ]]; }
+commits_after() { printf '%s\\n' \${CANDIDATES:-$HEAD}; }
 deployed_commit() { printf '%s\\n' "$DEPLOYED"; }
 commit_is_newer() { [[ \${NEWER:-1} == 1 ]]; }
 running_turns() { printf '%s\\n' "\${RUNNING:-0}"; }
 github_api() {
+  printf '%s\\n' "$1" >>"$state_dir/api"
+  local v
   case $1 in
   branches/main) printf '{"commit":{"sha":"%s"}}' "$HEAD" ;;
   commits/*/check-runs*) printf '%s' "$CHECKS" ;;
-  actions/workflows/incus.yml/runs?head_sha=$HEAD*) printf '%s' "$RUNS" ;;
+  actions/workflows/incus.yml/runs?head_sha=*) printf '%s' "$RUNS" ;;
+  "actions/workflows/${WF_ID}/runs?event=push&branch=main&per_page=100") printf '%s' "$GATE_RUNS" ;;
+  actions/runs/*/approvals)
+    v=\${1#actions/runs/}
+    v=APPROVALS_\${v%/approvals}
+    printf '%s' "\${!v:-$APPROVALS}"
+    ;;
+  # Records that the gate must not trust. The timer must not read them.
+  *deployments* | *statuses*) printf '[{"state":"success"}]' ;;
+  *) return 22 ;;
   esac
 }
 update_containers() {
@@ -99,6 +156,8 @@ auto_update_off() { call "off"; }
       HEAD: NEW,
       CHECKS: checkRuns([ok("check")]),
       RUNS: noIncusRun,
+      GATE_RUNS: gateRuns([gateRun()]),
+      APPROVALS: approved,
       ...env,
     },
   });
@@ -423,4 +482,323 @@ test("the repo to follow comes from the clone URL", () => {
   expect(repo("https://github.com/someone/fork")).toBe("someone/fork");
   expect(repo("git@github.com:someone/fork.git")).toBe("someone/fork");
   expect(repo("https://gitlab.com/someone/fork.git")).toBe("none");
+});
+
+// One auto_run with the files of earlier runs removed. Returns the result,
+// the update calls, and the GitHub API paths that the run read.
+function gateRun1(env: Record<string, string>) {
+  for (const f of ["calls", "api", "auto-update"]) {
+    rmSync(join(dir, f), { force: true });
+  }
+  const r = sh("auto_run", env);
+  return {
+    code: r.code,
+    out: r.out,
+    result: value("LAST_RESULT") ?? "",
+    calls: read("calls"),
+    api: read("api"),
+  };
+}
+
+test("the timer deploys only a commit with an approval in the review record of a valid run", () => {
+  // The control: a valid run and an approval by a listed user ID deploys.
+  expect(gateRun1({}).calls).toContain(`update ${NEW}`);
+  const noReview = `no update: no commit after ${OLD.slice(0, 12)} has an approval in the environment chocolate`;
+  const refused: [string, Record<string, string>][] = [
+    // A deployment object or a commit status with no review: GitHub has
+    // them, but the review record is empty, and the check runs pass.
+    ["no review", { APPROVALS: "[]" }],
+    ["no run", { GATE_RUNS: gateRuns([]) }],
+    [
+      "another workflow file",
+      { GATE_RUNS: gateRuns([gateRun({ path: ".github/workflows/ci.yml" })]) },
+    ],
+    [
+      "another workflow ID",
+      { GATE_RUNS: gateRuns([gateRun({ workflow_id: 222 })]) },
+    ],
+    [
+      "workflow_dispatch",
+      { GATE_RUNS: gateRuns([gateRun({ event: "workflow_dispatch" })]) },
+    ],
+    [
+      "pull_request",
+      { GATE_RUNS: gateRuns([gateRun({ event: "pull_request" })]) },
+    ],
+    [
+      "another branch",
+      { GATE_RUNS: gateRuns([gateRun({ head_branch: "evil" })]) },
+    ],
+    [
+      "another head_sha",
+      { GATE_RUNS: gateRuns([gateRun({ head_sha: "d".repeat(40) })]) },
+    ],
+    [
+      "a user ID not in the list",
+      { APPROVALS: JSON.stringify([review({ userId: 1 })]) },
+    ],
+    [
+      "a rejected review",
+      { APPROVALS: JSON.stringify([review({ state: "rejected" })]) },
+    ],
+    [
+      "another environment",
+      { APPROVALS: JSON.stringify([review({ env: "staging" })]) },
+    ],
+    // Answers that are not arrays, or that have unexpected types.
+    ["approvals not a list", { APPROVALS: JSON.stringify(review()) }],
+    ["approvals not JSON", { APPROVALS: "<html>" }],
+    [
+      "user ID as a string",
+      { APPROVALS: JSON.stringify([review({ userId: String(ME) })]) },
+    ],
+    [
+      "state in capitals",
+      { APPROVALS: JSON.stringify([review({ state: "APPROVED" })]) },
+    ],
+    [
+      "environments not a list",
+      {
+        APPROVALS: JSON.stringify([
+          { ...review(), environments: { name: "chocolate" } },
+        ]),
+      },
+    ],
+    // One malformed entry makes the whole record unknown.
+    [
+      "a malformed entry next to an approval",
+      {
+        APPROVALS: JSON.stringify([
+          review(),
+          { state: "approved", user: null, environments: [] },
+        ]),
+      },
+    ],
+    ["run ID as a string", { GATE_RUNS: gateRuns([gateRun({ id: "900" })]) }],
+    ["run ID not an integer", { GATE_RUNS: gateRuns([gateRun({ id: 9.5 })]) }],
+    [
+      "attempt as a string",
+      { GATE_RUNS: gateRuns([gateRun({ run_attempt: "1" })]) },
+    ],
+    [
+      "head_sha in capitals",
+      { GATE_RUNS: gateRuns([gateRun({ head_sha: NEW.toUpperCase() })]) },
+    ],
+    [
+      "an unknown status",
+      { GATE_RUNS: gateRuns([gateRun({ status: "approved" })]) },
+    ],
+    [
+      "a run that is not an object",
+      { GATE_RUNS: JSON.stringify({ workflow_runs: [[gateRun()]] }) },
+    ],
+  ];
+  for (const [name, env] of refused) {
+    const r = gateRun1(env);
+    expect([name, r.code, r.calls]).toEqual([name, 0, ""]);
+    expect([name, r.result]).toEqual([name, noReview]);
+    // The gate never reads deployments or statuses.
+    expect(r.api).not.toMatch(/deployments|statuses/);
+  }
+  // Runs that are not a list are an error, not "no run".
+  const r = gateRun1({ GATE_RUNS: '{"workflow_runs":{}}' });
+  expect(r.code).toBe(1);
+  expect(r.result).toBe(
+    `error: the runs of ${WF} from the GitHub API are not a list`,
+  );
+  expect(r.calls).toBe("");
+  // A run of the stored workflow ID with a gate that is not set refuses.
+  const unset = gateRun1({ WF_ID_SET: "" });
+  expect(unset.result).toStartWith("error: the approval gate is not set");
+  expect(unset.api).toBe("");
+});
+
+test("an approval of a newer commit deploys it, and the timer never goes back", () => {
+  const runs = gateRuns([
+    gateRun({ id: 902, head_sha: NEWER, status: "in_progress" }),
+    gateRun({ id: 901, head_sha: NEW, status: "waiting" }),
+  ]);
+  // NEW waits for approval, NEWER has one: NEWER deploys, NEW with it.
+  const r = gateRun1({ CANDIDATES: `${NEWER} ${NEW}`, GATE_RUNS: runs });
+  expect(r.calls).toBe(`update ${NEWER}\nrebuild ${OLD} ${NEWER}\n`);
+  expect(r.api).toContain("actions/runs/902/approvals");
+  expect(r.api).not.toContain("actions/runs/901/approvals");
+
+  // NEW has an approval, NEWER waits: NEW deploys, and status names NEWER.
+  const older = gateRuns([
+    gateRun({ id: 902, head_sha: NEWER, status: "waiting" }),
+    gateRun({ id: 901, head_sha: NEW, status: "completed" }),
+  ]);
+  const s = gateRun1({ CANDIDATES: `${NEWER} ${NEW}`, GATE_RUNS: older });
+  expect(s.calls).toContain(`update ${NEW}\n`);
+  expect(value("PENDING")).toBe(`${NEWER} 902`);
+  expect(value("APPROVED")).toBe(NEW);
+
+  // An approved commit that is not after the deployed commit (git does not
+  // list it) does not deploy.
+  const back = gateRun1({
+    CANDIDATES: NEWER,
+    GATE_RUNS: gateRuns([gateRun({ head_sha: NEW })]),
+  });
+  expect(back.calls).toBe("");
+  // Nor does one that is not newer than the deployed commit.
+  const notNewer = gateRun1({ NEWER: "0" });
+  expect(notNewer.calls).toBe("");
+  expect(notNewer.result).toContain("is not newer than the deployed commit");
+  // An approval before CI passes waits for CI, and a failed CI deploys nothing.
+  for (const conclusion of ["failure", "in_progress"]) {
+    const ci = gateRun1({
+      CHECKS: checkRuns([
+        {
+          name: "check",
+          status: conclusion === "failure" ? "completed" : "in_progress",
+          conclusion: conclusion === "failure" ? "failure" : null,
+        },
+      ]),
+    });
+    expect(ci.calls).toBe("");
+    expect(ci.result).toStartWith(
+      `no update: ${NEW.slice(0, 12)}: the check check is`,
+    );
+  }
+});
+
+test("the timer reads a review record only for a new candidate, and makes at most 30 API calls each hour", () => {
+  // Up to date: one call, and no approval call.
+  const upToDate = gateRun1({ HEAD: OLD });
+  expect(upToDate.api).toBe("branches/main\n");
+
+  // A completed run without an approval is read once. A later check with
+  // the same runs does not read it again.
+  rmSync(join(dir, "auto-update"), { force: true });
+  rmSync(join(dir, "api"), { force: true });
+  sh("auto_run; auto_run", { APPROVALS: "[]" });
+  expect(read("api").match(/approvals/g)).toHaveLength(1);
+
+  // An approval that the timer found is kept, so it is not read again.
+  rmSync(join(dir, "auto-update"), { force: true });
+  rmSync(join(dir, "api"), { force: true });
+  sh("auto_run; auto_run", { RUNNING: "2" });
+  expect(read("api").match(/approvals/g)).toHaveLength(1);
+
+  // A run that waits for approval has no review yet, so it is not read.
+  // Twenty checks in one hour, each with two calls, stop at 30 calls.
+  rmSync(join(dir, "auto-update"), { force: true });
+  rmSync(join(dir, "api"), { force: true });
+  sh("for i in $(seq 20); do auto_run; done", {
+    GATE_RUNS: gateRuns([gateRun({ status: "waiting" })]),
+  });
+  const api = read("api").trim().split("\n");
+  expect(api).toHaveLength(30);
+  expect(api.some((p) => p.includes("approvals"))).toBe(false);
+  expect(value("LAST_RESULT")).toBe(
+    "no update: the timer used its 30 GitHub API calls of the last hour. A later check goes on.",
+  );
+  // Calls older than one hour do not count.
+  sh(
+    `aset API_CALLS "$(( $(date +%s) - 3600 )) $(date +%s)"; api_spent && echo spent || echo free`,
+  );
+  expect(value("API_CALLS")?.split(" ")).toHaveLength(2);
+  expect(
+    sh(
+      `aset API_CALLS "$(( $(date +%s) - 3600 ))"; api_spent && echo spent || echo free`,
+    ).out,
+  ).toBe("free\n");
+});
+
+test("auto-update on stops if the environment, its reviewers, its branch rule, or the approver IDs are missing", () => {
+  const env = (
+    rules: unknown[],
+    policy: unknown = {
+      protected_branches: false,
+      custom_branch_policies: true,
+    },
+  ) =>
+    JSON.stringify({
+      name: "chocolate",
+      protection_rules: rules,
+      deployment_branch_policy: policy,
+    });
+  const reviewers = {
+    type: "required_reviewers",
+    reviewers: [{ type: "User", reviewer: { id: ME } }],
+  };
+  const wf = JSON.stringify({ id: 4242, path: WF, state: "active" });
+  const check = (vars: string, envJson: string | null, wfJson = wf) =>
+    sh(
+      `${vars}
+github_api() {
+  case $1 in
+  environments/chocolate) [[ -n $ENV_JSON ]] && printf '%s' "$ENV_JSON" ;;
+  actions/workflows/deploy-approval.yml) printf '%s' "$WF_JSON" ;;
+  *) return 22 ;;
+  esac
+}
+gate_check; echo "id=$approval_workflow_id"`,
+      { ENV_JSON: envJson ?? "", WF_JSON: wfJson },
+    ).out;
+  expect(check("", env([reviewers]))).toBe("id=4242\n");
+  expect(check("", null)).toStartWith(
+    "die: the environment chocolate does not exist",
+  );
+  expect(check("", env([]))).toStartWith(
+    "die: the environment chocolate has no required reviewers",
+  );
+  expect(
+    check("", env([{ type: "required_reviewers", reviewers: [] }])),
+  ).toStartWith("die: the environment chocolate has no required reviewers");
+  expect(check("", env([reviewers], null))).toStartWith(
+    "die: the environment chocolate allows deployments from all branches",
+  );
+  expect(check("approvers=''", env([reviewers]))).toStartWith(
+    "die: no approver IDs are set",
+  );
+  expect(check("approvers=ceceradio", env([reviewers]))).toStartWith(
+    "die: the approver IDs must be numeric",
+  );
+  expect(check("approval_env='../x'", env([reviewers]))).toStartWith(
+    "die: the environment name must",
+  );
+  expect(
+    check("approval_workflow=.github/workflows/../x.yml", env([reviewers])),
+  ).toStartWith("die: the approval workflow must");
+  expect(
+    check(
+      "",
+      env([reviewers]),
+      JSON.stringify({
+        id: 4242,
+        path: ".github/workflows/ci.yml",
+        state: "active",
+      }),
+    ),
+  ).toStartWith("die: the workflow");
+  expect(
+    check(
+      "",
+      env([reviewers]),
+      JSON.stringify({ id: 4242, path: WF, state: "disabled_manually" }),
+    ),
+  ).toStartWith("die: the workflow");
+  expect(
+    check(
+      "",
+      env([reviewers]),
+      JSON.stringify({ id: "4242", path: WF, state: "active" }),
+    ),
+  ).toStartWith("die: the workflow");
+});
+
+test("status shows the newest approved commit, and the run to approve", () => {
+  const out = sh(`exists() { false; }
+aset APPROVED ${NEW}
+aset PENDING "${NEWER} 902"
+auto_status`).out;
+  expect(out).toContain(`newest approved commit: ${NEW}`);
+  expect(out).toContain(
+    `waits for approval: ${NEWER}. Approve it at https://github.com/owner/repo/actions/runs/902`,
+  );
+  expect(out).toContain(
+    "approval gate: environment chocolate, approver IDs 509475",
+  );
 });
