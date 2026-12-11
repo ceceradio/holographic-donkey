@@ -24,6 +24,17 @@ Run `bun run check` before you open a pull request. CI runs the same command on 
 
 A new orb runs `.agents/setup`, which installs Bun and the dependencies. Elsewhere, run `bun install` first.
 
+## Incus in orbs
+
+Orbs on the `chocolate-incus` provider can run `incus` in the project `orb-vms`. `.agents/setup` sets `INCUS_CONF` for this. The project has no default CPU or memory limits, so give them to each VM, or the launch fails with "has no limits.cpu config":
+
+```sh
+incus launch images:ubuntu/24.04 t --vm -c limits.cpu=1 -c limits.memory=2GiB
+incus delete -f t
+```
+
+The project caps are 12 CPU, 24 GiB memory, and 40 GiB disk in total. Delete your VMs when you are done.
+
 ## Layout
 
 | Directory | Owner |
