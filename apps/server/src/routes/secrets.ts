@@ -5,6 +5,7 @@ import type { Services } from "../services.ts";
 import { ownedProject } from "./projects.ts";
 
 // Personal and project secrets (#80). Values go in, and never come back.
+// A project secret change rebuilds the project's templates (#97).
 
 // The value is checked in Secrets.put, so its error never echoes it.
 const VALUE_BODY = z.object({ value: z.unknown().optional() });
@@ -52,6 +53,7 @@ export function secretRoutes(s: Services): Route[] {
           value,
           actor(ctx),
         );
+        if (scope === "project") await s.templates.secretsChanged(owner);
         return json({ secret });
       },
     },
@@ -61,12 +63,14 @@ export function secretRoutes(s: Services): Route[] {
       access: ["active"],
       reauth: true,
       handler: async (ctx) => {
+        const owner = await ownerId(ctx);
         await s.secrets.remove(
           scope,
-          await ownerId(ctx),
+          owner,
           ctx.params.name as string,
           actor(ctx),
         );
+        if (scope === "project") await s.templates.secretsChanged(owner);
         return noContent();
       },
     },

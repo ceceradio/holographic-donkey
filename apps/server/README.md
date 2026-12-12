@@ -40,7 +40,7 @@ The model proxy from `packages/model-proxy` is mounted at `/model-proxy` on the 
 
 ## Setup templates
 
-`templates.ts` keeps one setup template for each project on each host (#81 part E). It sends `build-template` jobs, and polls GitHub for base branch moves with `If-None-Match`, because GitHub cannot reach the control plane on the LAN. One build runs for each project on each host at a time. A build gets a read token for its repo with `token.request`, with the build job's ID in `huskId`, only while it runs, and only on the host that runs it.
+`templates.ts` keeps one setup template for each project on each host (#81 part E). It sends `build-template` jobs, and polls GitHub for base branch moves with `If-None-Match`, because GitHub cannot reach the control plane on the LAN. One build runs for each project on each host at a time. A build gets a read token for its repo with `token.request`, with the build job's ID in `huskId`, only while it runs, and only on the host that runs it. It gets the project's secrets (never personal secrets) with `env.request` by the same rules, and the server saves the project's secrets version on the template at that time (#97). Each project secret change increments `projects.secrets_version`. A template with a lower version is out of date: a spawn never copies it, and the server builds it again.
 
 ## Commands
 

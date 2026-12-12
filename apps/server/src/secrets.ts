@@ -95,6 +95,7 @@ export class Secrets {
           );
         }
       }
+      if (scope === "project") await bumpVersion(tx, ownerId);
       return one<{ name: string; updated_at: Date }>(
         tx,
         `INSERT INTO secrets (id, scope, owner_id, name, value_sealed, updated_by, created_at, updated_at)
@@ -122,11 +123,14 @@ export class Secrets {
     name: string,
     actor: { userId: string; ip: string },
   ): Promise<void> {
-    const rows = await this.deps.db.query(
-      "DELETE FROM secrets WHERE scope = $1 AND owner_id = $2 AND name = $3 RETURNING id",
-      [scope, ownerId, name],
-    );
-    if (rows.length === 0) throw notFound();
+    await this.deps.db.transaction(async (tx) => {
+      const rows = await tx.query(
+        "DELETE FROM secrets WHERE scope = $1 AND owner_id = $2 AND name = $3 RETURNING id",
+        [scope, ownerId, name],
+      );
+      if (rows.length === 0) throw notFound();
+      if (scope === "project") await bumpVersion(tx, ownerId);
+    });
     await this.deps.audit.record({
       action: "secret.removed",
       actorUserId: actor.userId,
@@ -144,6 +148,12 @@ export class Secrets {
    * Reserved names are skipped.
    */
   async envFor(hostId: string, huskId: string): Promise<EnvAnswer> {
+    const build = await one(
+      this.deps.db,
+      "SELECT 1 FROM templates WHERE build_job_id = $1",
+      [huskId],
+    );
+    if (build) return this.envForBuild(hostId, huskId);
     const husk = await one<{ project_id: string; creator_user_id: string }>(
       this.deps.db,
       `SELECT t.project_id, t.creator_user_id
@@ -152,15 +162,7 @@ export class Secrets {
          AND t.deleted_at IS NULL`,
       [huskId, hostId],
     );
-    if (!husk) {
-      return {
-        ok: false,
-        error: {
-          code: "husk-not-found",
-          message: "This host has no such husk.",
-        },
-      };
-    }
+    if (!husk) return HUSK_NOT_FOUND;
     const rows = await this.deps.db.query<{
       scope: SecretScope;
       owner_id: string;
@@ -187,6 +189,68 @@ export class Secrets {
     }
     return { ok: true, entries: [...values.values()] };
   }
+
+  /**
+   * Answers `env.request` with a build job's ID in `huskId`, by the rules of
+   * `Templates.token`: only while the build runs and before its
+   * `expires_at`, and only on the host that runs it. Gives the project's
+   * secrets, never personal secrets, without reserved names. It saves the
+   * project's secrets version on the template row in the same transaction.
+   * The project row is locked first, so a secret change waits for this
+   * read, or this read sees the change and its new version.
+   */
+  private async envForBuild(hostId: string, jobId: string): Promise<EnvAnswer> {
+    return this.deps.db.transaction(async (tx) => {
+      const build = await one<{
+        id: string;
+        project_id: string;
+        secrets_version: number;
+      }>(
+        tx,
+        `SELECT tp.id, tp.project_id, p.secrets_version
+         FROM templates tp JOIN projects p ON p.id = tp.project_id
+         WHERE tp.build_job_id = $1 AND tp.host_id = $2 AND tp.state = 'building'
+           AND tp.expires_at > $3 AND p.deleted_at IS NULL
+         FOR UPDATE OF tp FOR SHARE OF p`,
+        [jobId, hostId, this.deps.now()],
+      );
+      if (!build) return HUSK_NOT_FOUND;
+      const rows = await tx.query<{ name: string; value_sealed: string }>(
+        `SELECT name, value_sealed FROM secrets
+         WHERE scope = 'project' AND owner_id = $1 ORDER BY name`,
+        [build.project_id],
+      );
+      const entries: EnvEntry[] = [];
+      for (const row of rows) {
+        if (isReservedEnvName(row.name)) continue;
+        entries.push({
+          name: row.name,
+          value: await this.deps.box.open(
+            row.value_sealed,
+            context("project", build.project_id, row.name),
+          ),
+        });
+      }
+      await tx.query(
+        "UPDATE templates SET secrets_version = $2 WHERE id = $1",
+        [build.id, build.secrets_version],
+      );
+      return { ok: true, entries };
+    });
+  }
+}
+
+const HUSK_NOT_FOUND: EnvAnswer = {
+  ok: false,
+  error: { code: "husk-not-found", message: "This host has no such husk." },
+};
+
+/** Makes the project's templates out of date. Call it in the change's transaction. */
+async function bumpVersion(tx: Db, projectId: string): Promise<void> {
+  await tx.query(
+    "UPDATE projects SET secrets_version = secrets_version + 1 WHERE id = $1",
+    [projectId],
+  );
 }
 
 function checkName(name: string): void {
