@@ -74,16 +74,30 @@ type Turn = {
   id: string; threadId: string; senderUserId: string; text: string;
   status: "queued" | "running" | "completed" | "failed" | "cancelled";
   reason: string | null; // set when status is "failed"
+  waiting: "cap" | "room" | "template" | null; // why a queued turn waits; null when it is not queued
   createdAt: string; startedAt: string | null; endedAt: string | null;
   usage: Usage; // billed to senderUserId
 };
 type Thread = {
   id: string; projectId: string; repo: string; title: string;
   creatorUserId: string; members: User[];
-  husk: { state: "pending" | "creating" | "running" | "paused" | "stopped" | "deleted" | "failed" } | null;
+  husk: {
+    state: "pending" | "creating" | "running" | "paused" | "stopped" | "deleted" | "failed";
+    lastUsedAt: string; // the later of the last agent work and the last interaction
+    stopsAt: string | null; // when a paused husk stops, if nobody uses it first
+    deletesAt: string | null; // when a paused or stopped husk is deleted, if nobody uses it first
+    restored: boolean | null; // false: the husk could not restore its thread's earlier husk, so the agent does not remember earlier turns
+  } | null;
   activeTurnId: string | null; createdAt: string; updatedAt: string;
 };
 ```
+
+**Husk lifecycle.** A running husk pauses when its thread had no agent work for 5 minutes and no interaction for 20 minutes. A message, an open thread stream, the terminal, and a portal are interactions. An open stream keeps a running husk running, but does not wake a paused one; a message wakes it. A husk stops after 1 hour without use, and is deleted after 7 days without use. The server keeps a backup on the host and gives it to the thread's next husk. A husk with a queued or running turn is never paused, stopped, or deleted. To make room for a new husk, the server can stop or delete another user's idle husk, but not one with an interaction in the last 20 minutes. The server settings change these times.
+
+**Waiting turns.** A queued turn has `waiting`:
+- `cap`: the sender already has their cap of running turns, on any thread. The turn holds no host room. It starts when one of the sender's turns ends.
+- `room`: no host has room. It starts when room comes back.
+- `template`: the project's setup template builds.
 
 Usernames match `^[a-z0-9][a-z0-9_-]{1,31}$`, compared in lowercase.
 
@@ -147,7 +161,8 @@ All admin routes need an `active` admin session with recent authentication **(re
 
 | Method and path | Body | Response | Notes |
 | --- | --- | --- | --- |
-| `GET /api/admin/users` | | `{ users: (User & { hasSecondFactor: boolean, createdAt })[] }` | |
+| `GET /api/admin/users` | | `{ users: (User & { hasSecondFactor: boolean, maxConcurrentTurns: number \| null, createdAt })[] }` | `maxConcurrentTurns` null means the server default. |
+| `PUT /api/admin/users/:id/max-concurrent-turns` | `{ maxConcurrentTurns: number \| null }` | `{ maxConcurrentTurns, defaultMaxConcurrentTurns }` | Sets how many turns the user can have running at one time, as the sender, across all threads. 1 to 100, or null for the server default. The audit log records `user.cap-changed`. |
 | `POST /api/admin/users/:id/reset-second-factor` | `{}` | 204 | Removes the user's passkeys, TOTP, and recovery codes, and revokes their sessions. The next login goes to stage `enroll`. |
 | `GET /api/admin/invites` | | `{ invites: { id, createdAt, expiresAt, usedAt, usedByUserId }[] }` | |
 | `POST /api/admin/invites` | `{}` | 201 `{ invite: { id, url, expiresAt } }` | `url` holds the token. It is shown only in this response. |

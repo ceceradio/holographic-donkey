@@ -27,6 +27,13 @@ The model proxy from `packages/model-proxy` is mounted at `/model-proxy` on the 
 | `TRUST_PROXY` | `1` to take the client IP from the last `X-Forwarded-For` entry. Set it only behind Caddy. |
 | `HUSK_TEMPLATE` | The stopped template VM a host copies for a new husk. |
 | `WEB_DIST_DIR` | The built web UI to serve, if any. |
+| `HUSK_PAUSE_AFTER_WORK_SECONDS` | A running husk pauses after this long without agent work (a queued or running turn) and `HUSK_PAUSE_AFTER_INTERACTION_SECONDS` without interaction. Default 300. |
+| `HUSK_PAUSE_AFTER_INTERACTION_SECONDS` | See above. An interaction is a message, an open thread stream, the terminal, or a portal. Default 1200. |
+| `HUSK_STOP_AFTER_SECONDS` | A paused husk stops after this long without use. A stop writes a backup on the host. Default 3600. |
+| `HUSK_DELETE_AFTER_SECONDS` | A stopped husk is deleted after this long without use. The host keeps its backup for the thread's next husk. Default 604800 (7 days). |
+| `HUSK_EVICTION_WINDOW_SECONDS` | When a husk needs room, the server stops or deletes an idle husk, but not one with an interaction in this window. Default 1200. |
+| `HUSK_SWEEP_INTERVAL_SECONDS` | How often the server looks for idle husks. Default 60. |
+| `MAX_CONCURRENT_TURNS` | How many turns a user can have running at one time, as the sender. An admin can set another cap for each user. Default 2. |
 | `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY_FILE` | The GitHub App. Set its callback URL to `<WEB_ORIGIN>/api/github/callback`. |
 
 ## Commands

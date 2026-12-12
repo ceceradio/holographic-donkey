@@ -157,6 +157,7 @@ export function createApp(deps: AppDeps): App {
     github: deps.github,
     githubConnections: githubConnections(partial),
     huskTemplate: config.huskTemplate,
+    settings: config.lifecycle,
     jobTimeoutMs: deps.jobTimeoutMs,
     now,
   });
@@ -173,10 +174,11 @@ export function createApp(deps: AppDeps): App {
     env: (hostId, huskId) => secrets.envFor(hostId, huskId),
     huskState: (hostId, report) => turns.huskState(hostId, report),
     registered: (hostId) => turns.hostRegistered(hostId),
+    capacity: (hostId) => turns.capacityReported(hostId),
     disconnected: () => {},
   };
   turns.onThreadChanged = (threadId) => {
-    void threadView(db, threadId).then((thread) => {
+    void threadView(db, threadId, config.lifecycle).then((thread) => {
       if (thread) events.publish(threadId, { type: "thread", thread });
     });
   };
@@ -445,6 +447,8 @@ export function createApp(deps: AppDeps): App {
     websocket: {
       async open(ws) {
         const { threadId, afterSeq } = ws.data;
+        // An open thread page is an interaction; the sweeper renews it.
+        await turns.husks.touch(threadId);
         const buffered: Parameters<
           Parameters<ThreadEvents["subscribe"]>[1]["send"]
         >[0][] = [];
@@ -479,6 +483,9 @@ export function createApp(deps: AppDeps): App {
       },
       close(ws) {
         ws.data.unsubscribe?.();
+        void turns.husks
+          .touch(ws.data.threadId)
+          .catch((error) => log.error("husk touch failed", { error }));
       },
     },
   };
