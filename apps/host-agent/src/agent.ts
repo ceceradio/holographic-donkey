@@ -1,4 +1,5 @@
 import {
+  type Backup,
   type ControlPlaneMessage,
   decodeControlPlaneMessage,
   decodeStreamFrame,
@@ -36,6 +37,14 @@ import {
   writeEnvFile,
 } from "./husk-files.ts";
 import { JobStore } from "./job-store.ts";
+import {
+  backupFile,
+  DEFAULT_BACKUP_LIMIT_BYTES,
+  removeBackup,
+  restoreBackup,
+  runResume,
+  writeBackup,
+} from "./lifecycle.ts";
 import { buildProjectTemplate, type TemplateDriver } from "./template.ts";
 
 /**
@@ -51,8 +60,6 @@ export const RELAY_SOCKET = "/run/holographic-donkey/relay.sock";
 export const RUNNER_SOCKET = "/run/holographic-donkey/agent-runner.sock";
 /** The lock key for template builds. Husk IDs have no `:`, so no husk uses it. */
 const BUILD_LOCK = "build:";
-export const STOP_NOT_SUPPORTED_REASON =
-  "This host agent cannot stop husks yet (#113).";
 export const NOT_SUPPORTED_REASON =
   "This host agent does not serve terminal and portal channels until phase 3.";
 
@@ -72,6 +79,10 @@ export interface HostAgentOptions {
   driver: HuskDriver & TemplateDriver;
   /** Default: a store in memory only. */
   store?: JobStore;
+  /** Where `stop` writes backups. Default /var/lib/holographic-donkey/backups. */
+  backupDir?: string;
+  /** The size limit of one backup file. Default 100 MiB. */
+  backupLimitBytes?: number;
   relaySocket?: string;
   runnerSocket?: string;
   /** How long a token or env request waits for an answer, across reconnects. Default 30 s. */
@@ -369,33 +380,63 @@ export class HostAgent {
           const entries = running ? undefined : await this.huskEnv(huskId);
           try {
             if (!running) await this.driver.wake(huskId);
+          } catch (error) {
+            // Incus refused the stopped husk's size: the VM did not start,
+            // so it stays stopped and shrunk, and holds no env file to drop.
+            if (error instanceof JobFailure && error.code === "no-capacity") {
+              throw error;
+            }
+            await this.wakeFailed(huskId, error);
+          }
+          try {
             await this.writeEnv(
               huskId,
               entries ?? (await this.huskEnv(huskId)),
             );
           } catch (error) {
-            const outcome = await this.dropOldEnv(huskId);
-            this.setState(
-              huskId,
-              "failed",
-              `wake failed: ${errorMessage(error)}; ${outcome}`,
-            );
-            throw error;
+            await this.wakeFailed(huskId, error);
           }
           this.startRelay(huskId);
           this.setState(huskId, "running");
           void this.sendCapacity();
+          if (!running) await this.resume(huskId);
           return { kind: "wake", huskId };
         });
       case "stop":
-        return Promise.reject(
-          new JobFailure("internal", STOP_NOT_SUPPORTED_REASON),
-        );
+        return this.withLock(huskId, async () => {
+          this.expectState(huskId, ["running", "paused", "stopped"]);
+          let backup: Backup | null = null;
+          // A stop of a stopped husk only makes sure of the shrink.
+          if (this.husks.get(huskId) !== "stopped") {
+            if (this.husks.get(huskId) === "paused") {
+              await this.driver.wake(huskId);
+              this.setState(huskId, "running");
+            }
+            backup = await writeBackup(
+              this.driver,
+              huskId,
+              this.backupFile(huskId),
+              this.options.backupLimitBytes ?? DEFAULT_BACKUP_LIMIT_BYTES,
+            );
+            this.stopRelay(huskId);
+          }
+          await this.driver.stop(huskId);
+          this.setState(huskId, "stopped");
+          void this.sendCapacity();
+          return { kind: "stop", huskId, backup };
+        });
       case "delete":
         return this.withLock(huskId, async () => {
+          if (!this.husks.has(huskId) && !job.keepBackup) {
+            // The husk is gone, such as after a lifecycle delete. A thread
+            // delete still removes its kept backup.
+            removeBackup(this.backupFile(huskId));
+            return { kind: "delete", huskId };
+          }
           this.expectState(huskId);
           this.stopRelay(huskId);
           await this.driver.remove(huskId);
+          if (!job.keepBackup) removeBackup(this.backupFile(huskId));
           this.setState(huskId, "deleted");
           this.husks.delete(huskId);
           void this.sendCapacity();
@@ -429,11 +470,12 @@ export class HostAgent {
       );
     }
     this.setState(huskId, "creating");
+    let restored = false;
     try {
       await this.driver.spawn(huskId, job.template, job.size);
       await installHuskFiles(this.driver, huskId);
-      // The clone token is thrown away after the clone; later git commands
-      // get their own tokens through the credential helper.
+      // The clone token is thrown away after the clone and the restore;
+      // later git commands get their own tokens through the credential helper.
       const answer = await this.requestToken(huskId, {
         kind: "github",
         repo: job.project.repo,
@@ -445,6 +487,16 @@ export class HostAgent {
         );
       }
       await cloneRepo(this.driver, huskId, job.project, answer.token);
+      if (job.restoreFrom) {
+        restored = await restoreBackup(
+          this.driver,
+          huskId,
+          this.backupFile(job.restoreFrom),
+          // The relay does not run yet, so a fetch in the restore needs
+          // the clone's token.
+          answer.token,
+        );
+      }
       await this.writeEnv(huskId, await this.huskEnv(huskId));
       this.startRelay(huskId);
     } catch (error) {
@@ -454,8 +506,38 @@ export class HostAgent {
     }
     this.setState(huskId, "running");
     void this.sendCapacity();
-    // This host agent keeps no backups yet (#113), so it restores none.
-    return { kind: "spawn", huskId, restored: false };
+    await this.resume(huskId);
+    return { kind: "spawn", huskId, restored };
+  }
+
+  private backupFile(huskId: string): string {
+    return backupFile(
+      this.options.backupDir ?? "/var/lib/holographic-donkey/backups",
+      huskId,
+    );
+  }
+
+  /**
+   * Runs `.agents/resume` in a running husk. A resume script that fails to
+   * start does not fail the job: the husk runs, and the log says why.
+   */
+  private async resume(huskId: string): Promise<void> {
+    try {
+      await runResume(this.driver, huskId);
+    } catch (error) {
+      this.log(`.agents/resume in husk ${huskId}: ${errorMessage(error)}`);
+    }
+  }
+
+  /** Marks a husk whose wake failed as failed, after it drops the old env file. */
+  private async wakeFailed(huskId: string, error: unknown): Promise<never> {
+    const outcome = await this.dropOldEnv(huskId);
+    this.setState(
+      huskId,
+      "failed",
+      `wake failed: ${errorMessage(error)}; ${outcome}`,
+    );
+    throw error;
   }
 
   /**
