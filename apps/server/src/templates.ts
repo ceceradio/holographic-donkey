@@ -464,40 +464,51 @@ export class Templates {
       .catch((error) =>
         this.deps.log.error("template build result failed", { jobId, error }),
       )
+      // Also after an error, so that turns that wait for the template do not
+      // stay queued until a host registers again (#142).
+      .then(() => this.kickProject(row.project_id as string))
+      .catch((error) =>
+        this.deps.log.error("waiting turns not started", { jobId, error }),
+      )
       .finally(() => this.watching.delete(jobId));
   }
 
   private async finished(templateId: string, result: JobResult): Promise<void> {
     const ready = result.ok && result.output.kind === "build-template";
-    const done = await one(
-      this.deps.db,
-      `UPDATE templates SET state = $2, name = $3, reason = $4, built_at = $5
+    const done = await this.deps.db.transaction(async (tx) => {
+      const row = await one(
+        tx,
+        `UPDATE templates SET state = $2, name = $3, reason = $4, built_at = $5
        WHERE id = $1 AND state = 'building'
        RETURNING project_id, host_id, base_commit, secrets_version`,
-      [
-        templateId,
-        ready ? "ready" : "failed",
-        result.ok && result.output.kind === "build-template"
-          ? result.output.template
-          : null,
-        result.ok
-          ? ready
-            ? null
-            : "The host answered with another job's output."
-          : result.error.message,
-        this.deps.now(),
-      ],
-    );
+        [
+          templateId,
+          ready ? "ready" : "failed",
+          result.ok && result.output.kind === "build-template"
+            ? result.output.template
+            : null,
+          result.ok
+            ? ready
+              ? null
+              : "The host answered with another job's output."
+            : result.error.message,
+          this.deps.now(),
+        ],
+      );
+      if (row && ready) {
+        // The host agent deletes the project's older template after it saves a new one.
+        await tx.query(
+          `UPDATE templates SET state = 'gone'
+           WHERE project_id = $1 AND host_id = $2 AND state = 'ready' AND id <> $3`,
+          [row.project_id, row.host_id, templateId],
+        );
+      }
+      return row;
+    });
     if (!done) return;
     const projectId = done.project_id as string;
     const hostId = done.host_id as string;
     if (ready) {
-      // The host agent deletes the project's older template after it saves a new one.
-      await this.deps.db.query(
-        `UPDATE templates SET state = 'gone'
-         WHERE project_id = $1 AND host_id = $2 AND state = 'ready' AND id <> $3`,
-        [projectId, hostId, templateId],
-      );
       this.deps.log.info("template ready", { projectId, hostId });
     } else {
       this.deps.log.warn("template build failed", { projectId, hostId });
@@ -525,7 +536,6 @@ export class Templates {
         moved ?? (done.base_commit as string),
       );
     }
-    await this.kickProject(projectId);
   }
 
   /**

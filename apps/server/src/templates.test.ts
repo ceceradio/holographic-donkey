@@ -369,6 +369,68 @@ describe("base branch polling", () => {
     const [second] = builds(host.agent).slice(-1);
     expect(await job(second as string)).toMatchObject({ baseCommit: NEW_HEAD });
   });
+
+  test("an error after a build ends still starts the turns that wait for the template", async () => {
+    const alice = await owner();
+    const host = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+    });
+    const projectId = await project(alice);
+    const threadId = await thread(alice, projectId);
+    await send(alice, threadId);
+    await until(async () => {
+      const [turn] = await turns(alice, threadId);
+      return turn?.status === "queued" && turn.waiting === "template";
+    });
+    await until(() => builds(host.agent).length === 1);
+    // The branch moves, so the end of the build starts a second build, and
+    // that INSERT fails.
+    h.github.heads.set(REPO, NEW_HEAD);
+    await h.app.services.templates.poll();
+    await h.db.exec(`
+      CREATE FUNCTION fail_insert() RETURNS trigger LANGUAGE plpgsql AS
+        $$ BEGIN RAISE EXCEPTION 'probe142 insert failed'; END $$;
+      CREATE TRIGGER fail_insert BEFORE INSERT ON templates
+        FOR EACH ROW EXECUTE FUNCTION fail_insert();
+    `);
+    await until(async () => {
+      host.agent.completeJobs();
+      return spawns(host.agent).length === 1;
+    });
+    expect(h.lines.some((line) => line.includes("probe142"))).toBe(true);
+    expect(builds(host.agent)).toHaveLength(1);
+    expect(
+      (await job(spawns(host.agent)[0] as string)) as unknown,
+    ).toMatchObject({
+      template: `template-${projectId}-${DEFAULT_HEAD.slice(0, 12)}-s0`,
+    });
+  });
+
+  test("an error in the update that marks older templates gone also undoes the ready update", async () => {
+    const alice = await owner();
+    const projectId = await project(alice);
+    await connectHost(h, "host-1");
+    const old = await readyTemplate(h, projectId, "host-1", "tpl-old");
+    await h.db.exec(`
+      CREATE FUNCTION fail_gone() RETURNS trigger LANGUAGE plpgsql AS
+        $$ BEGIN RAISE EXCEPTION 'probe142 gone failed'; END $$;
+      CREATE TRIGGER fail_gone BEFORE UPDATE ON templates
+        FOR EACH ROW WHEN (NEW.state = 'gone') EXECUTE FUNCTION fail_gone();
+    `);
+    const ok = await alice.client.req(
+      "POST",
+      `/api/projects/${projectId}/rebuild`,
+      {},
+    );
+    expect(ok.status).toBe(202);
+    await until(() => h.lines.some((line) => line.includes("probe142")));
+    const rows = await h.db.query<{ id: string; state: string }>(
+      "SELECT id, state FROM templates WHERE project_id = $1 ORDER BY created_at",
+      [projectId],
+    );
+    expect(rows.map((row) => row.state)).toEqual(["ready", "building"]);
+    expect(rows[0]?.id).toBe(old);
+  });
 });
 
 describe("build tokens", () => {
