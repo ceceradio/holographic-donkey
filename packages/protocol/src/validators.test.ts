@@ -842,6 +842,58 @@ test("env messages travel only from the host agent to the control plane and back
   expect(HostMessageSchema.safeParse(response).success).toBe(false);
 });
 
+test("restoreFrom takes only a husk ID, never a path", () => {
+  const job = (restoreFrom: string) => ({
+    type: "job",
+    jobId: "job-7",
+    job: {
+      kind: "spawn",
+      huskId: "husk-2",
+      project,
+      template: "template-project-1",
+      size: project.huskSize,
+      gpus: 0,
+      restoreFrom,
+    },
+  });
+  for (const id of ["husk-1", "0b9f6c2e-4a7d-4e1b-9c3a-2f5d8e6b1a90", "a_b"]) {
+    expect(JobMessageSchema.safeParse(job(id)).success).toBe(true);
+  }
+  for (const id of [
+    "../jobs.json",
+    "..",
+    ".",
+    "/etc/passwd",
+    "a/b",
+    "a\\b",
+    "husk-1.bak",
+    "~husk",
+    "husk 1",
+    "husk-1\n",
+    "a".repeat(129),
+  ]) {
+    expect(JobMessageSchema.safeParse(job(id)).success).toBe(false);
+  }
+});
+
+test("a stop output names only the known dropped parts", () => {
+  const result = (dropped: string[]) => ({
+    type: "job.result",
+    jobId: "job-8",
+    result: {
+      ok: true,
+      output: { kind: "stop", huskId: "husk-1", backup: { bytes: 1, dropped } },
+    },
+  });
+  expect(
+    JobResultMessageSchema.safeParse(result(["untracked", "orb-backup"]))
+      .success,
+  ).toBe(true);
+  expect(JobResultMessageSchema.safeParse(result(["session"])).success).toBe(
+    false,
+  );
+});
+
 test("control messages reject unknown fields, so a typo fails loudly", () => {
   expect(
     JobAckSchema.safeParse({ type: "job.ack", jobId: "j", jobID: "j" }).success,

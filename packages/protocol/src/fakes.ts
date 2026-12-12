@@ -118,7 +118,12 @@ export interface FakeHostAgentOptions {
   hostId: string;
   hostAgentVersion?: string;
   protocolVersion?: number;
-  capacity?: Capacity;
+  /**
+   * What the host reports in `capacity`, after `register.accepted` and
+   * after each `stop` and `delete`. A function can give a new value each
+   * time, such as more free memory after a stop. Default: 16 CPUs, 62 GiB.
+   */
+  capacity?: Capacity | (() => Capacity);
   /** When false, jobs keep running until `completeJobs()`. Default true. */
   autoComplete?: boolean;
   /** Answers `exec` jobs. Default: exit code 0, the command echoed on stdout. */
@@ -144,6 +149,11 @@ export interface FakeHostAgentOptions {
    * template. Default: every template exists.
    */
   templates?: string[];
+  /**
+   * Fails a job before it runs, such as a `wake` or a `spawn` with
+   * `no-capacity`. Return undefined to run the job. Default: no failures.
+   */
+  fail?: (job: Job) => JobError | undefined;
   /** Serves a channel the control plane opens. Default: echo every byte back. */
   onStream?: (open: StreamOpen, channel: StreamChannel) => void;
 }
@@ -282,10 +292,7 @@ export class FakeHostAgent {
     if (this.channels.handle(message)) return;
     switch (message.type) {
       case "register.accepted":
-        this.send({
-          type: "capacity",
-          capacity: this.options.capacity ?? defaultCapacity,
-        });
+        this.sendCapacity();
         for (const jobId of this.unacked) this.sendResult(jobId);
         this.registered?.(message);
         return;
@@ -346,7 +353,20 @@ export class FakeHostAgent {
     if (result) this.send({ type: "job.result", jobId, result });
   }
 
+  private sendCapacity(): void {
+    const { capacity } = this.options;
+    this.send({
+      type: "capacity",
+      capacity:
+        typeof capacity === "function"
+          ? capacity()
+          : (capacity ?? defaultCapacity),
+    });
+  }
+
   private run(job: Job): JobResult {
+    const error = this.options.fail?.(job);
+    if (error) return { ok: false, error };
     if (job.kind === "build-template") {
       const result = this.options.buildTemplate?.(job) ?? {
         ok: true,
@@ -365,6 +385,15 @@ export class FakeHostAgent {
       ok: false,
       error: { code, message },
     });
+    if (
+      job.kind === "delete" &&
+      !job.keepBackup &&
+      (!state || state === "deleted")
+    ) {
+      // Removes a backup that a lifecycle delete kept.
+      this.backups.delete(job.huskId);
+      return { ok: true, output: { kind: "delete", huskId: job.huskId } };
+    }
     if (job.kind !== "spawn" && (!state || state === "deleted")) {
       return fail("husk-not-found", `no husk ${job.huskId}`);
     }
@@ -383,7 +412,7 @@ export class FakeHostAgent {
           output: {
             kind: "spawn",
             huskId: job.huskId,
-            // A restore uses the backup up.
+            // A restore deletes the backup, so a second restore finds none.
             restored:
               job.restoreFrom !== undefined &&
               this.backups.delete(job.restoreFrom),
@@ -411,6 +440,7 @@ export class FakeHostAgent {
             : this.options.backup(job);
         if (backup) this.backups.set(job.huskId, backup);
         this.setState(job.huskId, "stopped");
+        this.sendCapacity();
         return {
           ok: true,
           output: { kind: "stop", huskId: job.huskId, backup },
@@ -419,6 +449,7 @@ export class FakeHostAgent {
       case "delete":
         if (!job.keepBackup) this.backups.delete(job.huskId);
         this.setState(job.huskId, "deleted");
+        this.sendCapacity();
         return { ok: true, output: { kind: "delete", huskId: job.huskId } };
       case "exec": {
         if (state !== "running") {

@@ -287,6 +287,83 @@ test("a thread delete removes the backup, and a stopped husk cannot stop again",
   });
 });
 
+test("a thread delete after a lifecycle delete removes the kept backup", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-1",
+    keepBackup: true,
+  });
+  expect(host.backups.has("husk-1")).toBe(true);
+
+  expect(
+    await cp.sendJob("chocolate", { kind: "delete", huskId: "husk-1" }),
+  ).toEqual({ ok: true, output: { kind: "delete", huskId: "husk-1" } });
+  // A delete of a husk the host never had also succeeds.
+  expect(
+    (await cp.sendJob("chocolate", { kind: "delete", huskId: "husk-9" })).ok,
+  ).toBe(true);
+  // With keepBackup, a missing husk is still an error.
+  const keep = await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-9",
+    keepBackup: true,
+  });
+  expect(keep.ok || keep.error.code).toBe("husk-not-found");
+
+  const restore = await cp.sendJob("chocolate", {
+    ...spawn,
+    huskId: "husk-2",
+    restoreFrom: "husk-1",
+  });
+  expect(restore.ok && restore.output).toEqual({
+    kind: "spawn",
+    huskId: "husk-2",
+    restored: false,
+  });
+});
+
+test("a wake fails with no-capacity until a stop frees room, and the host reports the new capacity", async () => {
+  let freeMiB = 2048;
+  const capacity = () => ({
+    cpus: { total: 4, free: 2 },
+    memoryMiB: { total: 4096, free: freeMiB },
+    diskGiB: { total: 50, free: 30 },
+    gpus: [],
+  });
+  const host = new FakeHostAgent({
+    hostId: "chocolate",
+    capacity,
+    fail: (job) =>
+      job.kind === "wake" && freeMiB < 4096
+        ? { code: "no-capacity", message: "no room to set the size back" }
+        : undefined,
+  });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  await settle();
+  expect(cp.capacity.get("chocolate")?.memoryMiB.free).toBe(2048);
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+
+  const wake = { kind: "wake", huskId: "husk-1" } as const;
+  const refused = await cp.sendJob("chocolate", wake);
+  expect(refused.ok || refused.error.code).toBe("no-capacity");
+  expect(host.husks.get("husk-1")).toBe("stopped");
+
+  // The control plane evicts another husk; the host then has room.
+  await cp.sendJob("chocolate", { ...spawn, huskId: "husk-2" });
+  freeMiB = 4096;
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-2" });
+  await settle();
+  expect(cp.capacity.get("chocolate")?.memoryMiB.free).toBe(4096);
+  expect((await cp.sendJob("chocolate", wake)).ok).toBe(true);
+});
+
 test("a spawn from a template the host does not have fails with no-template until a build makes it", async () => {
   const host = new FakeHostAgent({ hostId: "chocolate", templates: [] });
   const cp = new FakeControlPlane();

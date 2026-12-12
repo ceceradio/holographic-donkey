@@ -108,6 +108,15 @@ export type CapacityMessage = z.infer<typeof CapacityMessageSchema>;
 
 // Jobs
 
+/**
+ * A husk ID that can name a backup: letters, digits, `-`, and `_`, as in the
+ * UUIDs the control plane makes. It has no `.` or `/`, so it cannot be a
+ * path. The host agent still never uses an ID as a path (see `stop`).
+ */
+export const HuskIdSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9_-]{1,128}$/, "expected letters, digits, - and _");
+
 export const SpawnJobSchema = z.strictObject({
   kind: z.literal("spawn"),
   huskId: IdSchema,
@@ -118,13 +127,14 @@ export const SpawnJobSchema = z.strictObject({
   /** How many GPUs to pass through. 0 for none. */
   gpus: z.int().min(0),
   /**
-   * The ID of an earlier husk of the same thread. The host agent restores
-   * that husk's backup (see `stop`) as the `husk` user after the clone, and
-   * then deletes the backup. The output's `restored` says if it did. If the
-   * host has no backup for that husk, the spawn still succeeds, with
-   * `restored: false`.
+   * The ID of an earlier husk of the same thread. The control plane sends
+   * only such an ID, never the ID of another thread's husk. The host agent
+   * finds the backup file from a hash of this ID (see `stop`), restores it
+   * as the `husk` user after the clone, and then deletes the backup. The
+   * output's `restored` says if it did. If the host has no backup for that
+   * husk, the spawn still succeeds, with `restored: false`.
    */
-  restoreFrom: IdSchema.optional(),
+  restoreFrom: HuskIdSchema.optional(),
 });
 export const PauseJobSchema = z.strictObject({
   kind: z.literal("pause"),
@@ -142,8 +152,11 @@ export const WakeJobSchema = z.strictObject({
 });
 /**
  * Stops a running or paused husk, in this order:
- * 1. Back up the husk to the host's state directory. The backup replaces
- *    the husk's earlier backup. A paused husk is resumed for the backup.
+ * 1. Back up the husk to one file in the backups directory under the host
+ *    agent's state directory. The host agent names the file from a hash of
+ *    the husk ID, as it names VMs, and never uses the ID as a path. The
+ *    backup replaces the husk's earlier backup. A paused husk is resumed
+ *    for the backup.
  * 2. Stop the VM.
  * 3. Shrink its quota: save its size on the instance, and set it to
  *    256 MiB and 1 CPU, so a stopped husk holds little of the project's
@@ -157,6 +170,11 @@ export const StopJobSchema = z.strictObject({
  * Deletes a husk. With `keepBackup`, the host agent keeps the husk's backup
  * for a later `spawn` with `restoreFrom`, as when the control plane deletes
  * an idle husk. Without it, the backup goes too, as when a thread is deleted.
+ *
+ * Without `keepBackup`, the job removes the husk's backup also when the husk
+ * does not exist or is already deleted, and then succeeds. So a thread
+ * delete after a lifecycle delete removes the kept backup. With
+ * `keepBackup`, a husk that does not exist fails with `husk-not-found`.
  */
 export const DeleteJobSchema = z.strictObject({
   kind: z.literal("delete"),
@@ -234,17 +252,25 @@ export type JobMessage = z.infer<typeof JobMessageSchema>;
 const HuskJobOutputSchema = (kind: "pause" | "wake" | "delete") =>
   z.strictObject({ kind: z.literal(kind), huskId: IdSchema });
 
+/**
+ * A part of a backup that the host agent can drop to stay under the host's
+ * size limit: `untracked` (untracked files that git does not ignore), and
+ * `orb-backup` (`.amp/in/orb-backup/`).
+ */
+export const BackupPartSchema = z.enum(["untracked", "orb-backup"]);
+export type BackupPart = z.infer<typeof BackupPartSchema>;
+
 /** The backup that a `stop` wrote. */
 export const BackupSchema = z.strictObject({
   /** The size of the backup file. */
   bytes: z.int().min(0),
   /**
    * The parts left out to stay under the host's size limit, in the order
-   * the host agent dropped them: `untracked` (untracked files that git does
-   * not ignore), then `orb-backup` (`.amp/in/orb-backup/`). Git refs and the
-   * Claude Code session are never dropped. Empty when nothing was dropped.
+   * the host agent dropped them: `untracked`, then `orb-backup`. Git refs
+   * and the Claude Code session are never dropped. Empty when nothing was
+   * dropped.
    */
-  dropped: z.array(z.string().min(1)),
+  dropped: z.array(BackupPartSchema),
 });
 export type Backup = z.infer<typeof BackupSchema>;
 
