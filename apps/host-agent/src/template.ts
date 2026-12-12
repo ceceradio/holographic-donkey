@@ -1,4 +1,10 @@
-import type { HuskSize, Job } from "@holographic-donkey/protocol";
+import {
+  type EnvEntry,
+  formatEnvFile,
+  HUSK_ENV_PATH,
+  type HuskSize,
+  type Job,
+} from "@holographic-donkey/protocol";
 import runnerUnit from "../../../husk/agent-runner.service" with {
   type: "text",
 };
@@ -16,10 +22,17 @@ import relayBridge from "../../../husk/relay-bridge.mjs" with { type: "text" };
 import type { HuskDriver } from "./driver.ts";
 import {
   cloneRepo,
+  ENV_FILE_TIMEOUT_MS,
   HUSK_FILES,
   installHuskFiles,
   REPO_DIR,
 } from "./husk-files.ts";
+
+/**
+ * The project's secrets for `.agents/setup` in a build VM (#80 D8). `/run` is
+ * a tmpfs, and the setup wrapper deletes the file before setup starts.
+ */
+export const SETUP_ENV_PATH = "/run/holographic-donkey/setup.env";
 
 export type BuildTemplateJob = Extract<Job, { kind: "build-template" }>;
 
@@ -102,19 +115,22 @@ export interface BuildOptions {
   job: BuildTemplateJob;
   /** Gets a read token for the clone from the control plane. */
   cloneToken: () => Promise<string>;
+  /** Gets the project's secrets for setup from the control plane. */
+  secrets: () => Promise<EnvEntry[]>;
   log: (message: string) => void;
 }
 
 /**
  * Builds the project's template at `job.baseCommit`: copies the base VM,
- * clones the repo, runs `.agents/setup` as root, checks CHECKED_FILES, and
- * keeps the stopped VM as the template. Then it deletes the project's older
- * templates. A failed build deletes its VM and saves no template. Returns
- * the template's name. The caller runs one build at a time.
+ * clones the repo, runs `.agents/setup` as root with the project's secrets,
+ * checks CHECKED_FILES, deletes the env files, and keeps the stopped VM as
+ * the template. Then it deletes the project's older templates. A failed
+ * build deletes its VM and saves no template. Returns the template's name.
+ * The caller runs one build at a time.
  */
 export async function buildProjectTemplate(
   driver: HuskDriver & TemplateDriver,
-  { jobId, job, cloneToken, log }: BuildOptions,
+  { jobId, job, cloneToken, secrets, log }: BuildOptions,
 ): Promise<string> {
   const template = templateName(job);
   const state = await driver.templateState(template);
@@ -135,14 +151,22 @@ export async function buildProjectTemplate(
     log(`cloning ${job.project.repo} at ${job.baseCommit}`);
     await cloneRepo(driver, buildId, job.project, await cloneToken());
     await checkout(driver, buildId, job);
-    // #98 adds env.request and the setup wrapper here.
-    await runSetup(driver, buildId, log);
+    let entries: EnvEntry[];
+    try {
+      entries = await secrets();
+    } catch (error) {
+      throw new Error(
+        `getting the project's secrets for .agents/setup failed: ${errorMessage(error)}`,
+      );
+    }
+    await writeSetupEnv(driver, buildId, entries);
+    await runSetup(driver, buildId, entries, log);
     await checkFiles(
       driver,
       buildId,
       (path) => `.agents/setup changed ${path}`,
     );
-    // #98 deletes the env files here.
+    await removeEnvFiles(driver, buildId);
     await driver.saveTemplate(buildId, template, {
       projectId: job.project.id,
       baseUuid,
@@ -187,23 +211,65 @@ async function checkout(
   }
 }
 
+// Writes SETUP_ENV_PATH as root with mode 0600. The text comes on stdin.
+const WRITE_SETUP_ENV_SCRIPT = `set -eu
+mkdir -p -- "$(dirname -- "$1")"
+umask 077
+rm -f -- "$1"
+cat > "$1"`;
+
 /**
- * Runs `.agents/setup` if the repo has one. The husk user has no sudo, so
- * setup runs as root, with husk's home, so it can install packages. Then
- * husk gets back everything setup wrote there.
+ * Writes the project's secrets to SETUP_ENV_PATH in the build VM with
+ * `formatEnvFile()`. The values go on stdin only, and an error names the
+ * step, never a value.
+ */
+async function writeSetupEnv(
+  driver: HuskDriver,
+  buildId: string,
+  entries: readonly EnvEntry[],
+): Promise<void> {
+  const output = await driver.exec(
+    buildId,
+    ["bash", "-c", WRITE_SETUP_ENV_SCRIPT, "bash", SETUP_ENV_PATH],
+    {
+      user: "root",
+      stdin: formatEnvFile(entries),
+      timeoutMs: ENV_FILE_TIMEOUT_MS,
+    },
+  );
+  if (output.exitCode !== 0) {
+    throw new Error(
+      `writing ${SETUP_ENV_PATH} failed: ${output.stderr.trim() || `exit code ${output.exitCode}`}`,
+    );
+  }
+}
+
+// The setup wrapper (#80 D8). It exports the entries of the env file, deletes
+// the file, then starts setup. The values are never in a command's arguments,
+// on the host or in the VM.
+const SETUP_SCRIPT = `set -a
+. "$1" || { echo "cannot read $1" >&2; exit 1; }
+set +a
+rm -f -- "$1"
+if [ -x .agents/setup ]; then exec ./.agents/setup; fi
+echo 'no .agents/setup'`;
+
+/**
+ * Runs `.agents/setup` if the repo has one, with the entries of
+ * SETUP_ENV_PATH in its environment. The husk user has no sudo, so setup
+ * runs as root, with husk's home, so it can install packages. Then husk gets
+ * back everything setup wrote there. Setup can print a value, so its output
+ * goes to the log and to an error only after `maskSecrets()`.
  */
 async function runSetup(
   driver: HuskDriver,
   buildId: string,
+  entries: readonly EnvEntry[],
   log: (message: string) => void,
 ): Promise<void> {
   const setup = await driver.exec(
     buildId,
-    [
-      "bash",
-      "-c",
-      "if [ -x .agents/setup ]; then ./.agents/setup; else echo 'no .agents/setup'; fi",
-    ],
+    ["bash", "-c", SETUP_SCRIPT, "bash", SETUP_ENV_PATH],
     {
       user: "root",
       cwd: REPO_DIR,
@@ -211,10 +277,10 @@ async function runSetup(
       timeoutMs: 30 * 60_000,
     },
   );
-  log(tail(setup.stdout));
+  log(tail(maskSecrets(setup.stdout, entries)));
   if (setup.exitCode !== 0) {
     throw new Error(
-      `.agents/setup failed with exit code ${setup.exitCode}: ${tail(setup.stderr)}`,
+      `.agents/setup failed with exit code ${setup.exitCode}: ${tail(maskSecrets(setup.stderr, entries))}`,
     );
   }
   const chown = await driver.exec(
@@ -254,6 +320,53 @@ async function checkFiles(
       );
     }
   }
+}
+
+/**
+ * Deletes the env files before the save, so the template has none (#80 D8).
+ * Setup could have written `HUSK_ENV_PATH`, and a husk gets its own at spawn.
+ */
+async function removeEnvFiles(
+  driver: HuskDriver,
+  buildId: string,
+): Promise<void> {
+  const output = await driver.exec(
+    buildId,
+    ["rm", "-rf", "--", SETUP_ENV_PATH, HUSK_ENV_PATH],
+    { user: "root", timeoutMs: ENV_FILE_TIMEOUT_MS },
+  );
+  if (output.exitCode !== 0) {
+    throw new Error(
+      `deleting ${SETUP_ENV_PATH} and ${HUSK_ENV_PATH} before the save failed: ${output.stderr.trim() || `exit code ${output.exitCode}`}`,
+    );
+  }
+}
+
+/**
+ * Replaces each secret value in setup's output with `[secret NAME]`, and
+ * each line of a value with more than one line, in one pass with the
+ * longest first. Call it before `tail()`, so a cut does not leave part of a
+ * value. A value that setup changed, such as in base64, is not found (#91).
+ */
+function maskSecrets(text: string, entries: readonly EnvEntry[]): string {
+  const names = new Map<string, string>();
+  for (const { name, value } of entries) {
+    // `\r\n` too, so a line printed without its `\r` is found.
+    const lines = value.includes("\n") ? value.split(/\r?\n/) : [];
+    for (const part of [value, ...lines]) {
+      if (part.trim() !== "" || part === value) names.set(part, name);
+    }
+  }
+  names.delete("");
+  if (names.size === 0) return text;
+  const pattern = [...names.keys()]
+    .sort((a, b) => b.length - a.length)
+    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("|");
+  return text.replace(
+    new RegExp(pattern, "g"),
+    (part) => `[secret ${names.get(part)}]`,
+  );
 }
 
 /** The end of a command's output, for an error message or the log. */
