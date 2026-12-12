@@ -128,8 +128,12 @@ export type AnthropicCredential = {
   last4: string;
   updatedAt: string;
 };
-/** A personal or project secret. The API never sends its value. */
-export type SecretInfo = { name: string; updatedAt: string };
+/**
+ * A personal or project secret. The API never sends its value. `reserved` is
+ * true for a name that became reserved after the server stored the secret;
+ * the server never sends such a secret to a husk.
+ */
+export type SecretInfo = { name: string; updatedAt: string; reserved: boolean };
 export type AdminUser = User & {
   hasSecondFactor: boolean;
   /** How many turns the user can run at one time. Null: the server default. */

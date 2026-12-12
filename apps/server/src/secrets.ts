@@ -4,6 +4,8 @@ import {
   EnvNameSchema,
   EnvValueSchema,
   isReservedEnvName,
+  RESERVED_ENV_NAME_PREFIXES,
+  RESERVED_ENV_NAMES,
 } from "@holographic-donkey/protocol";
 import type { AuditLog } from "./audit.ts";
 import type { SecretBox } from "./crypto.ts";
@@ -25,6 +27,14 @@ export interface SecretInfo {
   updatedAt: string;
 }
 
+/**
+ * A secret in a list. `reserved` is true for a name that became reserved
+ * after the secret was stored (#119). Such a secret never goes to a husk.
+ */
+export interface SecretListItem extends SecretInfo {
+  reserved: boolean;
+}
+
 const context = (scope: SecretScope, ownerId: string, name: string) =>
   `secret:${scope}:${ownerId}:${name}`;
 
@@ -43,13 +53,16 @@ export class Secrets {
     },
   ) {}
 
-  /** Names and update times. Never values. */
-  async list(scope: SecretScope, ownerId: string): Promise<SecretInfo[]> {
+  /** Names, update times, and reserved marks. Never values. */
+  async list(scope: SecretScope, ownerId: string): Promise<SecretListItem[]> {
     const rows = await this.deps.db.query<{ name: string; updated_at: Date }>(
       "SELECT name, updated_at FROM secrets WHERE scope = $1 AND owner_id = $2 ORDER BY name",
       [scope, ownerId],
     );
-    return rows.map(toInfo);
+    return rows.map((row) => ({
+      ...toInfo(row),
+      reserved: isReservedEnvName(row.name),
+    }));
   }
 
   /** Adds or replaces a secret. Throws 400 or 409 errors without the value. */
@@ -272,6 +285,12 @@ async function bumpVersion(tx: Db, projectId: string): Promise<void> {
   );
 }
 
+/** "a, b, or c" */
+const orList = (items: readonly string[]) =>
+  new Intl.ListFormat("en-US", { type: "disjunction" }).format(items);
+
+const RESERVED_NAMES_RULE = `Names cannot be ${orList(RESERVED_ENV_NAMES)}, or start with ${orList(RESERVED_ENV_NAME_PREFIXES)}.`;
+
 function checkName(name: string): void {
   if (!EnvNameSchema.safeParse(name).success) {
     throw new HttpError(
@@ -282,7 +301,7 @@ function checkName(name: string): void {
   if (isReservedEnvName(name)) {
     throw new HttpError(
       "reserved-name",
-      `The name ${name} is reserved. Names cannot be HOME, PATH, USER, LOGNAME, or SHELL, or start with HD_, ANTHROPIC_, or CLAUDE_.`,
+      `The name ${name} is reserved. ${RESERVED_NAMES_RULE}`,
     );
   }
 }

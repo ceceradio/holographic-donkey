@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
+import { isReservedEnvName } from "@holographic-donkey/protocol";
 import { api } from "../api.ts";
 import {
   button,
@@ -18,7 +19,13 @@ const path = "/api/projects/proj-1/secrets";
 const at = "2026-12-10T00:00:00Z";
 const list = (...names: string[]) => ({
   status: 200,
-  body: { secrets: names.map((name) => ({ name, updatedAt: at })) },
+  body: {
+    secrets: names.map((name) => ({
+      name,
+      updatedAt: at,
+      reserved: isReservedEnvName(name),
+    })),
+  },
 });
 
 let net: FakeFetch;
@@ -110,6 +117,25 @@ describe("secrets editor", () => {
     await settle();
     expect(net.sent(`DELETE ${path}/DEPLOY_KEY`)).toHaveLength(1);
     expect(page.textContent).not.toContain("DEPLOY_KEY");
+  });
+
+  test("marks a secret with a reserved name, and lets the user delete it", async () => {
+    net.answer(`GET ${path}`, list("NPM_TOKEN", "PS1"));
+    const page = await render(<SecretsEditor path={path} about="About." />);
+    await settle();
+    const mark = "Not sent to husks: this name is reserved.";
+    expect(row(page, "PS1").textContent).toContain(mark);
+    expect(row(page, "NPM_TOKEN").textContent).not.toContain(mark);
+    // The server refuses a new value for the name, so only Delete is offered.
+    expect(() => button(row(page, "PS1"), "Replace")).toThrow();
+    button(row(page, "NPM_TOKEN"), "Replace");
+
+    net.answer(`DELETE ${path}/PS1`, { status: 204 });
+    net.answer(`GET ${path}`, list("NPM_TOKEN"));
+    await step(() => button(row(page, "PS1"), "Delete").click());
+    await settle();
+    expect(net.sent(`DELETE ${path}/PS1`)).toHaveLength(1);
+    expect(page.textContent).not.toContain(mark);
   });
 
   test("keeps the value and shows the reason when the server refuses it", async () => {

@@ -19,7 +19,8 @@ import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
 //
 // Seed accounts, all with the password FAKE_PASSWORD:
 // - alice: admin, TOTP and a passkey, GitHub and an Anthropic credential,
-//   and a project with the secret NPM_TOKEN.
+//   and a project with the secret NPM_TOKEN and the reserved secret PS1, stored
+//   before PS1 became reserved.
 // - bob: TOTP and an Anthropic credential, no GitHub.
 // - carol: no second factor, so login goes to stage `enroll`.
 // Every 6-digit TOTP code except 000000 is valid, one time per 30 seconds.
@@ -369,6 +370,7 @@ export function createFakeApi({
     secretScope("project", "proj-1"),
     new Map([
       ["NPM_TOKEN", { value: "npm-token-not-real", updatedAt: created }],
+      ["PS1", { value: "ps1-not-real", updatedAt: created }],
     ]),
   );
   const recordedUsage = (usage: Record<string, unknown>): Usage => {
@@ -973,6 +975,7 @@ export function createFakeApi({
   const secretView = (name: string, secret: FakeSecret) => ({
     name,
     updatedAt: secret.updatedAt,
+    reserved: isReservedEnvName(name),
   });
   const listSecrets = (scope: string) =>
     json(200, {

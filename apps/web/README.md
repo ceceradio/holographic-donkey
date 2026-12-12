@@ -12,7 +12,7 @@ The fake has three accounts, each with the password `periwinkle-notes-2026`:
 
 | Username | Has |
 | --- | --- |
-| `alice` | Admin, an authenticator app and a passkey, GitHub, an Anthropic credential, a project with the secret `NPM_TOKEN` and a ready setup template, a project whose template build failed, the recorded thread shared with Bob, and one thread for each husk lifecycle state |
+| `alice` | Admin, an authenticator app and a passkey, GitHub, an Anthropic credential, a project with the secret `NPM_TOKEN`, the secret `PS1` with a name that became reserved after it was stored, and a ready setup template, a project whose template build failed, the recorded thread shared with Bob, and one thread for each husk lifecycle state |
 | `bob` | An authenticator app and an Anthropic credential, no GitHub, and a cap of 1 running turn. His turn on "Bob's long refactor" runs until someone cancels it, so his turn on "Bob's docs pass" waits for the cap. |
 | `carol` | No second factor, so login goes to setup |
 
