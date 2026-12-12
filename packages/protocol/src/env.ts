@@ -21,13 +21,27 @@ export const EnvNameSchema = z
     "expected a letter or _, then up to 127 letters, digits, or _",
   );
 
-/** Names a secret may not have, because a husk or Holographic Donkey sets them. */
+/**
+ * Names a secret may not have. A husk or Holographic Donkey sets the first
+ * five. Bash handles the others specially when a shell sources the env file
+ * (#109): an assignment to `RANDOM`, `SRANDOM`, `OPTIND`, or `HISTCMD`
+ * calculates the value as arithmetic, so a value such as `a[$(cmd)]` runs
+ * `cmd`. `SHELLOPTS` and `BASHOPTS` are read-only, and `SHELLOPTS` after
+ * `POSIXLY_CORRECT` ends the shell.
+ */
 export const RESERVED_ENV_NAMES = [
   "HOME",
   "PATH",
   "USER",
   "LOGNAME",
   "SHELL",
+  "RANDOM",
+  "SRANDOM",
+  "OPTIND",
+  "HISTCMD",
+  "SHELLOPTS",
+  "BASHOPTS",
+  "POSIXLY_CORRECT",
 ] as const;
 
 /** Prefixes a secret's name may not start with. `ANTHROPIC_` keeps model calls on the model proxy. */

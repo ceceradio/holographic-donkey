@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -102,6 +102,56 @@ test("reserved names cover the proxy settings and the husk's own variables", () 
   // Only exact names and prefixes, matched with case.
   for (const name of ["HOMEDIR", "MY_PATH", "home", "anthropic_key", "HD"]) {
     expect(isReservedEnvName(name)).toBe(false);
+  }
+});
+
+test("reserved names cover the bash names whose assignment runs code or ends the shell (#109)", () => {
+  for (const name of [
+    "RANDOM",
+    "SRANDOM",
+    "OPTIND",
+    "HISTCMD",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "POSIXLY_CORRECT",
+  ]) {
+    expect(isReservedEnvName(name)).toBe(true);
+    // Bash names match with case, as the rule does: these are ordinary names.
+    expect(isReservedEnvName(name.toLowerCase())).toBe(false);
+    expect(isReservedEnvName(`${name}_X`)).toBe(false);
+  }
+  // #109 decided not to reserve LD_*.
+  expect(isReservedEnvName("LD_PRELOAD")).toBe(false);
+  expect(isReservedEnvName("LD_LIBRARY_PATH")).toBe(false);
+});
+
+test("bash runs no code from a value for any bash variable name that is not reserved", () => {
+  const dir = mkdtempSync(join(tmpdir(), "env-test-"));
+  try {
+    const names = Bun.spawnSync(["bash", "--norc", "-c", "compgen -v"], {
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    })
+      .stdout.toString()
+      .split("\n")
+      .filter((name) => name !== "" && !isReservedEnvName(name));
+    expect(names).toContain("SECONDS");
+    const marker = join(dir, "ran");
+    for (const name of names) {
+      const file = join(dir, "env");
+      writeFileSync(
+        file,
+        formatEnvFile([{ name, value: `a[$(touch ${marker})]` }]),
+      );
+      const run = Bun.spawnSync(
+        ["bash", "--norc", "-c", 'set -a; . "$1"; set +a', "bash", file],
+        { env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } },
+      );
+      // Read-only names such as UID print an error, and the shell goes on.
+      expect({ name, exitCode: run.exitCode }).toEqual({ name, exitCode: 0 });
+      expect({ name, ran: existsSync(marker) }).toEqual({ name, ran: false });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
