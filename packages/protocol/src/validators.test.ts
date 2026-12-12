@@ -237,6 +237,54 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
     },
   ],
   [
+    "job (build-template with a negative secrets version)",
+    JobMessageSchema,
+    {
+      type: "job",
+      jobId: "job-6",
+      job: {
+        kind: "build-template",
+        project,
+        baseCommit: "a".repeat(40),
+        secretsVersion: 1,
+      },
+    },
+    {
+      type: "job",
+      jobId: "job-6",
+      job: {
+        kind: "build-template",
+        project,
+        baseCommit: "a".repeat(40),
+        secretsVersion: -1,
+      },
+    },
+  ],
+  [
+    "job (build-template with a fractional secrets version)",
+    JobMessageSchema,
+    {
+      type: "job",
+      jobId: "job-6",
+      job: {
+        kind: "build-template",
+        project,
+        baseCommit: "a".repeat(40),
+        secretsVersion: 1,
+      },
+    },
+    {
+      type: "job",
+      jobId: "job-6",
+      job: {
+        kind: "build-template",
+        project,
+        baseCommit: "a".repeat(40),
+        secretsVersion: 1.5,
+      },
+    },
+  ],
+  [
     "job.result (build-template)",
     JobResultMessageSchema,
     {

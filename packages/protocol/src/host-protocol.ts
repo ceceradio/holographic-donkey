@@ -136,6 +136,7 @@ export const ExecJobSchema = z.strictObject({
   /** The program and its arguments, run without a shell. */
   command: z.array(z.string()).min(1),
   cwd: z.string().min(1).optional(),
+  /** Never a secret value. Secrets reach a husk only through env.request (#80 D2). */
   env: z.record(z.string(), z.string()).optional(),
   timeoutMs: z.int().min(1).optional(),
 });
