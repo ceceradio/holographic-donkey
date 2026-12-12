@@ -4,6 +4,7 @@ import type {
   ClaudeCodeEvent,
   HuskState,
   Job,
+  JobError,
 } from "@holographic-donkey/protocol";
 import type { LifecycleSettings } from "./config.ts";
 import {
@@ -86,7 +87,15 @@ const huskOf = async (threadId: string) =>
 const sweep = () => h.app.services.turns.husks.sweep();
 
 /** A host with jobs recorded, whose capacity counts its husks' sizes. */
-async function host(options: { memoryMiB?: number } = {}) {
+async function host(
+  options: {
+    memoryMiB?: number;
+    /** When false, jobs wait for `agent.completeJobs()`. Default true. */
+    autoComplete?: boolean;
+    /** Fails a job, as FakeHostAgent's `fail` does. The job is still recorded. */
+    fail?: (job: Job) => JobError | undefined;
+  } = {},
+) {
   const jobs: Job[] = [];
   /** The resumeSessionId of each turn.start, in order. */
   const resumed: (string | null)[] = [];
@@ -126,14 +135,17 @@ async function host(options: { memoryMiB?: number } = {}) {
     },
     host: {
       capacity,
+      autoComplete: options.autoComplete,
       fail: (job) => {
         jobs.push(job);
-        return undefined;
+        return options.fail?.(job);
       },
     },
   });
   husks = connected.agent.husks;
-  // Turns end only when a test says so, or with finish().
+  // Turns end only when a test says so, or with finish(). A turn can be
+  // running in the database before its runner has it, so tests call
+  // finish() on each poll of a wait.
   const finish = () => {
     for (const runner of connected.runners.values()) runner.finishTurns();
   };
@@ -153,10 +165,10 @@ test("an idle husk pauses on its timers, an open stream keeps it running, and a 
   await until(
     async () => (await lastTurn(alice, threadId))?.status === "running",
   );
-  fake.finish();
-  await until(
-    async () => (await lastTurn(alice, threadId))?.status === "completed",
-  );
+  await until(async () => {
+    fake.finish();
+    return (await lastTurn(alice, threadId))?.status === "completed";
+  });
   const { id: huskId } = await huskOf(threadId);
 
   // Past the agent-work timer only: the interaction timer still runs.
@@ -213,10 +225,10 @@ test("a paused husk stops, a stopped one is deleted with its backup kept, and th
   await until(
     async () => (await lastTurn(alice, threadId))?.status === "running",
   );
-  fake.finish();
-  await until(
-    async () => (await lastTurn(alice, threadId))?.status === "completed",
-  );
+  await until(async () => {
+    fake.finish();
+    return (await lastTurn(alice, threadId))?.status === "completed";
+  });
   const { id: first } = await huskOf(threadId);
 
   h.advance(2_500);
@@ -260,10 +272,10 @@ test("a spawn that does not restore the backup clears the Claude Code session, a
   await until(
     async () => (await lastTurn(alice, threadId))?.status === "running",
   );
-  fake.finish();
-  await until(
-    async () => (await lastTurn(alice, threadId))?.status === "completed",
-  );
+  await until(async () => {
+    fake.finish();
+    return (await lastTurn(alice, threadId))?.status === "completed";
+  });
   const { id: first } = await huskOf(threadId);
   for (const ms of [2_500, 30_000, 60_000]) {
     h.advance(ms);
@@ -323,10 +335,10 @@ test("with room for two husks, eviction stops the oldest paused husk, then delet
     await until(
       async () => (await lastTurn(alice, threadId))?.status === "running",
     );
-    fake.finish();
-    await until(
-      async () => (await lastTurn(alice, threadId))?.status === "completed",
-    );
+    await until(async () => {
+      fake.finish();
+      return (await lastTurn(alice, threadId))?.status === "completed";
+    });
     h.advance(100);
   }
   h.advance(10_000);
@@ -337,12 +349,16 @@ test("with room for two husks, eviction stops the oldest paused husk, then delet
   expect(fake.agent.husks.get(huskB)).toBe("paused");
   // A terminal or portal use of b, so b is in the eviction window.
   await h.app.services.turns.husks.touch(b);
+  // So that c's later use is not at the same time as b's.
+  h.advance(100);
 
   // c has no room: the oldest paused husk (a) stops, then c starts.
   await send(alice, c);
   await until(async () => (await lastTurn(alice, c))?.status === "running");
-  fake.finish();
-  await until(async () => (await lastTurn(alice, c))?.status === "completed");
+  await until(async () => {
+    fake.finish();
+    return (await lastTurn(alice, c))?.status === "completed";
+  });
   expect(fake.agent.husks.get(huskA)).toBe("stopped");
   expect(fake.agent.husks.get(huskB)).toBe("paused");
 
@@ -391,7 +407,10 @@ test("a sender at the cap waits with cap, holds no room, and starts when the fir
     await h.db.query("SELECT 1 FROM husks WHERE thread_id = $1", [second]),
   ).toHaveLength(0);
 
-  fake.finish();
+  await until(async () => {
+    fake.finish();
+    return (await lastTurn(alice, first))?.status === "completed";
+  });
   await until(
     async () => (await lastTurn(alice, second))?.status === "running",
   );
@@ -443,10 +462,10 @@ test("a thread delete sends delete without keepBackup, also for a husk the sweep
   await until(
     async () => (await lastTurn(alice, threadId))?.status === "running",
   );
-  fake.finish();
-  await until(
-    async () => (await lastTurn(alice, threadId))?.status === "completed",
-  );
+  await until(async () => {
+    fake.finish();
+    return (await lastTurn(alice, threadId))?.status === "completed";
+  });
   const { id: huskId } = await huskOf(threadId);
   for (const ms of [2_500, 30_000, 60_000]) {
     h.advance(ms);
@@ -463,4 +482,190 @@ test("a thread delete sends delete without keepBackup, also for a husk the sweep
     kind: "delete",
     huskId,
   });
+});
+
+/** Fails the first job that `match` accepts, with `code`. */
+const failOnce = (code: JobError["code"], match: (job: Job) => boolean) => {
+  let done = false;
+  return (job: Job): JobError | undefined => {
+    if (done || !match(job)) return undefined;
+    done = true;
+    return { code, message: `test ${code}` };
+  };
+};
+
+/** Runs a turn to completion, then sweeps until the husk is paused. */
+async function pausedThread(
+  alice: ActiveUser,
+  threadId: string,
+  fake: Awaited<ReturnType<typeof host>>,
+) {
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "running",
+  );
+  await until(async () => {
+    fake.finish();
+    return (await lastTurn(alice, threadId))?.status === "completed";
+  });
+  await h.app.services.turns.idle();
+}
+
+test("a capped turn starts when the sender's other start fails", async () => {
+  const { alice, newThread } = await setup();
+  await alice.client.req(
+    "PUT",
+    `/api/admin/users/${alice.id}/max-concurrent-turns`,
+    { maxConcurrentTurns: 1 },
+  );
+  const [first, second] = [await newThread(), await newThread()];
+  const fake = await host({
+    autoComplete: false,
+    fail: failOnce("internal", (job) => job.kind === "spawn"),
+  });
+  // The first spawn waits on the host, so it holds the only slot.
+  await send(alice, first);
+  await until(() => fake.agent.runningJobIds.length === 1);
+  await send(alice, second);
+  await until(async () => (await lastTurn(alice, second))?.waiting === "cap");
+  fake.agent.completeJobs();
+  await until(async () => (await lastTurn(alice, first))?.status === "failed");
+  // With no new message, the second turn gets the free slot and runs.
+  await until(async () => {
+    fake.agent.completeJobs();
+    return (await lastTurn(alice, second))?.status === "running";
+  });
+  expect(fake.jobs.filter((job) => job.kind === "spawn")).toHaveLength(2);
+});
+
+test("a cap raised by an admin starts the turns that wait for it", async () => {
+  const { alice, newThread } = await setup();
+  await alice.client.req(
+    "PUT",
+    `/api/admin/users/${alice.id}/max-concurrent-turns`,
+    { maxConcurrentTurns: 1 },
+  );
+  await host();
+  const [first, second] = [await newThread(), await newThread()];
+  await send(alice, first);
+  await until(async () => (await lastTurn(alice, first))?.status === "running");
+  await send(alice, second);
+  await until(async () => (await lastTurn(alice, second))?.waiting === "cap");
+  const set = await alice.client.req(
+    "PUT",
+    `/api/admin/users/${alice.id}/max-concurrent-turns`,
+    { maxConcurrentTurns: 2 },
+  );
+  expect(set.body).toEqual({
+    maxConcurrentTurns: 2,
+    defaultMaxConcurrentTurns: 2,
+  });
+  // The first turn still runs; the second starts beside it.
+  await until(
+    async () => (await lastTurn(alice, second))?.status === "running",
+  );
+  expect((await lastTurn(alice, first)).status).toBe("running");
+});
+
+test("a failed spawn does not hide the thread's backup from the next spawn", async () => {
+  const { alice, newThread } = await setup();
+  let failNext: ((job: Job) => JobError | undefined) | undefined;
+  const fake = await host({ fail: (job) => failNext?.(job) });
+  const threadId = await newThread();
+  await pausedThread(alice, threadId, fake);
+  const { id: first } = await huskOf(threadId);
+  for (const ms of [2_500, 30_000, 60_000]) {
+    h.advance(ms);
+    await sweep();
+  }
+  expect(fake.agent.husks.get(first)).toBe("deleted");
+
+  // The next spawn fails, so the thread's newest husk is a failed one.
+  failNext = failOnce("internal", (job) => job.kind === "spawn");
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "failed",
+  );
+  // The spawn after it still restores the first husk's backup.
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "running",
+  );
+  const spawns = fake.jobs.filter((job) => job.kind === "spawn");
+  expect(spawns).toHaveLength(3);
+  expect(spawns[1]).toMatchObject({ restoreFrom: first });
+  expect(spawns[2]).toMatchObject({ restoreFrom: first });
+  expect((await threadOf(alice, threadId)).husk.restored).toBe(true);
+  expect(fake.resumed).toEqual([null, "session-abc"]);
+});
+
+test("a spawn that fails with no-capacity drops its husk, evicts an idle husk, and starts", async () => {
+  const { alice, newThread } = await setup();
+  // The host reports room, but refuses the second spawn once.
+  let spawns = 0;
+  const fake = await host({
+    fail: (job) =>
+      job.kind === "spawn" && ++spawns === 2
+        ? { code: "no-capacity", message: "test no-capacity" }
+        : undefined,
+  });
+  const [a, b] = [await newThread(), await newThread()];
+  await pausedThread(alice, a, fake);
+  h.advance(10_000);
+  await sweep();
+  const huskA = (await huskOf(a)).id;
+  expect(fake.agent.husks.get(huskA)).toBe("paused");
+
+  await send(alice, b);
+  // The stop of a sends a capacity report, which starts b again.
+  await until(async () => (await lastTurn(alice, b))?.status === "running");
+  expect(fake.agent.husks.get(huskA)).toBe("stopped");
+  const rows = await h.db.query(
+    "SELECT state FROM husks WHERE thread_id = $1 ORDER BY created_at",
+    [b],
+  );
+  // The refused husk row is gone; only the husk that runs is left.
+  expect(rows.map((row) => row.state)).toEqual(["running"]);
+  expect(fake.jobs.filter((job) => job.kind === "spawn")).toHaveLength(3);
+});
+
+test("ensureAwake wakes a paused husk, and a wake with no-capacity evicts and returns nothing", async () => {
+  const { alice, newThread } = await setup();
+  let failNext: ((job: Job) => JobError | undefined) | undefined;
+  const fake = await host({ fail: (job) => failNext?.(job) });
+  const [a, b] = [await newThread(), await newThread()];
+  await pausedThread(alice, a, fake);
+  h.advance(100);
+  await pausedThread(alice, b, fake);
+  h.advance(10_000);
+  await sweep();
+  const huskA = (await huskOf(a)).id;
+  const huskB = (await huskOf(b)).id;
+  expect(fake.agent.husks.get(huskA)).toBe("paused");
+  expect(fake.agent.husks.get(huskB)).toBe("paused");
+  const husks = h.app.services.turns.husks;
+
+  // The host has no room to wake b: a, the other idle husk, stops.
+  failNext = failOnce("no-capacity", (job) => job.kind === "wake");
+  expect(await husks.ensureAwake(b)).toBeUndefined();
+  await until(() => fake.agent.husks.get(huskA) === "stopped");
+  expect(fake.agent.husks.get(huskB)).toBe("paused");
+
+  // The next call wakes b, and touches it.
+  h.advance(1_000);
+  expect(await husks.ensureAwake(b)).toEqual({
+    huskId: huskB,
+    hostId: "host-1",
+  });
+  expect(fake.agent.husks.get(huskB)).toBe("running");
+  const view = (await threadOf(alice, b)).husk;
+  expect(view.state).toBe("running");
+  expect(view.lastUsedAt).toBe(new Date(h.clock.t).toISOString());
+  // A running husk comes back as it is, with no new job.
+  const jobs = fake.jobs.length;
+  expect(await husks.ensureAwake(b)).toEqual({
+    huskId: huskB,
+    hostId: "host-1",
+  });
+  expect(fake.jobs.length).toBe(jobs);
 });

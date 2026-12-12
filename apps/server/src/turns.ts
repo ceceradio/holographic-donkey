@@ -231,6 +231,8 @@ export class Turns {
       if (done.length === 1) {
         await this.publishEnded(threadId, turnId, { status: "cancelled" });
         this.kick(threadId);
+        // A cancelled turn can hold a cap slot while it starts.
+        await this.kickSender(row.sender_user_id as string);
       }
     } else if (row.status === "running") {
       await this.stop(threadId, row.husk_id as string, turnId, {
@@ -713,6 +715,8 @@ export class Turns {
     } finally {
       this.releaseSlot(sender);
     }
+    // The slot is free again if the turn failed or waits for room.
+    await this.kickSender(sender);
   }
 
   /** Puts the thread's husk on a host and starts the turn in it. */
@@ -807,11 +811,18 @@ export class Turns {
       }
       return { id: husk.id as string, hostId };
     }
-    // The thread's earlier husk, if any. Its backup, if a host keeps one,
-    // goes into the new husk.
+    // An earlier husk of the thread had the Claude Code session files. The
+    // newest backup of the thread goes into the new husk. A failed husk
+    // between them does not hide it.
+    const earlier = await one(
+      this.deps.db,
+      "SELECT 1 FROM husks WHERE thread_id = $1 AND id <> $2 LIMIT 1",
+      [threadId, husk?.id ?? ""],
+    );
     const previous = await one(
       this.deps.db,
-      `SELECT id, backup_host_id FROM husks WHERE thread_id = $1 AND id <> $2
+      `SELECT id, backup_host_id FROM husks
+       WHERE thread_id = $1 AND id <> $2 AND backup_host_id IS NOT NULL
        ORDER BY created_at DESC LIMIT 1`,
       [threadId, husk?.id ?? ""],
     );
@@ -882,7 +893,7 @@ export class Turns {
       this.onThreadChanged?.(threadId);
       return fail(`The husk did not start: ${result.error.message}`);
     }
-    if (previous) {
+    if (earlier) {
       const restored =
         result.output.kind === "spawn" &&
         restoreFrom !== undefined &&

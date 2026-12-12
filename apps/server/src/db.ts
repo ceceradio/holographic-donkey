@@ -344,9 +344,9 @@ const MIGRATIONS: string[] = [
     ADD COLUMN backup_host_id text REFERENCES hosts(id),
     ADD COLUMN restored boolean;
   ALTER TABLE users ADD COLUMN max_concurrent_turns int CHECK (max_concurrent_turns > 0);
-  -- Why a queued turn waits: 'cap', 'room', or 'template' (#116 adds the
-  -- same column; the second pull request to merge keeps one).
-  ALTER TABLE turns ADD COLUMN waiting text;
+  -- Why a queued turn waits: 'cap', 'room', or 'template'. #116 adds the
+  -- same column, so IF NOT EXISTS keeps one.
+  ALTER TABLE turns ADD COLUMN IF NOT EXISTS waiting text;
   CREATE INDEX turns_sender_active ON turns(sender_user_id) WHERE status IN ('queued', 'running');
   `,
 ];
