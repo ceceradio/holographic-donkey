@@ -1,6 +1,12 @@
 // Tests the auto-update decisions in auto-update.sh without Incus, GitHub, or
 // git: each test sources the file in bash and replaces those calls with stubs.
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  expect,
+  setDefaultTimeout,
+  test,
+} from "bun:test";
 import {
   existsSync,
   mkdirSync,
@@ -21,6 +27,10 @@ const NEWER = "c".repeat(40);
 const APPROVER_ID = 509475;
 const WF_PATH = ".github/workflows/deploy-approval.yml";
 const WF_ID = 111;
+
+// Many tests start bash once for each case, and take up to 3 times longer on
+// CI than on a fast machine. Give each test in this file 30 s, not 5 s.
+setDefaultTimeout(30_000);
 
 let dir: string;
 beforeEach(() => {

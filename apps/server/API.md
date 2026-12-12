@@ -68,7 +68,14 @@ type HuskSize = { cpus: number; memoryMiB: number; diskGiB: number };
 type Project = {
   id: string; repo: string; baseBranch: string; huskSize: HuskSize;
   githubIdentity: "creator" | "bot"; ownerUserId: string; createdAt: string;
-}; // ProjectSchema from packages/protocol, plus ownerUserId and createdAt
+  template: Template | null; // null until the first build starts
+}; // ProjectSchema from packages/protocol, plus ownerUserId, createdAt, and template
+type Template = {
+  state: "building" | "ready" | "failed"; // the project's newest build, on any host
+  commit: string | null; // the base branch commit it builds from
+  builtAt: string | null; // when the build ended
+  reason: string | null; // why it failed, such as the setup script's error
+};
 type Usage = { inputTokens: number; outputTokens: number; cacheCreationInputTokens: number; cacheReadInputTokens: number };
 type Turn = {
   id: string; threadId: string; senderUserId: string; text: string;
@@ -189,6 +196,9 @@ A project belongs to the user who made it. Only the owner can see or change it.
 | `GET /api/projects/:id` | | `{ project }` | |
 | `PATCH /api/projects/:id` | `{ baseBranch?, huskSize?, githubIdentity? }` | `{ project }` | |
 | `DELETE /api/projects/:id` | | 204 | 409 `project-has-threads`. |
+| `POST /api/projects/:id/rebuild` | `{}` | 202 `{ project }` | Builds the project's setup template again at the base branch's head, on each connected host that has a template of the project. A build that already runs on a host is not started again. |
+
+**Setup templates.** Each host keeps a template of each project: a stopped VM after the repo's `.agents/setup` ran. A new husk copies the newest ready template on its host, also while a newer build runs. The server builds a template when the project is made, when a husk needs one on a host that has none, when the base branch moves, and on `rebuild`. It reads the base branch every 5 minutes for projects with a thread used in the last 7 days. While a project has no ready template on the husk's host, its turn stays `queued` with `waiting: "template"`. If the newest build failed and no template is ready, the husk starts without setup, and `template.reason` says why the build failed.
 
 ## Secrets
 

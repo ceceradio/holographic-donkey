@@ -11,6 +11,7 @@ import type { HostHub } from "./hub.ts";
 import type { Kv } from "./kv.ts";
 import type { Logger } from "./log.ts";
 import type { Secrets } from "./secrets.ts";
+import type { Templates } from "./templates.ts";
 import type { Turns } from "./turns.ts";
 
 /** Everything a route or service needs, built once in app.ts. */
@@ -30,6 +31,7 @@ export interface Services {
   hub: HostHub;
   turns: Turns;
   secrets: Secrets;
+  templates: Templates;
   events: ThreadEvents;
   now: () => Date;
 }
