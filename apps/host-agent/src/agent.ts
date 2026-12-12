@@ -474,8 +474,8 @@ export class HostAgent {
     try {
       await this.driver.spawn(huskId, job.template, job.size);
       await installHuskFiles(this.driver, huskId);
-      // The clone token is thrown away after the clone; later git commands
-      // get their own tokens through the credential helper.
+      // The clone token is thrown away after the clone and the restore;
+      // later git commands get their own tokens through the credential helper.
       const answer = await this.requestToken(huskId, {
         kind: "github",
         repo: job.project.repo,
@@ -492,6 +492,9 @@ export class HostAgent {
           this.driver,
           huskId,
           this.backupFile(job.restoreFrom),
+          // The relay does not run yet, so a fetch in the restore needs
+          // the clone's token.
+          answer.token,
         );
       }
       await this.writeEnv(huskId, await this.huskEnv(huskId));

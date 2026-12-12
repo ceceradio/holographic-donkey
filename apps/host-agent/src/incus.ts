@@ -33,6 +33,8 @@ export const SIZE_KEY = "user.hd.size";
 const STOPPED_LIMITS = ["limits.memory=256MiB", "limits.cpu=1"];
 const CPU_LIMIT = /^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$/;
 const MEMORY_LIMIT = /^[0-9]+(\.[0-9]+)?(B|[kMGTPE]i?B|%)?$/;
+/** Incus's error when a change goes over a project limit. */
+const QUOTA_ERROR = /Reached maximum aggregate value/;
 /** The husk user's UID. husk/build-base.sh creates the user with this UID. */
 export const HUSK_UID = 1500;
 const HUSK_ENV = ["HOME=/home/husk", "USER=husk", "LOGNAME=husk"];
@@ -320,10 +322,15 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
         `limits.cpu=${cpu}`,
         `limits.memory=${memory}`,
       ]).catch((error) => {
-        throw new JobFailure(
-          "no-capacity",
-          `Incus refused to set husk ${huskId} back to ${cpu} CPUs and ${memory}: ${error.message}`,
-        );
+        // Only a project quota error means "no room". Any other error fails
+        // the job with its own message: the control plane waits for room
+        // after `no-capacity`, so a wrong one makes a turn wait for all time.
+        throw QUOTA_ERROR.test(error.message)
+          ? new JobFailure(
+              "no-capacity",
+              `Incus refused to set husk ${huskId} back to ${cpu} CPUs and ${memory}: ${error.message}`,
+            )
+          : error;
       });
       await this.run(["config", "unset", "--", name, SIZE_KEY]);
     }

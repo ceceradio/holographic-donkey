@@ -15,7 +15,8 @@
 //     session     <home>/.claude/projects/-workspace-repo/
 //     orb-backup  <repo>/.amp/in/orb-backup/
 // restore <repo> <home>
-//   Reads a backup file from stdin and restores it.
+//   Reads a line with the clone's Basic auth value (or an empty line), then
+//   a backup file, from stdin, and restores the backup.
 //
 // On an error, prints {"error": "..."} and exits with code 1.
 //
@@ -50,6 +51,7 @@ const SESSION = [".claude", "projects", "-workspace-repo"];
 const ORB_BACKUP = [".amp", "in", "orb-backup"];
 const PART_NAMES = ["git", "changes", "untracked", "session", "orb-backup"];
 const MAX_INPUT_BYTES = 1024 ** 3;
+const FETCH_ALL = "+refs/heads/*:refs/remotes/origin/*";
 
 const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
 for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]) {
@@ -433,7 +435,23 @@ function parseBackup(data) {
 }
 
 async function restore(repo, home) {
-  const { branch, head, parts } = parseBackup(await readStdin());
+  // The first line of stdin is the clone's Basic auth value, or empty. The
+  // token relay does not run yet, so a fetch cannot use the credential
+  // helper. As in the clone, the value goes to git in GIT_CONFIG_*
+  // variables only, never in arguments, and git does not save it.
+  const input = await readStdin();
+  const newline = input.indexOf(10);
+  if (newline < 0 || newline > 4096) throw new Error("no auth line");
+  const auth = input.subarray(0, newline).toString();
+  if (!/^[A-Za-z0-9+/=]*$/.test(auth)) throw new Error("bad auth line");
+  const fetchEnv = {
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: "credential.helper",
+    GIT_CONFIG_VALUE_0: "",
+    GIT_CONFIG_KEY_1: "http.https://github.com/.extraHeader",
+    GIT_CONFIG_VALUE_1: auth ? `Authorization: Basic ${auth}` : "",
+  };
+  const { branch, head, parts } = parseBackup(input.subarray(newline + 1));
   if (!isRealDir(repo, [".git"])) throw new Error(`${repo} has no git repo`);
   const dir = mkdtempSync(join(tmpdir(), "hd-restore-"));
   try {
@@ -443,7 +461,11 @@ async function restore(repo, home) {
     const fetchOrigin = () => {
       if (fetched) return;
       fetched = true;
-      git(repo, ["fetch", "--quiet", "origin"], { allowFail: true });
+      // Every branch: a clone can track only its base branch.
+      git(repo, ["fetch", "--quiet", "origin", FETCH_ALL], {
+        allowFail: true,
+        env: fetchEnv,
+      });
     };
     if (parts.git) {
       const bundle = join(dir, "git.bundle");

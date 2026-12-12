@@ -193,12 +193,16 @@ async function readHuskFile(
 
 /**
  * Restores the backup in `file` into the husk as the husk user, then deletes
- * the file. Returns false if there is no file.
+ * the file. Returns false if there is no file. `token` is the clone's token.
+ * The restore fetches `origin` with it if the clone lacks commits that the
+ * backup needs, because the token relay does not run yet. The token goes on
+ * stdin only.
  */
 export async function restoreBackup(
   driver: HuskDriver,
   huskId: string,
   file: string,
+  token?: string,
 ): Promise<boolean> {
   let data: Buffer;
   try {
@@ -210,7 +214,14 @@ export async function restoreBackup(
   const output = await driver.exec(
     huskId,
     backupCommand(["restore", REPO_DIR, HUSK_HOME]),
-    { user: "husk", stdin: data, timeoutMs: STEP_TIMEOUT_MS },
+    {
+      user: "husk",
+      stdin: Buffer.concat([
+        Buffer.from(`${token ? btoa(`x-access-token:${token}`) : ""}\n`),
+        data,
+      ]),
+      timeoutMs: STEP_TIMEOUT_MS,
+    },
   );
   const result = scriptResult(output.stdout);
   if (output.exitCode !== 0 || result?.restored !== true) {

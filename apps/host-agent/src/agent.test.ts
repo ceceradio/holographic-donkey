@@ -309,6 +309,25 @@ function localHusks() {
           ? join(home(huskId), "resume.log")
           : arg;
   const runs: { huskId: string; command: string[] }[] = [];
+  // A git that plays a private repo: a fetch without the clone's auth
+  // header fails. It logs each fetch's header and arguments.
+  const bin = join(root, "bin");
+  const fetches = join(root, "fetches.log");
+  mkdirSync(bin);
+  writeFileSync(
+    join(bin, "git"),
+    `#!/bin/sh
+if [ "$1" = fetch ]; then
+  printf '%s|%s\\n' "\${GIT_CONFIG_VALUE_1:-}" "$*" >> '${fetches}'
+  case "\${GIT_CONFIG_VALUE_1:-}" in
+    "Authorization: Basic "?*) ;;
+    *) echo "fatal: Authentication failed" >&2; exit 128 ;;
+  esac
+fi
+exec '${Bun.which("git")}' "$@"
+`,
+  );
+  chmodSync(join(bin, "git"), 0o755);
   const driver = new FakeDriver({
     exec: async (huskId, command, options) => {
       const local =
@@ -319,7 +338,18 @@ function localHusks() {
         // A new VM starts empty.
         rmSync(join(root, huskId), { recursive: true, force: true });
         mkdirSync(home(huskId), { recursive: true });
-        git(root, "clone", "-q", origin, repo(huskId));
+        // A template's clone has only the base branch.
+        git(
+          root,
+          "clone",
+          "-q",
+          "--no-local",
+          "--single-branch",
+          "-b",
+          "main",
+          origin,
+          repo(huskId),
+        );
       }
       if (!local) return { exitCode: 0, stdout: "", stderr: "" };
       runs.push({ huskId, command });
@@ -327,6 +357,7 @@ function localHusks() {
         command.map((arg) => map(huskId, arg)),
         {
           cwd: options.cwd ? map(huskId, options.cwd) : root,
+          env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
           stdin: Buffer.from(options.stdin ?? ""),
           stdout: "pipe",
           stderr: "pipe",
@@ -351,6 +382,7 @@ function localHusks() {
     git,
     driver,
     runs,
+    fetches,
     backupDir: join(root, "backups"),
   };
 }
@@ -541,6 +573,59 @@ test("a backup over the limit drops untracked files, then orb-backup, and keeps 
       ),
     ),
   ).toBe(true);
+});
+
+test("a restore fetches a pushed branch that the template clone lacks, with the clone token and no relay", async () => {
+  const host = await setupLocal();
+  const { cp, driver } = host;
+  await cp.sendJob("chocolate", spawn);
+  const repo1 = host.repo("husk-1");
+  host.git(repo1, "checkout", "-qb", "feature");
+  writeFileSync(join(repo1, "pushed.txt"), "pushed\n");
+  host.git(repo1, "add", "pushed.txt");
+  host.git(repo1, "commit", "-qm", "pushed");
+  host.git(repo1, "push", "-q", "origin", "feature");
+  // As after a push from a husk, origin/feature now names the commit, so
+  // the bundle leaves it out and needs it as a prerequisite.
+  host.git(
+    repo1,
+    "fetch",
+    "-q",
+    "origin",
+    "feature:refs/remotes/origin/feature",
+  );
+  writeFileSync(join(repo1, "unpushed.txt"), "unpushed\n");
+  host.git(repo1, "add", "unpushed.txt");
+  host.git(repo1, "commit", "-qm", "unpushed");
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-1",
+    keepBackup: true,
+  });
+
+  const restoreExec = driver.execs.length;
+  expect(
+    await cp.sendJob("chocolate", {
+      ...spawn,
+      huskId: "husk-2",
+      restoreFrom: "husk-1",
+    }),
+  ).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-2", restored: true },
+  });
+  const repo2 = host.repo("husk-2");
+  expect(host.git(repo2, "log", "--format=%s", "-2")).toBe("unpushed\npushed");
+  expect(host.git(repo2, "branch", "--show-current")).toBe("feature");
+  // The fetch had the clone's token as a header, not in its arguments.
+  expect(readFileSync(host.fetches, "utf8")).toBe(
+    `Authorization: Basic ${btoa("x-access-token:ghs_for_husk-2")}|fetch --quiet origin +refs/heads/*:refs/remotes/origin/*\n`,
+  );
+  const restore = driver.execs
+    .slice(restoreExec)
+    .find((e) => e.command.includes("restore"));
+  expect(JSON.stringify(restore?.command)).not.toContain("ghs_for_husk-2");
 });
 
 test("delete without keepBackup removes the backup, also for a husk that is gone", async () => {

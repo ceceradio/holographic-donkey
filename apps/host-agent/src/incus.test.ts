@@ -661,17 +661,30 @@ echo '{"turn":1}' > ~/.claude/projects/-workspace-repo/session.jsonl`,
       expect(existsSync(backupFile(backupDir, stopId))).toBe(true);
       // The project's memory usage counts 256 MiB for the stopped husk.
       expect(before - (await memoryUsageMiB())).toBe(1024 - 256);
-      const config = Bun.spawnSync([
-        "incus",
-        "--project",
-        project,
-        "config",
-        "get",
-        "--",
-        vmName(stopId),
-        SIZE_KEY,
-      ]);
-      expect(config.stdout.toString()).toContain("1024MiB");
+      const configGet = (key: string) =>
+        Bun.spawnSync([
+          "incus",
+          "--project",
+          project,
+          "config",
+          "get",
+          "--",
+          vmName(stopId),
+          key,
+        ])
+          .stdout.toString()
+          .trim();
+      const saved = configGet(SIZE_KEY);
+      expect(JSON.parse(saved)).toEqual({ cpu: "1", memory: "1024MiB" });
+      // A second stop of the stopped VM writes no backup, keeps the saved
+      // size, and does not save the shrunk size over it.
+      const again = output(
+        await cp.sendJob("incus-test", { kind: "stop", huskId: stopId }),
+      );
+      expect(again).toEqual({ kind: "stop", huskId: stopId, backup: null });
+      expect(configGet(SIZE_KEY)).toBe(saved);
+      expect(configGet("limits.memory")).toBe("256MiB");
+      expect(configGet("limits.cpu")).toBe("1");
 
       // The wake sets the size back and runs .agents/resume, but waits for
       // it only about 10 s.

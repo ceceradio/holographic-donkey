@@ -317,3 +317,48 @@ test("a save sets the template keys before the move and drops the build ID last"
     .map((l) => l.split(" ").slice(2, 4).join(" "));
   expect(steps).toEqual(["stop --", "config set", "move --", "config unset"]);
 });
+
+test("a wake becomes no-capacity only when Incus refuses the size for the project quota", async () => {
+  const name = vmName("husk-1");
+  const errors: [string, string | undefined][] = [
+    [
+      'Failed checking if instance update allowed: Reached maximum aggregate value "24GiB" for "limits.memory" in project "p"',
+      "no-capacity",
+    ],
+    [
+      'Failed checking if instance update allowed: Failed getting usage of project entities: Failed parsing "limits.memory" for instance "x" in project "p"',
+      undefined,
+    ],
+  ];
+  for (const [message, code] of errors) {
+    const path = join(dir, "incus-wake");
+    writeFileSync(
+      path,
+      `#!/bin/sh
+printf '%s\\n' "$*" >> '${log}'
+case "$*" in
+  *"/1.0/instances/${name}"*) echo '{"name":"${name}","status":"Stopped","config":{"user.hd.size":"{\\"cpu\\":\\"2\\",\\"memory\\":\\"2048MiB\\"}"}}' ;;
+  *"config set"*) echo 'Error: ${message}' >&2; exit 1 ;;
+esac
+`,
+    );
+    chmodSync(path, 0o755);
+    writeFileSync(log, "");
+    const driver = new IncusDriver({ project: "p", incus: path });
+    const error = await driver.wake("husk-1").catch((e) => e);
+    expect(error.message).toContain(message);
+    if (code) {
+      expect(error).toBeInstanceOf(JobFailure);
+      expect(error.code).toBe(code);
+    } else {
+      expect(error).not.toBeInstanceOf(JobFailure);
+    }
+    // The VM was not started, and the saved size stays.
+    const calls = readFileSync(log, "utf8");
+    expect(calls).toContain(
+      `config set -- ${name} limits.cpu=2 limits.memory=2048MiB`,
+    );
+    expect(calls.includes(" start ")).toBe(false);
+    expect(calls.includes("config unset")).toBe(false);
+  }
+});
