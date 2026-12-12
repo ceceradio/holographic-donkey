@@ -5,8 +5,8 @@ Runs Holographic Donkey on your own machine with Incus: the control plane, a hos
 ## What you need
 
 - A machine with Ubuntu 24.04 or Debian 12, root access, and a LAN address. Husks are VMs, so the CPU must support virtualization (KVM).
-- At least 14 GiB of free memory: 6 GiB for the control plane, 2 GiB for the host agent and the system, 4 GiB for one husk, and 2 GiB for a template rebuild. Each 4 GiB more gives room for one more husk. `install` stops before it changes anything if the machine is too small.
-- About 40 GiB of free disk for one husk, and 20 GiB more for each other husk.
+- At least 16 GiB of free memory: 6 GiB for the control plane, 2 GiB for the host agent and the system, 4 GiB for one husk, and 4 GiB for a template build. Each 4 GiB more gives room for one more running husk. `install` stops before it changes anything if the machine is too small when it chooses the limits.
+- Free disk for the husk limit: 10 GiB for `husk-base`, 10 GiB for each project template, 20 GiB for each husk, running or stopped, and 10 GiB for a template build. With the defaults (2 projects, one running and one stopped husk), that is 80 GiB.
 - A GitHub account, to make a GitHub App.
 - A Claude credential for each person who uses it.
 
@@ -18,7 +18,17 @@ cd holographic-donkey
 sudo deploy/hd-setup install
 ```
 
-`install` asks for the web UI's host name and the husk limits, and shows a default for each. The default limits come from the free memory of the machine, and always fit the stopped template, at least one husk, and one template rebuild. Give `--yes` to take the defaults. It needs 10 to 20 minutes, most of it for the husk template.
+`install` asks for the web UI's host name, the number of projects to plan for (default 2, or `--projects <n>`), and the husk limits, and shows a default for each. Give `--yes` to take the defaults. Incus counts stopped VMs in the limits of a project, so the limits plan for these VMs in the project `husks`:
+
+| VM | CPU | Memory | Instances | Disk |
+| --- | --- | --- | --- | --- |
+| `husk-base`, stopped | 2 | 2 GiB | 1 | 10 GiB |
+| Each project template, stopped and shrunk | 1 | 256 MiB | 1 | 10 GiB |
+| Each running husk | 2 | 4 GiB | 1 | 20 GiB |
+| Each stopped husk, shrunk | 1 | 256 MiB | 1 | 20 GiB |
+| One template build | 2 | 4 GiB | 1 | 10 GiB |
+
+The default limits fit as many running husks as the free memory of the machine holds, with one template build, and as many stopped husks as running husks. `install` stops if the limits do not fit `husk-base`, the project templates, one running husk, and one template build. On a new run, `install` keeps the limits and the project count of the earlier run. A flag changes them, and `install` says what changed. It needs 10 to 20 minutes, most of it for the husk template.
 
 It does these steps. Each step first checks the current state, and makes no change if the state is already correct, so you can run `install` again at any time:
 
@@ -162,7 +172,7 @@ On the control plane's machine, install with `--remote-hosts`, so host agents on
 sudo incus exec --project hd hd-control -- hd host add <second machine>
 ```
 
-The second machine needs at least 8 GiB of free memory: 2 GiB for `hd-host` and the system, 4 GiB for one husk, and 2 GiB for a template rebuild.
+The second machine needs at least 10 GiB of free memory: 2 GiB for `hd-host` and the system, 4 GiB for one husk, and 4 GiB for a template build. `add-host` plans the husk limits the same way as `install`.
 
 On the second machine, copy `/var/lib/holographic-donkey/caddy-root.crt` from the control plane's machine, and run:
 
@@ -178,7 +188,7 @@ It asks for the token without an echo.
 | --- | --- | --- |
 | `hd-control` | Container in project `hd`, on `hdctl0` | `hd-server` (user `hd`), Postgres, Redis, and Caddy |
 | `hd-host` | Container in project `hd`, on `hdctl0` | `hd-host-agent` (user `hdhost`) |
-| Husks | VMs in project `husks`, on `hdhusk0` | The template `husk-base` and the husks the host agent copies from it |
+| Husks | VMs in project `husks`, on `hdhusk0` | The base template `husk-base`, a template for each project, and the husks the host agent copies from them |
 | Backups | `/var/backups/holographic-donkey` on the machine | A nightly `pg_dump`, the 14 newest |
 
 Caddy in `hd-control` serves two sites with `tls internal`:
@@ -249,11 +259,11 @@ Husks get nothing else on the machine: `husk-input.nft` drops all other traffic 
 
 ```sh
 sudo deploy/hd-setup install --web-host hd-chocolate.local \
-  --husk-cpu 8 --husk-memory 12GiB --husk-instances 4 --husk-disk 70GiB
+  --projects 2 --husk-cpu 12 --husk-memory 15GiB --husk-instances 8 --husk-disk 120GiB
 sudo deploy/hd-setup auto-update on --approvers 509475
 ```
 
-The limits fit the stopped 2 GiB template, two 4 GiB husks, and one 2 GiB template rebuild at the same time.
+The limits fit these VMs at the same time: the stopped `husk-base`, two project templates, two running 4 GiB husks, two stopped husks, and one template build. The running husks and the build use at most 12 GiB of real memory. The stopped VMs count 3 GiB in the limit, but use no real memory. An install from before these limits (8 CPU, 12 GiB, 4 instances, 70 GiB) does not fit two templates, so run this `install` command again to raise them.
 
 Make one change by hand, because `ci-vms` is not part of Holographic Donkey. Lower its memory, so a CI job and the husks fit at the same time, and record it with its undo step in `/home/cece/incus-setup/UNDO.md`:
 
