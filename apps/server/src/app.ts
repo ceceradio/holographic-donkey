@@ -155,6 +155,7 @@ export function createApp(deps: AppDeps): App {
     log,
     github: deps.github,
     huskTemplate: config.huskTemplate,
+    buildTimeoutMs: config.buildTimeoutMs,
     now,
   });
   const turns = new Turns({

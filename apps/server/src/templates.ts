@@ -18,6 +18,9 @@ import type { Logger } from "./log.ts";
 // the project owner asks. It polls GitHub for the base branch, because
 // GitHub cannot reach the control plane on the LAN.
 
+/** How often the control plane looks for builds that ran too long. */
+const EXPIRE_INTERVAL_MS = 60 * 1000;
+
 /** Only projects with a thread used in this time are polled. */
 export const POLL_USED_WITHIN_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -37,6 +40,8 @@ export interface TemplatesDeps {
   github?: GithubApp;
   /** The base VM without setup, `HUSK_TEMPLATE`. */
   huskTemplate: string;
+  /** How long a build may run before it fails. */
+  buildTimeoutMs: number;
   now: () => Date;
 }
 
@@ -91,6 +96,7 @@ export class Templates {
     projectId: string,
     hostId: string,
   ): Promise<TemplateChoice | "wait"> {
+    await this.expireBuilds();
     const ready = await one(
       this.deps.db,
       `SELECT id, name FROM templates
@@ -196,8 +202,43 @@ export class Templates {
     }
   }
 
-  /** Runs poll every `intervalMs` until close(). */
+  /**
+   * Fails each build that still runs after its time, so its host gets no
+   * more tokens for it and its project's waiting turns spawn without setup.
+   * A late result of such a build changes nothing.
+   */
+  async expireBuilds(): Promise<void> {
+    const rows = await this.deps.db.query<{
+      project_id: string;
+      host_id: string;
+    }>(
+      `UPDATE templates SET state = 'failed', reason = $2, built_at = $1
+       WHERE state = 'building' AND expires_at <= $1
+       RETURNING project_id, host_id`,
+      [
+        this.deps.now(),
+        `The build did not finish in ${Math.round(this.deps.buildTimeoutMs / 60000)} minutes.`,
+      ],
+    );
+    for (const row of rows) {
+      this.deps.log.warn("template build timed out", {
+        projectId: row.project_id,
+        hostId: row.host_id,
+      });
+    }
+    for (const projectId of new Set(rows.map((row) => row.project_id))) {
+      await this.kickProject(projectId);
+    }
+  }
+
+  /** Runs poll every `intervalMs`, and expireBuilds every minute, until close(). */
   startPolling(intervalMs: number): void {
+    const expire = setInterval(() => {
+      void this.expireBuilds().catch((error) =>
+        this.deps.log.error("template build expiry failed", { error }),
+      );
+    }, EXPIRE_INTERVAL_MS);
+    this.intervals.add(expire);
     let running = false;
     const timer = setInterval(() => {
       if (running) return;
@@ -240,7 +281,7 @@ export class Templates {
   ): Promise<TokenResponse["response"] | undefined> {
     const build = await one(
       this.deps.db,
-      `SELECT tp.host_id, tp.state, p.repo, p.installation_id
+      `SELECT tp.host_id, tp.state, tp.expires_at, p.repo, p.installation_id
        FROM templates tp JOIN projects p ON p.id = tp.project_id
        WHERE tp.build_job_id = $1`,
       [request.huskId],
@@ -256,7 +297,10 @@ export class Templates {
       });
       return refuse("no-active-turn", "This host has no such husk.");
     }
-    if (build.state !== "building") {
+    if (
+      build.state !== "building" ||
+      new Date(build.expires_at as string) <= this.deps.now()
+    ) {
       return refuse("no-active-turn", "This build is not running.");
     }
     if (
@@ -349,11 +393,18 @@ export class Templates {
     }
     const row = await one(
       this.deps.db,
-      `INSERT INTO templates (id, project_id, host_id, base_commit, build_job_id, state)
-       VALUES ($1, $2, $3, $4, $5, 'building')
+      `INSERT INTO templates (id, project_id, host_id, base_commit, build_job_id, state, expires_at)
+       VALUES ($1, $2, $3, $4, $5, 'building', $6)
        ON CONFLICT (project_id, host_id) WHERE state = 'building' DO NOTHING
        RETURNING *`,
-      [id, projectId, hostId, commit, `build:${id}`],
+      [
+        id,
+        projectId,
+        hostId,
+        commit,
+        `build:${id}`,
+        new Date(this.deps.now().getTime() + this.deps.buildTimeoutMs),
+      ],
     );
     if (!row) return;
     this.deps.log.info("template build started", {

@@ -224,6 +224,53 @@ describe("template builds", () => {
     expect(husks.map((husk) => husk.state)).toEqual(["running"]);
   });
 
+  test("a build that never answers fails after its timeout, and the waiting turn spawns from HUSK_TEMPLATE", async () => {
+    const alice = await owner();
+    const projectId = await project(alice);
+    const host = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+    });
+    const threadId = await thread(alice, projectId);
+    await send(alice, threadId);
+    await until(
+      async () => (await turns(alice, threadId))[0]?.waiting === "template",
+    );
+    const buildId = builds(host.agent)[0] as string;
+    const templates = h.app.services.templates;
+
+    // Before the timeout, nothing changes.
+    h.advance(59 * 60 * 1000);
+    await templates.expireBuilds();
+    expect((await getTemplate(alice, projectId)).state).toBe("building");
+    expect(spawns(host.agent)).toHaveLength(0);
+
+    h.advance(2 * 60 * 1000);
+    await templates.expireBuilds();
+    expect(await getTemplate(alice, projectId)).toMatchObject({
+      state: "failed",
+      reason: "The build did not finish in 60 minutes.",
+    });
+    expect(
+      await host.agent.requestGithubToken(buildId, {
+        repo: REPO,
+        permission: "read",
+      }),
+    ).toMatchObject({ ok: false, error: { code: "no-active-turn" } });
+    await until(() => spawns(host.agent).length === 1);
+    expect(
+      (await job(spawns(host.agent)[0] as string)) as unknown,
+    ).toMatchObject({ template: "husk-template" });
+
+    // The late build result changes nothing.
+    await until(async () => {
+      host.agent.completeJobs();
+      return (await turns(alice, threadId))[0]?.status !== "queued";
+    });
+    await until(() => !host.agent.runningJobIds.includes(buildId));
+    await h.app.services.turns.idle();
+    expect((await getTemplate(alice, projectId)).state).toBe("failed");
+  });
+
   test("POST /api/projects/:id/rebuild works for the owner and is 404 for another user", async () => {
     const alice = await owner();
     const bob = await activeUser(h, "bob");

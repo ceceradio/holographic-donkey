@@ -29,6 +29,8 @@ export interface Config {
   huskTemplate: string;
   /** How often the control plane reads each project's base branch. */
   basePollIntervalMs: number;
+  /** How long a template build may run before it fails. */
+  buildTimeoutMs: number;
   /** The built web UI to serve, if any. */
   webDistDir?: string;
   github?: GithubAppConfig;
@@ -184,6 +186,10 @@ export async function loadConfig(
       "BASE_BRANCH_POLL_MINUTES must be a positive number.",
     );
   }
+  const buildMinutes = Number(env.BUILD_TIMEOUT_MINUTES ?? 60);
+  if (!Number.isFinite(buildMinutes) || buildMinutes <= 0) {
+    throw new ConfigError("BUILD_TIMEOUT_MINUTES must be a positive number.");
+  }
   return {
     webOrigin,
     portalDomain,
@@ -192,6 +198,7 @@ export async function loadConfig(
     trustProxy: env.TRUST_PROXY === "1",
     huskTemplate: env.HUSK_TEMPLATE ?? "husk-template",
     basePollIntervalMs: pollMinutes * 60 * 1000,
+    buildTimeoutMs: buildMinutes * 60 * 1000,
     webDistDir: env.WEB_DIST_DIR,
     github,
     lifecycle: lifecycle(env),

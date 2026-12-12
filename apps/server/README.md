@@ -26,6 +26,7 @@ The model proxy from `packages/model-proxy` is mounted at `/model-proxy` on the 
 | `CREDENTIAL_KEY_FILE` | The key that encrypts credentials, GitHub tokens, and secrets for husks at rest. Make it with `hd key create`. Keep it out of Postgres and its backups. |
 | `TRUST_PROXY` | `1` to take the client IP from the last `X-Forwarded-For` entry. Set it only behind Caddy. |
 | `HUSK_TEMPLATE` | The base VM a host copies for a new husk when the project has no setup template, because its newest template build failed. |
+| `BUILD_TIMEOUT_MINUTES` | How long a setup template build may run. A build that has not answered by then fails, gets no more tokens, and new husks of the project start without setup. Default 60, for a slow `.agents/setup`. |
 | `BASE_BRANCH_POLL_MINUTES` | How often the server reads the base branch of each project with a thread used in the last 7 days, and builds a new setup template when it moved. Default 5. |
 | `WEB_DIST_DIR` | The built web UI to serve, if any. |
 | `HUSK_PAUSE_AFTER_WORK_SECONDS` | A running husk pauses after this long without agent work (a queued or running turn) and `HUSK_PAUSE_AFTER_INTERACTION_SECONDS` without interaction. Default 300. |

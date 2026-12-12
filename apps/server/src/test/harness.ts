@@ -226,6 +226,7 @@ export async function startServer(
     huskTemplate: "husk-template",
     lifecycle: { ...DEFAULT_LIFECYCLE, ...options.lifecycle },
     basePollIntervalMs: 300_000,
+    buildTimeoutMs: 3_600_000,
     webDistDir: options.webDistDir,
   };
   const github = new FakeGithub();

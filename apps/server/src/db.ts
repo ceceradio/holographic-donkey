@@ -365,6 +365,8 @@ const MIGRATIONS: string[] = [
     state text NOT NULL CHECK (state IN ('building', 'ready', 'failed', 'gone')),
     reason text,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    -- A build still running at this time fails (BUILD_TIMEOUT_MINUTES).
+    expires_at timestamptz,
     built_at timestamptz
   );
   CREATE INDEX templates_project_host ON templates(project_id, host_id, created_at);
