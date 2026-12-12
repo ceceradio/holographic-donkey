@@ -105,7 +105,7 @@ test("reserved names cover the proxy settings and the husk's own variables", () 
   }
 });
 
-test("reserved names cover the bash names whose assignment runs code or ends the shell (#109)", () => {
+test("reserved names cover the bash names whose assignment runs code or ends the shell (#109, #144)", () => {
   for (const name of [
     "RANDOM",
     "SRANDOM",
@@ -114,6 +114,13 @@ test("reserved names cover the bash names whose assignment runs code or ends the
     "SHELLOPTS",
     "BASHOPTS",
     "POSIXLY_CORRECT",
+    "UID",
+    "EUID",
+    "PPID",
+    "BASH_VERSINFO",
+    "PROMPT_COMMAND",
+    "PS1",
+    "BASH_ENV",
   ]) {
     expect(isReservedEnvName(name)).toBe(true);
     // Bash names match with case, as the rule does: these are ordinary names.
@@ -125,30 +132,58 @@ test("reserved names cover the bash names whose assignment runs code or ends the
   expect(isReservedEnvName("LD_LIBRARY_PATH")).toBe(false);
 });
 
-test("bash runs no code from a value for any bash variable name that is not reserved", () => {
+test("bash runs no code from a value and does not stop for any bash variable name that is not reserved", () => {
   const dir = mkdtempSync(join(tmpdir(), "env-test-"));
+  const env = { PATH: process.env.PATH ?? "/usr/bin:/bin" };
   try {
-    const names = Bun.spawnSync(["bash", "--norc", "-c", "compgen -v"], {
-      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
-    })
+    const names = Bun.spawnSync(["bash", "--norc", "-c", "compgen -v"], { env })
       .stdout.toString()
       .split("\n")
+      // compgen -v in a new shell does not list these names, because they are not set.
+      .concat(["PROMPT_COMMAND", "PS1", "BASH_ENV"])
       .filter((name) => name !== "" && !isReservedEnvName(name));
     expect(names).toContain("SECONDS");
     const marker = join(dir, "ran");
-    for (const name of names) {
-      const file = join(dir, "env");
-      writeFileSync(
-        file,
-        formatEnvFile([{ name, value: `a[$(touch ${marker})]` }]),
-      );
-      const run = Bun.spawnSync(
-        ["bash", "--norc", "-c", 'set -a; . "$1"; set +a', "bash", file],
-        { env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } },
-      );
-      // Read-only names such as UID print an error, and the shell goes on.
-      expect({ name, exitCode: run.exitCode }).toEqual({ name, exitCode: 0 });
-      expect({ name, ran: existsSync(marker) }).toEqual({ name, ran: false });
+    const file = join(dir, "env");
+    // Source the file, then start an interactive bash, which uses
+    // PROMPT_COMMAND and PS1, and a non-interactive bash, which uses BASH_ENV.
+    const script =
+      'set -a; . "$1"; set +a; bash --norc -i </dev/null >/dev/null 2>&1; bash --norc -c true';
+    for (const mode of ["normal", "posix"]) {
+      for (const name of names) {
+        writeFileSync(
+          file,
+          formatEnvFile([{ name, value: `a[$(touch ${marker})]` }]),
+        );
+        const run = Bun.spawnSync(
+          [
+            "bash",
+            "--norc",
+            ...(mode === "posix" ? ["--posix"] : []),
+            "-c",
+            script,
+            "bash",
+            file,
+          ],
+          { env },
+        );
+        // A read-only name prints "readonly variable". In POSIX mode, the shell also exits with 127.
+        expect({ mode, name, stderr: run.stderr.toString() }).toEqual({
+          mode,
+          name,
+          stderr: "",
+        });
+        expect({ mode, name, exitCode: run.exitCode }).toEqual({
+          mode,
+          name,
+          exitCode: 0,
+        });
+        expect({ mode, name, ran: existsSync(marker) }).toEqual({
+          mode,
+          name,
+          ran: false,
+        });
+      }
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -27,7 +27,10 @@ export const EnvNameSchema = z
  * (#109): an assignment to `RANDOM`, `SRANDOM`, `OPTIND`, or `HISTCMD`
  * calculates the value as arithmetic, so a value such as `a[$(cmd)]` runs
  * `cmd`. `SHELLOPTS` and `BASHOPTS` are read-only, and `SHELLOPTS` after
- * `POSIXLY_CORRECT` ends the shell.
+ * `POSIXLY_CORRECT` ends the shell. `UID`, `EUID`, `PPID`, and
+ * `BASH_VERSINFO` are read-only, and in POSIX mode an assignment to one ends
+ * the shell (#144). Bash runs the value of `PROMPT_COMMAND` and `PS1` in an
+ * interactive shell, and of `BASH_ENV` in a new bash process (#144).
  */
 export const RESERVED_ENV_NAMES = [
   "HOME",
@@ -42,6 +45,13 @@ export const RESERVED_ENV_NAMES = [
   "SHELLOPTS",
   "BASHOPTS",
   "POSIXLY_CORRECT",
+  "UID",
+  "EUID",
+  "PPID",
+  "BASH_VERSINFO",
+  "PROMPT_COMMAND",
+  "PS1",
+  "BASH_ENV",
 ] as const;
 
 /** Prefixes a secret's name may not start with. `ANTHROPIC_` keeps model calls on the model proxy. */
