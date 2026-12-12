@@ -47,7 +47,13 @@ function thread(change: Partial<Thread> = {}): Thread {
     title: hostile("thread title"),
     creatorUserId: alice.id,
     members: [alice, mallory],
-    husk: { state: "running" },
+    husk: {
+      state: "running",
+      lastUsedAt: "2026-12-10T00:00:00Z",
+      stopsAt: null,
+      deletesAt: null,
+      restored: null,
+    },
     activeTurnId: null,
     createdAt: "2026-12-10T00:00:00Z",
     updatedAt: "2026-12-10T00:00:00Z",
@@ -63,6 +69,7 @@ function turn(id: string, change: Partial<ApiTurn> = {}): ApiTurn {
     text: "hello",
     status: "completed",
     reason: null,
+    waiting: null,
     createdAt: "2026-12-10T00:00:00Z",
     startedAt: null,
     endedAt: null,
@@ -474,5 +481,78 @@ describe("cancel", () => {
     expect(card?.textContent).toContain("Cancelled");
     expect(card?.textContent).toContain("Later, please");
     expect(card?.querySelector("button")).toBeNull();
+  });
+});
+
+describe("husk lifecycle", () => {
+  const HOUR = 60 * 60 * 1000;
+  const husk = (change: Partial<NonNullable<Thread["husk"]>>) => ({
+    state: "running" as const,
+    lastUsedAt: "2026-12-10T00:00:00Z",
+    stopsAt: null,
+    deletesAt: null,
+    restored: null,
+    ...change,
+  });
+  const lostNote = "does not remember the earlier turns";
+  const deleteNote = "Send a message to keep the husk";
+
+  test("says that the agent forgot whenever the husk did not restore", async () => {
+    const { page } = await openThread(
+      thread({ husk: husk({ restored: false }) }),
+    );
+    expect(page.textContent).toContain(lostNote);
+    const restored = await openThread(
+      thread({ husk: husk({ restored: true }) }),
+    );
+    expect(restored.page.textContent).not.toContain(lostNote);
+  });
+
+  test("says that the agent forgot after a failed first spawn and a lost husk", async () => {
+    // Turn 1 failed to spawn husk 1. Turns 2 and 3 ran in husk 2, which
+    // was lost, so husk 3 could not restore it.
+    const failedSpawn = turn("t-1", {
+      status: "failed",
+      reason: "The husk did not start: no-template",
+      startedAt: null,
+      createdAt: "2026-12-01T00:00:00Z",
+    });
+    const ran = ["t-2", "t-3"].map((id, i) =>
+      turn(id, {
+        startedAt: `2026-12-0${2 + i}T00:00:00Z`,
+        createdAt: `2026-12-0${2 + i}T00:00:00Z`,
+      }),
+    );
+    const { page } = await openThread(
+      thread({ husk: husk({ restored: false }) }),
+      [failedSpawn, ...ran],
+    );
+    expect(page.textContent).toContain(lostNote);
+  });
+
+  test("warns in the last 3 days before the husk is deleted, not before", async () => {
+    const at = (ms: number) => new Date(Date.now() + ms).toISOString();
+    const stopped = (deletesIn: number) =>
+      thread({ husk: husk({ state: "stopped", deletesAt: at(deletesIn) }) });
+    const late = await openThread(stopped(72 * HOUR - 60_000));
+    expect(late.page.textContent).toContain(deleteNote);
+    expect(late.page.textContent).toContain("Husk stopped");
+    const early = await openThread(stopped(72 * HOUR + 60_000));
+    expect(early.page.textContent).not.toContain(deleteNote);
+  });
+
+  test("shows why each queued turn waits, and preparing the project", async () => {
+    const waits = (["cap", "room", "template"] as const).map((waiting) =>
+      turn(`t-${waiting}`, { status: "queued", waiting }),
+    );
+    const { page } = await openThread(thread({ husk: null }), waits);
+    const card = (id: string) =>
+      page.querySelector(`[data-turn-id="${id}"]`)?.textContent ?? "";
+    expect(card("t-cap")).toContain("your maximum number of running turns");
+    expect(card("t-room")).toContain("no host has room");
+    expect(card("t-template")).toContain("the template is ready");
+    expect(page.querySelector(".thread-head")?.textContent).toContain(
+      "Preparing the project",
+    );
   });
 });

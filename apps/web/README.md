@@ -12,11 +12,13 @@ The fake has three accounts, each with the password `periwinkle-notes-2026`:
 
 | Username | Has |
 | --- | --- |
-| `alice` | Admin, an authenticator app and a passkey, GitHub, an Anthropic credential, a project with the secret `NPM_TOKEN`, and the recorded thread shared with Bob |
-| `bob` | An authenticator app and an Anthropic credential, no GitHub |
+| `alice` | Admin, an authenticator app and a passkey, GitHub, an Anthropic credential, a project with the secret `NPM_TOKEN` and a ready setup template, a project whose template build failed, the recorded thread shared with Bob, and one thread for each husk lifecycle state |
+| `bob` | An authenticator app and an Anthropic credential, no GitHub, and a cap of 1 running turn. His turn on "Bob's long refactor" runs until someone cancels it, so his turn on "Bob's docs pass" waits for the cap. |
 | `carol` | No second factor, so login goes to setup |
 
 The fake accepts any 6-digit authenticator code except `000000`, one time in each 30 seconds. "Connect GitHub" goes to a github.com URL, as with the real server. Set `GITHUB_APP=off` to act as a server with no GitHub App, so the fake sends `installUrl: null` and answers "Connect GitHub" with the server's 409 `github-not-connected`. To finish the connection, open `/dev/github-approve` in the same browser; it plays the part of GitHub's approve page. `POST /dev/expire-reauth` ends the recent authentication of every session, to try the reauthentication prompt. `/dev/events` replays the recorded agent events without logging in.
+
+Alice's threads show the husk lifecycle (#81): "Tidy the README" is paused, "Try a Bun upgrade" is stopped and is deleted in less than 3 days, "Speed up the tests" has a new husk that could not restore the earlier one, and the turn on "Find the flaky test" waits for room. The fake has no hosts, so that turn waits until someone cancels it. A new project, or a rebuild of `alice-kim/notes`, builds a template for 20 seconds. In that time, a message on a thread of the project waits for the template.
 
 `bun run build` writes the production files to `dist/`.
 

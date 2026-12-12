@@ -7,6 +7,7 @@ import {
   type Project,
   type Repo,
   type Thread,
+  type User,
 } from "../api.ts";
 import { Link, navigate, useLocation } from "../router.tsx";
 import { ErrorText, Field, formatTime, useAction, useLoad } from "../ui.tsx";
@@ -208,14 +209,26 @@ export function isGithubUrl(url: string | null) {
   return url?.startsWith("https://github.com/") ?? false;
 }
 
+/** How often the page reads the projects again while a template builds. */
+const BUILD_POLL_MS = 5000;
 const DEFAULT_SIZE: HuskSize = { cpus: 2, memoryMiB: 4096, diskGiB: 20 };
 
-export function ProjectsPage() {
+export function ProjectsPage({ me }: { me: User }) {
   const projects = useLoad(
     () => api.get<{ projects: Project[] }>("/api/projects"),
     [],
   );
   const action = useAction();
+  const building = projects.data?.projects.some(
+    (project) => project.template?.state === "building",
+  );
+  const { reload } = projects;
+  useEffect(() => {
+    // The API sends no event when a build ends, so read the projects again.
+    if (!building) return;
+    const timer = setInterval(reload, BUILD_POLL_MS);
+    return () => clearInterval(timer);
+  }, [building, reload]);
   return (
     <>
       <h1>Projects</h1>
@@ -266,6 +279,11 @@ export function ProjectsPage() {
                 ? "the thread's creator"
                 : "the GitHub App bot"}
             </div>
+            <TemplateStatus
+              project={project}
+              isOwner={project.ownerUserId === me.id}
+              onRebuilt={projects.reload}
+            />
             <ProjectSecrets projectId={project.id} />
           </li>
         ))}
@@ -274,6 +292,63 @@ export function ProjectsPage() {
         <p className="muted">No projects yet.</p>
       )}
     </>
+  );
+}
+
+/** The short form of a commit, as GitHub shows it. */
+const shortCommit = (commit: string | null) => commit?.slice(0, 7) ?? "unknown";
+
+/** The project's newest setup template build, and a rebuild button for the owner. */
+function TemplateStatus({
+  project,
+  isOwner,
+  onRebuilt,
+}: {
+  project: Project;
+  isOwner: boolean;
+  onRebuilt: () => void;
+}) {
+  const action = useAction();
+  const template = project.template;
+  let state: string;
+  if (!template) state = "Not built yet.";
+  else if (template.state === "building") {
+    state = `Building at commit ${shortCommit(template.commit)}. New threads wait until it is ready.`;
+  } else if (template.state === "ready") {
+    state = `Ready at commit ${shortCommit(template.commit)}, built ${formatTime(template.builtAt)}.`;
+  } else {
+    state = `Failed at commit ${shortCommit(template.commit)}, ${formatTime(template.builtAt)}. New husks start without setup until a build succeeds.`;
+  }
+  return (
+    <div className={`template template-${template?.state ?? "none"}`}>
+      <div className="row">
+        <span className="grow">
+          <strong>Setup template:</strong> {state}
+        </span>
+        {isOwner && (
+          <button
+            type="button"
+            className="small"
+            disabled={action.busy || template?.state === "building"}
+            onClick={() =>
+              action.run(async () => {
+                await api.post(
+                  `/api/projects/${encodeURIComponent(project.id)}/rebuild`,
+                  {},
+                );
+                onRebuilt();
+              })
+            }
+          >
+            Rebuild
+          </button>
+        )}
+      </div>
+      {template?.state === "failed" && template.reason && (
+        <pre className="template-reason">{template.reason}</pre>
+      )}
+      <ErrorText error={action.error} />
+    </div>
   );
 }
 

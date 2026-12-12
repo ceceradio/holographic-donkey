@@ -242,3 +242,47 @@ describe("web UI source", () => {
     expect(text).not.toMatch(/<style|\sstyle=/);
   }, 30_000);
 });
+
+describe("fake API lifecycle", () => {
+  test("an admin changes a cap, and a user who is not an admin cannot", async () => {
+    const { api } = setup();
+    await logIn(api, "bob");
+    const path = "/api/admin/users/user-bob/max-concurrent-turns";
+    const error = await api
+      .put(path, { maxConcurrentTurns: 5 })
+      .catch((cause: unknown) => cause);
+    expect(error).toMatchObject({ status: 403, code: "forbidden" });
+
+    const admin = setup().api;
+    await logIn(admin, "alice");
+    expect(await admin.put(path, { maxConcurrentTurns: 5 })).toEqual({
+      maxConcurrentTurns: 5,
+      defaultMaxConcurrentTurns: 2,
+    });
+    const bad = await admin
+      .put(path, { maxConcurrentTurns: 0 })
+      .catch((cause: unknown) => cause);
+    expect(bad).toMatchObject({ status: 400, code: "invalid-request" });
+  });
+
+  test("a higher cap starts a turn that waits for the cap", async () => {
+    const { api } = setup();
+    await logIn(api, "alice");
+    type T = { id: string; status: string; waiting: string | null };
+    const waitingTurn = async () =>
+      (await api.get<{ turns: T[] }>("/api/threads/thread-7/turns")).turns.find(
+        (t) => t.id === "turn-7",
+      );
+    expect(await waitingTurn()).toMatchObject({
+      status: "queued",
+      waiting: "cap",
+    });
+    await api.put("/api/admin/users/user-bob/max-concurrent-turns", {
+      maxConcurrentTurns: 2,
+    });
+    expect(await waitingTurn()).toMatchObject({
+      status: "running",
+      waiting: null,
+    });
+  });
+});

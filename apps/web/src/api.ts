@@ -35,6 +35,14 @@ export type Project = {
   githubIdentity: "creator" | "bot";
   ownerUserId: string;
   createdAt: string;
+  /** The project's newest setup template build. Null until the first build starts. */
+  template: Template | null;
+};
+export type Template = {
+  state: "building" | "ready" | "failed";
+  commit: string | null;
+  builtAt: string | null;
+  reason: string | null;
 };
 export type Usage = {
   inputTokens: number;
@@ -49,11 +57,14 @@ export type ApiTurn = {
   text: string;
   status: "queued" | "running" | "completed" | "failed" | "cancelled";
   reason: string | null;
+  /** Why a queued turn waits. Null when the turn is not queued. */
+  waiting: TurnWaiting | null;
   createdAt: string;
   startedAt: string | null;
   endedAt: string | null;
   usage: Usage;
 };
+export type TurnWaiting = "cap" | "room" | "template";
 export type HuskState =
   | "pending"
   | "creating"
@@ -69,10 +80,21 @@ export type Thread = {
   title: string;
   creatorUserId: string;
   members: User[];
-  husk: { state: HuskState } | null;
+  husk: Husk | null;
   activeTurnId: string | null;
   createdAt: string;
   updatedAt: string;
+};
+export type Husk = {
+  state: HuskState;
+  /** The later of the last agent work and the last interaction. */
+  lastUsedAt: string;
+  /** When a paused husk stops, if nobody uses it first. */
+  stopsAt: string | null;
+  /** When a paused or stopped husk is deleted, if nobody uses it first. */
+  deletesAt: string | null;
+  /** False: the husk could not restore the thread's earlier husk. */
+  restored: boolean | null;
 };
 export type Passkey = {
   id: string;
@@ -108,7 +130,12 @@ export type AnthropicCredential = {
 };
 /** A personal or project secret. The API never sends its value. */
 export type SecretInfo = { name: string; updatedAt: string };
-export type AdminUser = User & { hasSecondFactor: boolean; createdAt: string };
+export type AdminUser = User & {
+  hasSecondFactor: boolean;
+  /** How many turns the user can run at one time. Null: the server default. */
+  maxConcurrentTurns: number | null;
+  createdAt: string;
+};
 export type InviteInfo = {
   id: string;
   createdAt: string;
