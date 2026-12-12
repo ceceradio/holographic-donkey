@@ -26,6 +26,18 @@ export const HuskStateSchema = z.enum([
 ]);
 export type HuskState = z.infer<typeof HuskStateSchema>;
 
+/**
+ * A husk ID: letters, digits, `-`, and `_`, as in the UUIDs the control
+ * plane makes. It has no `.` or `/`, so it cannot be a path. The host agent
+ * still never uses an ID as a path (see `stop`). Jobs, job outputs,
+ * `register`, and `husk.state` use it. `token.request` and `env.request` do
+ * not, because there `huskId` can hold a build job's ID, and job IDs can
+ * contain `:`.
+ */
+export const HuskIdSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9_-]{1,128}$/, "expected letters, digits, - and _");
+
 const ResourceSchema = z.strictObject({
   total: z.number().min(0),
   free: z.number().min(0),
@@ -50,7 +62,7 @@ export const CapacitySchema = z.strictObject({
 export type Capacity = z.infer<typeof CapacitySchema>;
 
 const HuskStateEntrySchema = z.strictObject({
-  huskId: IdSchema,
+  huskId: HuskIdSchema,
   state: HuskStateSchema,
 });
 
@@ -108,18 +120,9 @@ export type CapacityMessage = z.infer<typeof CapacityMessageSchema>;
 
 // Jobs
 
-/**
- * A husk ID that can name a backup: letters, digits, `-`, and `_`, as in the
- * UUIDs the control plane makes. It has no `.` or `/`, so it cannot be a
- * path. The host agent still never uses an ID as a path (see `stop`).
- */
-export const HuskIdSchema = z
-  .string()
-  .regex(/^[A-Za-z0-9_-]{1,128}$/, "expected letters, digits, - and _");
-
 export const SpawnJobSchema = z.strictObject({
   kind: z.literal("spawn"),
-  huskId: IdSchema,
+  huskId: HuskIdSchema,
   project: ProjectSchema,
   /** The stopped template VM to copy, such as the project's setup snapshot. */
   template: z.string().min(1),
@@ -138,7 +141,7 @@ export const SpawnJobSchema = z.strictObject({
 });
 export const PauseJobSchema = z.strictObject({
   kind: z.literal("pause"),
-  huskId: IdSchema,
+  huskId: HuskIdSchema,
 });
 /**
  * Starts a paused or stopped husk. Before the VM starts, the host agent
@@ -148,7 +151,7 @@ export const PauseJobSchema = z.strictObject({
  */
 export const WakeJobSchema = z.strictObject({
   kind: z.literal("wake"),
-  huskId: IdSchema,
+  huskId: HuskIdSchema,
 });
 /**
  * Stops a running or paused husk, in this order:
@@ -164,7 +167,7 @@ export const WakeJobSchema = z.strictObject({
  */
 export const StopJobSchema = z.strictObject({
   kind: z.literal("stop"),
-  huskId: IdSchema,
+  huskId: HuskIdSchema,
 });
 /**
  * Deletes a husk. With `keepBackup`, the host agent keeps the husk's backup
@@ -178,12 +181,12 @@ export const StopJobSchema = z.strictObject({
  */
 export const DeleteJobSchema = z.strictObject({
   kind: z.literal("delete"),
-  huskId: IdSchema,
+  huskId: HuskIdSchema,
   keepBackup: z.boolean().optional(),
 });
 export const ExecJobSchema = z.strictObject({
   kind: z.literal("exec"),
-  huskId: IdSchema,
+  huskId: HuskIdSchema,
   /** The program and its arguments, run without a shell. */
   command: z.array(z.string()).min(1),
   cwd: z.string().min(1).optional(),
@@ -250,7 +253,7 @@ export const JobMessageSchema = z.strictObject({
 export type JobMessage = z.infer<typeof JobMessageSchema>;
 
 const HuskJobOutputSchema = (kind: "pause" | "wake" | "delete") =>
-  z.strictObject({ kind: z.literal(kind), huskId: IdSchema });
+  z.strictObject({ kind: z.literal(kind), huskId: HuskIdSchema });
 
 /**
  * A part of a backup that the host agent can drop to stay under the host's
@@ -277,7 +280,7 @@ export type Backup = z.infer<typeof BackupSchema>;
 export const JobOutputSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     kind: z.literal("spawn"),
-    huskId: IdSchema,
+    huskId: HuskIdSchema,
     /** True if the host agent restored the `restoreFrom` husk's backup. */
     restored: z.boolean(),
   }),
@@ -285,14 +288,14 @@ export const JobOutputSchema = z.discriminatedUnion("kind", [
   HuskJobOutputSchema("wake"),
   z.strictObject({
     kind: z.literal("stop"),
-    huskId: IdSchema,
+    huskId: HuskIdSchema,
     /** `null` if the host agent wrote no backup, such as for a husk with no repo. */
     backup: BackupSchema.nullable(),
   }),
   HuskJobOutputSchema("delete"),
   z.strictObject({
     kind: z.literal("exec"),
-    huskId: IdSchema,
+    huskId: HuskIdSchema,
     exitCode: z.int(),
     stdout: z.string(),
     stderr: z.string(),
@@ -352,7 +355,7 @@ export type JobAck = z.infer<typeof JobAckSchema>;
 export const HuskStateReportSchema = z
   .strictObject({
     type: z.literal("husk.state"),
-    huskId: IdSchema,
+    huskId: HuskIdSchema,
     state: HuskStateSchema,
     reason: z.string().min(1).optional(),
     at: TimestampSchema,

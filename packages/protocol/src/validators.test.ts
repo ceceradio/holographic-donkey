@@ -876,6 +876,67 @@ test("restoreFrom takes only a husk ID, never a path", () => {
   }
 });
 
+test("a job's huskId is never a path", () => {
+  const ok = (job: object) =>
+    JobMessageSchema.safeParse({ type: "job", jobId: "job-1", job }).success;
+  for (const huskId of ["../jobs.json", "/etc/passwd", "a/b", "husk-1.bak"]) {
+    expect(ok({ kind: "stop", huskId })).toBe(false);
+    expect(ok({ kind: "delete", huskId, keepBackup: true })).toBe(false);
+    expect(ok({ kind: "wake", huskId })).toBe(false);
+  }
+  expect(ok({ kind: "stop", huskId: "husk-1" })).toBe(true);
+  expect(
+    ok({ kind: "delete", huskId: "0b9f6c2e-4a7d-4e1b-9c3a-2f5d8e6b1a90" }),
+  ).toBe(true);
+  expect(
+    JobResultMessageSchema.safeParse({
+      type: "job.result",
+      jobId: "job-1",
+      result: {
+        ok: true,
+        output: { kind: "stop", huskId: "../jobs.json", backup: null },
+      },
+    }).success,
+  ).toBe(false);
+});
+
+test("husk reports refuse a path as a husk ID, but token and env requests take a build job ID", () => {
+  expect(
+    HuskStateReportSchema.safeParse({
+      type: "husk.state",
+      huskId: "../jobs.json",
+      state: "running",
+      at,
+    }).success,
+  ).toBe(false);
+  expect(
+    RegisterSchema.safeParse({
+      type: "register",
+      hostId: "chocolate",
+      hostAgentVersion: "0.0.0",
+      protocolVersion: 4,
+      husks: [{ huskId: "../jobs.json", state: "stopped" }],
+    }).success,
+  ).toBe(false);
+  // In a build-template job, huskId holds the build job's ID, which can
+  // contain ":".
+  expect(
+    TokenRequestSchema.safeParse({
+      type: "token.request",
+      requestId: "token-1",
+      huskId: "build:abc",
+      request: { kind: "github", repo: project.repo, permission: "read" },
+    }).success,
+  ).toBe(true);
+  expect(
+    EnvRequestSchema.safeParse({
+      type: "env.request",
+      requestId: "env-1",
+      huskId: "build:abc",
+    }).success,
+  ).toBe(true);
+});
+
 test("a stop output names only the known dropped parts", () => {
   const result = (dropped: string[]) => ({
     type: "job.result",
