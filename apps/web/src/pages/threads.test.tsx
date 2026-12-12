@@ -497,35 +497,37 @@ describe("husk lifecycle", () => {
   const lostNote = "does not remember the earlier turns";
   const deleteNote = "Send a message to keep the husk";
 
-  test("says that the agent forgot only when a turn ran before", async () => {
-    const ran = turn("t-ran", {
-      startedAt: "2026-12-01T00:00:00Z",
-      createdAt: "2026-12-01T00:00:00Z",
-    });
+  test("says that the agent forgot whenever the husk did not restore", async () => {
     const { page } = await openThread(
       thread({ husk: husk({ restored: false }) }),
-      [ran],
     );
     expect(page.textContent).toContain(lostNote);
+    const restored = await openThread(
+      thread({ husk: husk({ restored: true }) }),
+    );
+    expect(restored.page.textContent).not.toContain(lostNote);
   });
 
-  test("says nothing when the first husk failed before any turn ran (#128)", async () => {
-    const failedSpawn = turn("t-fail", {
+  test("says that the agent forgot after a failed first spawn and a lost husk", async () => {
+    // Turn 1 failed to spawn husk 1. Turns 2 and 3 ran in husk 2, which
+    // was lost, so husk 3 could not restore it.
+    const failedSpawn = turn("t-1", {
       status: "failed",
       reason: "The husk did not start: no-template",
       startedAt: null,
-      createdAt: "2026-12-10T00:00:00Z",
+      createdAt: "2026-12-01T00:00:00Z",
     });
-    const now = turn("t-now", {
-      status: "running",
-      startedAt: "2026-12-10T00:05:00Z",
-      createdAt: "2026-12-10T00:05:00Z",
-    });
-    const { page } = await openThread(
-      thread({ husk: husk({ restored: false }), activeTurnId: now.id }),
-      [failedSpawn, now],
+    const ran = ["t-2", "t-3"].map((id, i) =>
+      turn(id, {
+        startedAt: `2026-12-0${2 + i}T00:00:00Z`,
+        createdAt: `2026-12-0${2 + i}T00:00:00Z`,
+      }),
     );
-    expect(page.textContent).not.toContain(lostNote);
+    const { page } = await openThread(
+      thread({ husk: husk({ restored: false }) }),
+      [failedSpawn, ...ran],
+    );
+    expect(page.textContent).toContain(lostNote);
   });
 
   test("warns in the last 3 days before the husk is deleted, not before", async () => {

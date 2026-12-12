@@ -40,32 +40,6 @@ function huskLabel(husk: Husk | null, preparing: boolean): string {
   return husk ? (huskLabels[husk.state] ?? husk.state) : "No husk yet";
 }
 
-/**
- * True if the husk could not restore its thread's earlier husk, and a turn
- * ran in that earlier husk. If the thread's first husk failed before any
- * turn ran, the next husk also reports `restored: false` (#128), but the
- * agent lost nothing. A turn that failed and never started marks such a
- * failed husk, so only a turn that ran before it counts.
- */
-export function forgotEarlierTurns(
-  husk: Husk | null,
-  turns: ApiTurn[],
-): boolean {
-  if (husk?.restored !== false) return false;
-  const failedSpawns = turns.filter(
-    (t) => t.status === "failed" && t.startedAt === null,
-  );
-  const newestFailedSpawn = failedSpawns
-    .map((t) => t.createdAt)
-    .sort()
-    .at(-1);
-  return turns.some(
-    (t) =>
-      t.startedAt !== null &&
-      (newestFailedSpawn === undefined || t.createdAt < newestFailedSpawn),
-  );
-}
-
 /** Why a queued turn waits, in words. */
 function waitText(turn: ApiTurn, isMe: boolean, name: string): string | null {
   switch (turn.waiting) {
@@ -256,7 +230,8 @@ export function ThreadView({
   const deletesAt = husk?.deletesAt ? Date.parse(husk.deletesAt) : null;
   const deleteSoon =
     deletesAt !== null && deletesAt - Date.now() <= DELETE_WARNING_MS;
-  const forgot = forgotEarlierTurns(husk, Object.values(turns));
+  // The server sends false only when the agent lost earlier turns (#128).
+  const forgot = husk?.restored === false;
 
   return (
     <div className="thread-page">
