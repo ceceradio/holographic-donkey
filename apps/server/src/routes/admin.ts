@@ -22,7 +22,7 @@ export function adminRoutes(s: Services): Route[] {
       pattern: "/api/admin/users",
       handler: async () => {
         const rows = await s.db.query<Record<string, unknown>>(
-          `SELECT u.id, u.username, u.display_name, u.is_admin, u.created_at,
+          `SELECT u.id, u.username, u.display_name, u.is_admin, u.created_at, u.max_concurrent_turns,
              (u.totp_secret_sealed IS NOT NULL OR EXISTS (SELECT 1 FROM passkeys p WHERE p.user_id = u.id)) AS has_second_factor
            FROM users u ORDER BY u.created_at`,
         );
@@ -33,8 +33,41 @@ export function adminRoutes(s: Services): Route[] {
             displayName: row.display_name,
             isAdmin: row.is_admin,
             hasSecondFactor: row.has_second_factor,
+            maxConcurrentTurns: row.max_concurrent_turns ?? null,
             createdAt: new Date(row.created_at as string).toISOString(),
           })),
+        });
+      },
+    },
+    {
+      ...admin,
+      method: "PUT",
+      pattern: "/api/admin/users/:id/max-concurrent-turns",
+      handler: async (ctx) => {
+        const { maxConcurrentTurns } = await body(
+          ctx,
+          z.object({
+            maxConcurrentTurns: z.int().min(1).max(100).nullable(),
+          }),
+        );
+        const id = ctx.params.id as string;
+        const rows = await s.db.query(
+          "UPDATE users SET max_concurrent_turns = $2 WHERE id = $1 RETURNING id",
+          [id, maxConcurrentTurns],
+        );
+        if (rows.length === 0) throw notFound();
+        await s.audit.record({
+          action: "user.cap-changed",
+          actorUserId: actor(ctx),
+          subjectUserId: id,
+          ip: ctx.ip,
+          details: { maxConcurrentTurns },
+        });
+        // A higher cap can start the user's turns that wait for it.
+        s.turns.capChanged(id);
+        return json({
+          maxConcurrentTurns,
+          defaultMaxConcurrentTurns: s.config.lifecycle.maxConcurrentTurns,
         });
       },
     },

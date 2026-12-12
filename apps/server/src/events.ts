@@ -31,6 +31,11 @@ export class ThreadEvents {
     };
   }
 
+  /** The threads that have at least one open stream. Only members open one. */
+  watched(): string[] {
+    return [...this.subscribers.keys()];
+  }
+
   publish(threadId: string, message: StreamMessage): void {
     for (const subscriber of this.subscribers.get(threadId) ?? []) {
       subscriber.send(message);

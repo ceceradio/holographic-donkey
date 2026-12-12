@@ -44,6 +44,8 @@ export interface HubHandlers {
    */
   env(hostId: string, huskId: string): Promise<EnvAnswer>;
   huskState(hostId: string, report: HuskStateReport): Promise<void>;
+  /** Called after a host reports its capacity, which may show new room. */
+  capacity(hostId: string): void;
   /** Called after a host registers and its pending jobs are resent. */
   registered(hostId: string): Promise<void>;
   disconnected(hostId: string): void;
@@ -125,8 +127,11 @@ export class HostHub {
     transport.onClose = () => this.dropped(connection);
   }
 
-  /** Picks a connected host with room for `need`, and reserves the room. */
-  place(need: Need): string | undefined {
+  /**
+   * Picks a connected host with room for `need`, and reserves the room.
+   * `prefer` gets the husk if it has room, such as the host with a backup.
+   */
+  place(need: Need, prefer?: string): string | undefined {
     const candidates: Candidate[] = [];
     for (const connection of this.connections.values()) {
       const capacity =
@@ -135,12 +140,22 @@ export class HostHub {
         candidates.push({ hostId: connection.hostId, capacity });
       }
     }
-    const hostId = pickHost(candidates, need);
+    const preferred = candidates.filter((c) => c.hostId === prefer);
+    const hostId =
+      (preferred.length > 0 ? pickHost(preferred, need) : undefined) ??
+      pickHost(candidates, need);
     if (hostId) {
       const current = candidates.find((c) => c.hostId === hostId)?.capacity;
       if (current) this.reserved.set(hostId, reserve(current, need));
     }
     return hostId;
+  }
+
+  /** The hosts that are connected and registered. */
+  connectedHostIds(): string[] {
+    return [...this.connections.values()]
+      .filter((connection) => connection.registered)
+      .map((connection) => connection.hostId);
   }
 
   capacity(hostId: string): Capacity | undefined {
@@ -326,6 +341,7 @@ export class HostHub {
           "UPDATE hosts SET capacity = $2::text::jsonb WHERE id = $1",
           [hostId, JSON.stringify(message.capacity)],
         );
+        this.handlers?.capacity(hostId);
         return;
       case "job.result": {
         // Only a job sent to this host may be completed by it.

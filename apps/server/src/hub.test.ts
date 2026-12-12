@@ -42,6 +42,7 @@ beforeEach(async () => {
       reports.push(report);
     },
     registered: async () => {},
+    capacity: () => {},
     disconnected: () => {},
   };
   await db.query("INSERT INTO hosts (id, token_hash) VALUES ('host-1', 'x')");

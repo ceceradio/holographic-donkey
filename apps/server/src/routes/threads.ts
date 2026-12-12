@@ -1,6 +1,7 @@
 import type { AgentEvent } from "@holographic-donkey/protocol";
 import { z } from "zod";
 import { toUser } from "../auth/sessions.ts";
+import type { LifecycleSettings } from "../config.ts";
 import { type Db, one, type Row } from "../db.ts";
 import {
   type AuthedCtx,
@@ -11,6 +12,7 @@ import {
   notFound,
   type Route,
 } from "../http.ts";
+import { lastUsed } from "../husks.ts";
 import type { Services } from "../services.ts";
 import { turnViews } from "../turns.ts";
 import { USERNAME } from "./auth.ts";
@@ -32,8 +34,15 @@ export async function memberThread(
   return row;
 }
 
-/** The API's `Thread` shape. */
-export async function threadView(db: Db, threadId: string) {
+/**
+ * The API's `Thread` shape. `stopsAt` and `deletesAt` say when the sweeper
+ * acts if nobody uses the husk before then; they are null while it runs.
+ */
+export async function threadView(
+  db: Db,
+  threadId: string,
+  settings: LifecycleSettings,
+) {
   const row = await one(
     db,
     `SELECT t.*, p.repo FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = $1`,
@@ -45,11 +54,14 @@ export async function threadView(db: Db, threadId: string) {
      WHERE m.thread_id = $1 ORDER BY m.added_at, u.username`,
     [threadId],
   );
-  const husk = await one<{ state: string }>(
+  const husk = await one(
     db,
-    "SELECT state FROM husks WHERE thread_id = $1 ORDER BY created_at DESC LIMIT 1",
+    "SELECT * FROM husks WHERE thread_id = $1 ORDER BY created_at DESC LIMIT 1",
     [threadId],
   );
+  const used = husk ? lastUsed(husk) : 0;
+  const at = (ms: number) => new Date(used + ms).toISOString();
+  const idle = husk?.state === "paused" || husk?.state === "stopped";
   const active = await one<{ id: string }>(
     db,
     "SELECT id FROM turns WHERE thread_id = $1 AND status = 'running' LIMIT 1",
@@ -62,7 +74,15 @@ export async function threadView(db: Db, threadId: string) {
     title: row.title as string,
     creatorUserId: row.creator_user_id as string,
     members: members.map(toUser),
-    husk: husk ? { state: husk.state } : null,
+    husk: husk
+      ? {
+          state: husk.state as string,
+          lastUsedAt: new Date(used).toISOString(),
+          stopsAt: husk.state === "paused" ? at(settings.stopAfterMs) : null,
+          deletesAt: idle ? at(settings.deleteAfterMs) : null,
+          restored: (husk.restored as boolean | null) ?? null,
+        }
+      : null,
     activeTurnId: active?.id ?? null,
     createdAt: new Date(row.created_at as string).toISOString(),
     updatedAt: new Date(row.updated_at as string).toISOString(),
@@ -87,12 +107,12 @@ export async function storedEvents(
 export function threadRoutes(s: Services): Route[] {
   const user = (ctx: unknown) => (ctx as AuthedCtx).auth.user;
   const view = async (threadId: string) => {
-    const thread = await threadView(s.db, threadId);
+    const thread = await threadView(s.db, threadId, s.config.lifecycle);
     if (!thread) throw notFound();
     return thread;
   };
   const changed = async (threadId: string) => {
-    const thread = await threadView(s.db, threadId);
+    const thread = await threadView(s.db, threadId, s.config.lifecycle);
     if (thread) s.events.publish(threadId, { type: "thread", thread });
     return thread;
   };
