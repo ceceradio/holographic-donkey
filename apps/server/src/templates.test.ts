@@ -235,6 +235,8 @@ describe("template builds", () => {
     await until(
       async () => (await turns(alice, threadId))[0]?.waiting === "template",
     );
+    // The turn can wait before the build job gets to the host.
+    await until(() => builds(host.agent).length === 1);
     const buildId = builds(host.agent)[0] as string;
     const templates = h.app.services.templates;
 
@@ -339,11 +341,15 @@ describe("base branch polling", () => {
       async () => (await getTemplate(alice, used))?.commit === NEW_HEAD,
     );
     // The older template is gone; one ready template is left on the host.
-    const ready = await h.db.query(
-      "SELECT 1 FROM templates WHERE project_id = $1 AND state = 'ready'",
-      [used],
-    );
-    expect(ready).toHaveLength(1);
+    // The build result marks the new template ready before it marks the
+    // older one gone, so wait for both.
+    await until(async () => {
+      const ready = await h.db.query<{ base_commit: string }>(
+        "SELECT base_commit FROM templates WHERE project_id = $1 AND state = 'ready'",
+        [used],
+      );
+      return ready.length === 1 && ready[0]?.base_commit === NEW_HEAD;
+    });
   });
 
   test("a branch move during a build builds the newest commit after it", async () => {
