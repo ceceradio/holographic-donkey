@@ -15,6 +15,7 @@ import {
   type Route,
 } from "../http.ts";
 import type { Services } from "../services.ts";
+import { templateView } from "../templates.ts";
 import { reachableRepos } from "./github.ts";
 
 const DEFAULT_SIZE = { cpus: 2, memoryMiB: 4096, diskGiB: 20 };
@@ -28,6 +29,12 @@ export const toProject = (row: Row) => ({
   githubIdentity: row.github_identity as "creator" | "bot",
   ownerUserId: row.owner_user_id as string,
   createdAt: new Date(row.created_at as string).toISOString(),
+});
+
+/** The API's `Project`, with its template. */
+const projectView = async (s: Services, row: Row) => ({
+  ...toProject(row),
+  template: await templateView(s.db, row.id as string),
 });
 
 /** The project if the user owns it; otherwise 404, as for a missing one. */
@@ -53,7 +60,9 @@ export function projectRoutes(s: Services): Route[] {
           "SELECT * FROM projects WHERE owner_user_id = $1 AND deleted_at IS NULL ORDER BY created_at",
           [user(ctx).id],
         );
-        return json({ projects: rows.map(toProject) });
+        const projects = [];
+        for (const row of rows) projects.push(await projectView(s, row));
+        return json({ projects });
       },
     },
     {
@@ -95,7 +104,8 @@ export function projectRoutes(s: Services): Route[] {
             s.now(),
           ],
         );
-        return json({ project: toProject(row as Row) }, 201);
+        await s.templates.projectCreated(row?.id as string);
+        return json({ project: await projectView(s, row as Row) }, 201);
       },
     },
     {
@@ -104,7 +114,8 @@ export function projectRoutes(s: Services): Route[] {
       access: ["active"],
       handler: async (ctx) =>
         json({
-          project: toProject(
+          project: await projectView(
+            s,
             await ownedProject(s, user(ctx).id, ctx.params.id as string),
           ),
         }),
@@ -138,7 +149,21 @@ export function projectRoutes(s: Services): Route[] {
             input.githubIdentity ?? row.github_identity,
           ],
         );
-        return json({ project: toProject(updated as Row) });
+        return json({ project: await projectView(s, updated as Row) });
+      },
+    },
+    {
+      method: "POST",
+      pattern: "/api/projects/:id/rebuild",
+      access: ["active"],
+      handler: async (ctx) => {
+        const row = await ownedProject(
+          s,
+          user(ctx).id,
+          ctx.params.id as string,
+        );
+        await s.templates.rebuild(row.id as string);
+        return json({ project: await projectView(s, row) }, 202);
       },
     },
     {

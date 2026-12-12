@@ -25,7 +25,8 @@ The model proxy from `packages/model-proxy` is mounted at `/model-proxy` on the 
 | `REDIS_URL` | Redis, for the job queue and login rate limits. |
 | `CREDENTIAL_KEY_FILE` | The key that encrypts credentials, GitHub tokens, and secrets for husks at rest. Make it with `hd key create`. Keep it out of Postgres and its backups. |
 | `TRUST_PROXY` | `1` to take the client IP from the last `X-Forwarded-For` entry. Set it only behind Caddy. |
-| `HUSK_TEMPLATE` | The stopped template VM a host copies for a new husk. |
+| `HUSK_TEMPLATE` | The base VM a host copies for a new husk when the project has no setup template, because its newest template build failed. |
+| `BASE_BRANCH_POLL_MINUTES` | How often the server reads the base branch of each project with a thread used in the last 7 days, and builds a new setup template when it moved. Default 5. |
 | `WEB_DIST_DIR` | The built web UI to serve, if any. |
 | `HUSK_PAUSE_AFTER_WORK_SECONDS` | A running husk pauses after this long without agent work (a queued or running turn) and `HUSK_PAUSE_AFTER_INTERACTION_SECONDS` without interaction. Default 300. |
 | `HUSK_PAUSE_AFTER_INTERACTION_SECONDS` | See above. An interaction is a message, an open thread stream, the terminal, or a portal. Default 1200. |
@@ -35,6 +36,10 @@ The model proxy from `packages/model-proxy` is mounted at `/model-proxy` on the 
 | `HUSK_SWEEP_INTERVAL_SECONDS` | How often the server looks for idle husks. Default 60. |
 | `MAX_CONCURRENT_TURNS` | How many turns a user can have running at one time, as the sender. An admin can set another cap for each user. Default 2. |
 | `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY_FILE` | The GitHub App. Set its callback URL to `<WEB_ORIGIN>/api/github/callback`. |
+
+## Setup templates
+
+`templates.ts` keeps one setup template for each project on each host (#81 part E). It sends `build-template` jobs, and polls GitHub for base branch moves with `If-None-Match`, because GitHub cannot reach the control plane on the LAN. One build runs for each project on each host at a time. A build gets a read token for its repo with `token.request`, with the build job's ID in `huskId`, only while it runs, and only on the host that runs it.
 
 ## Commands
 

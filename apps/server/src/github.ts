@@ -48,6 +48,17 @@ export interface GithubApp {
     repo: string,
     permission: "read" | "write",
   ): Promise<{ token: string; expiresAt: Date }>;
+  /**
+   * The head commit of a branch, read with a read installation token. With
+   * the `etag` of an earlier answer, an unchanged branch answers
+   * `not-modified`.
+   */
+  branchHead(
+    installationId: number,
+    repo: string,
+    branch: string,
+    etag?: string,
+  ): Promise<{ commit: string; etag: string | null } | "not-modified">;
 }
 
 /** The app permissions a husk's git and gh get for each request kind. */
@@ -157,6 +168,41 @@ export class RealGithubApp implements GithubApp {
       { repositories: [name], permissions: repoPermissions(permission) },
     )) as { token: string; expires_at: string };
     return { token: result.token, expiresAt: new Date(result.expires_at) };
+  }
+
+  async branchHead(
+    installationId: number,
+    repo: string,
+    branch: string,
+    etag?: string,
+  ): Promise<{ commit: string; etag: string | null } | "not-modified"> {
+    const { token } = await this.installationToken(
+      installationId,
+      repo,
+      "read",
+    );
+    const ref = branch.split("/").map(encodeURIComponent).join("/");
+    // The sha media type answers with the bare SHA, and 304 for If-None-Match.
+    const response = await fetch(`${this.api}/repos/${repo}/commits/${ref}`, {
+      headers: {
+        Accept: "application/vnd.github.sha",
+        Authorization: `Bearer ${token}`,
+        "X-GitHub-Api-Version": "2022-11-28",
+        ...(etag ? { "If-None-Match": etag } : {}),
+      },
+    });
+    if (response.status === 304) return "not-modified";
+    if (!response.ok) {
+      throw new GithubError(
+        `GitHub GET /repos/${repo}/commits/:branch returned ${response.status}`,
+        response.status,
+      );
+    }
+    const commit = (await response.text()).trim();
+    if (!/^[0-9a-f]{40}$/.test(commit)) {
+      throw new GithubError("GitHub did not answer with a commit SHA.");
+    }
+    return { commit, etag: response.headers.get("etag") };
   }
 
   async scopeUserToken(

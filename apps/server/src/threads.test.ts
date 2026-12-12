@@ -15,6 +15,7 @@ import {
   type Harness,
   hostSocket,
   PASSWORD,
+  readyTemplate,
   startServer,
   until,
   WEB_ORIGIN,
@@ -411,11 +412,12 @@ describe("GitHub tokens", () => {
   });
 
   test("while a spawn runs, a creating husk gets only a read token for its project's repo", async () => {
-    const { alice, threadId } = await sharedThread("creator");
+    const { alice, threadId, projectId } = await sharedThread("creator");
     // The spawn job stays open, as it does while a real host clones the repo.
     const host = await connectHost(h, "host-1", {
       host: { autoComplete: false },
     });
+    await readyTemplate(h, projectId, "host-1");
     const turnId = crypto.randomUUID();
     await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
       turnId,
@@ -493,6 +495,7 @@ describe("GitHub tokens", () => {
       host: { autoComplete: false },
       runner: { autoComplete: false },
     });
+    await readyTemplate(h, shared.projectId, "host-1");
     const turnId = crypto.randomUUID();
     await shared.alice.client.req(
       "POST",
@@ -1143,8 +1146,9 @@ describe("job timeout", () => {
   test("a host that does not answer fails the turn instead of holding the thread", async () => {
     await h.close();
     h = await startServer({ jobTimeoutMs: 100 });
-    const { alice, threadId } = await sharedThread();
+    const { alice, threadId, projectId } = await sharedThread();
     await connectHost(h, "host-1", { host: { autoComplete: false } });
+    await readyTemplate(h, projectId, "host-1");
     await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
       turnId: crypto.randomUUID(),
       text: "Spawn never ends",

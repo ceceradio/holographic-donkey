@@ -26,6 +26,7 @@ import { HttpError, notFound } from "./http.ts";
 import type { HostHub } from "./hub.ts";
 import { Husks, runJob } from "./husks.ts";
 import type { Logger } from "./log.ts";
+import type { Templates } from "./templates.ts";
 
 // Turns: one turn per turn ID. A message queues a turn; turns on a thread
 // run one at a time. Running a turn checks the sender's cap, puts the
@@ -66,8 +67,8 @@ export interface TurnsDeps {
   log: Logger;
   github?: GithubApp;
   githubConnections: GithubConnections;
-  huskTemplate: string;
   settings: LifecycleSettings;
+  templates: Templates;
   /** How long a turn waits for a job result before it fails. Default 10 minutes. */
   jobTimeoutMs?: number;
   now: () => Date;
@@ -857,6 +858,11 @@ export class Turns {
       huskSize: size,
       githubIdentity: thread.github_identity as Project["githubIdentity"],
     };
+    const choice = await this.deps.templates.choose(project.id, hostId);
+    if (choice === "wait") {
+      await this.setWaiting(turnId, "template");
+      return undefined;
+    }
     // The same job ID on a retry, so the host spawns the husk once.
     const result = await runJob(
       this.deps.hub,
@@ -867,7 +873,7 @@ export class Turns {
         kind: "spawn",
         huskId,
         project,
-        template: this.deps.huskTemplate,
+        template: choice.template,
         size,
         gpus: 0,
         ...(restoreFrom ? { restoreFrom } : {}),
@@ -875,6 +881,19 @@ export class Turns {
     );
     // The spawn may still finish; the next turn joins the same job ID.
     if (result === "timeout") return fail(HOST_TIMEOUT_REASON);
+    if (
+      !result.ok &&
+      result.error.code === "no-template" &&
+      choice.templateId !== null
+    ) {
+      // The host has no such template. The husk was never made, so the next
+      // spawn gets a new husk ID and the template that the new build makes.
+      await this.deps.db.query("DELETE FROM husks WHERE id = $1", [huskId]);
+      this.onThreadChanged?.(threadId);
+      await this.deps.templates.missing(choice.templateId);
+      await this.setWaiting(turnId, "template");
+      return undefined;
+    }
     if (!result.ok) {
       if (result.error.code === "no-capacity") {
         // The host had no room after all. Forget this husk and make room.
