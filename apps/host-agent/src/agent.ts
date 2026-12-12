@@ -350,6 +350,8 @@ export class HostAgent {
             }
             return answer.token;
           },
+          // The same rule for the project's secrets (#80 D8).
+          secrets: () => this.huskEnv(jobId),
           log: (message) => this.log(`build ${jobId}: ${message}`),
         });
         void this.sendCapacity();

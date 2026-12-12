@@ -20,6 +20,7 @@ import {
   decodeStreamFrame,
   ENV_FILE_HEADER,
   type EnvAnswer,
+  type EnvEntry,
   FakeControlPlane,
   type Frame,
   formatEnvFile,
@@ -763,10 +764,15 @@ const sha256 = (text: string) =>
 
 /**
  * A fake host whose `sha256sum` sees the husk files as the host agent has
- * them. `changed` names a file that `.agents/setup` changes.
+ * them. `changed` names a file that `.agents/setup` changes, and `setup` is
+ * the output of the setup command.
  */
 function buildDriver(
-  options: { changed?: string; before?: FakeDriverBefore } = {},
+  options: {
+    changed?: string;
+    before?: FakeDriverBefore;
+    setup?: { exitCode: number; stdout: string; stderr: string };
+  } = {},
 ) {
   const setupRan = new Set<string>();
   return new FakeDriver({
@@ -774,6 +780,7 @@ function buildDriver(
     exec: (huskId, command) => {
       if (command[0] === "bash" && command[2]?.includes(".agents/setup")) {
         setupRan.add(huskId);
+        if (options.setup) return options.setup;
       }
       if (command[0] !== "sha256sum") {
         return { exitCode: 0, stdout: "", stderr: "" };
@@ -1066,6 +1073,145 @@ test("a build deletes the build VMs that an earlier build left", async () => {
   expect(driver.husks.has("build-b1")).toBe(false);
   expect(driver.husks.has("husk-9")).toBe(true);
   expect(driver.calls.get("remove:build-b1")).toBe(2);
+});
+
+// Dummy values only. One has many lines, as a private key does.
+const SETUP_SECRETS = [
+  { name: "NPM_TOKEN", value: "npm-token-not-real-0123456789" },
+  { name: "DEPLOY_KEY", value: "key-line-1-not-real\nkey-line-2-not-real" },
+];
+
+test("a build gives setup the project's secrets in a root 0600 file, never in arguments, and deletes the env files before the save", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "host-agent-build-"));
+  tempDirs.push(dir);
+  const storePath = join(dir, "jobs.json");
+  const order: string[] = [];
+  const driver = buildDriver({
+    before: (action, id) => {
+      order.push(`${action}:${id}`);
+    },
+  });
+  const asked: string[] = [];
+  const cp = new FakeControlPlane({
+    tokens: projectTokens,
+    env: (request) => {
+      asked.push(request.huskId);
+      return { ok: true, entries: SETUP_SECRETS };
+    },
+  });
+  const log: string[] = [];
+  const { wire } = await setup({
+    driver,
+    cp,
+    store: new JobStore(storePath),
+    log: (message) => log.push(message),
+  });
+  const result = await cp.sendJob("chocolate", build(COMMIT_A), "b1");
+  expect(result.ok).toBe(true);
+  // One env.request, with the build job's ID.
+  expect(asked).toEqual(["b1"]);
+
+  const execs = driver.execs.filter((e) => e.huskId === "build-b1");
+  const write = execs.findIndex((e) => e.command[2]?.includes("umask 077"));
+  const run = execs.findIndex((e) => e.command[2]?.includes(".agents/setup"));
+  const remove = execs.findIndex((e) => e.command[0] === "rm");
+  // The file gets the formatEnvFile() text on stdin, as root, and setup
+  // reads it after the write; the env files go after setup.
+  expect(execs[write]?.options).toMatchObject({
+    user: "root",
+    stdin: formatEnvFile(SETUP_SECRETS),
+  });
+  expect(execs[write]?.command.at(-1)).toBe(
+    "/run/holographic-donkey/setup.env",
+  );
+  expect(execs[write]?.command[2]).toContain("umask 077");
+  expect(execs[run]?.command.at(-1)).toBe("/run/holographic-donkey/setup.env");
+  expect(execs[run]?.options.env).toEqual({ HOME: "/home/husk" });
+  expect(execs[remove]?.command).toEqual([
+    "rm",
+    "-rf",
+    "--",
+    "/run/holographic-donkey/setup.env",
+    HUSK_ENV_PATH,
+  ]);
+  expect(execs[remove]?.options.user).toBe("root");
+  expect(write).toBeLessThan(run);
+  expect(run).toBeLessThan(remove);
+  // The delete is the last command before the save.
+  expect(remove).toBe(execs.length - 1);
+  expect(order).toEqual(["startBuild:build-b1", "saveTemplate:build-b1"]);
+
+  // No value in a command, an exec env, the job store, the log, or a frame.
+  const outside = JSON.stringify([
+    driver.execs.map((e) => [e.command, e.options.env, e.options.cwd]),
+    readFileSync(storePath, "utf8"),
+    log,
+    wire.state.framesFromHost.filter((f) => typeof f === "string"),
+  ]);
+  for (const { value } of SETUP_SECRETS) {
+    for (const part of [value, ...value.split("\n")]) {
+      expect(outside.includes(part)).toBe(false);
+    }
+  }
+  expect(wire.invalid).toEqual([]);
+});
+
+test("setup output that prints a secret reaches the log and the job result only masked", async () => {
+  const [token, key] = SETUP_SECRETS as [EnvEntry, EnvEntry];
+  // The token ends 20 characters into the last 2000, so a cut after the
+  // mask would leave its end. The key is printed one line at a time.
+  const stdout = `token is ${token.value}${"o".repeat(1980)}\n`;
+  const stderr = `line 2: ${key.value.split("\n")[1]}\nfull: ${key.value}\n`;
+  const log: string[] = [];
+  const driver = buildDriver({ setup: { exitCode: 3, stdout, stderr } });
+  const cp = new FakeControlPlane({
+    tokens: projectTokens,
+    env: () => ({ ok: true, entries: SETUP_SECRETS }),
+  });
+  const { cp: control } = await setup({
+    driver,
+    cp,
+    log: (message) => log.push(message),
+  });
+  const result = await control.sendJob("chocolate", build(COMMIT_A), "b1");
+  expect(result.ok).toBe(false);
+  if (result.ok) return;
+  expect(result.error.message).toBe(
+    ".agents/setup failed with exit code 3: line 2: [secret DEPLOY_KEY]\nfull: [secret DEPLOY_KEY]",
+  );
+  const text = log.join("\n");
+  expect(text).toContain("[secret NPM_TOKEN]");
+  for (const part of [token.value.slice(-12), ...key.value.split("\n")]) {
+    expect(text.includes(part)).toBe(false);
+    expect(result.error.message.includes(part)).toBe(false);
+  }
+  expect(driver.templates.size).toBe(0);
+  expect(driver.calls.get("remove:build-b1")).toBe(1);
+});
+
+test("a build whose env.request fails fails, names the step, and runs no setup", async () => {
+  const driver = buildDriver();
+  const cp = new FakeControlPlane({
+    tokens: projectTokens,
+    env: () => ({
+      ok: false,
+      error: { code: "husk-not-found", message: "no running build b1" },
+    }),
+  });
+  await setup({ driver, cp });
+  expect(await cp.sendJob("chocolate", build(COMMIT_A), "b1")).toEqual({
+    ok: false,
+    error: {
+      code: "internal",
+      message:
+        "getting the project's secrets for .agents/setup failed: cannot get the husk's secrets: no running build b1",
+    },
+  });
+  expect(
+    driver.execs.some((e) => e.command[2]?.includes(".agents/setup")),
+  ).toBe(false);
+  expect(driver.templates.size).toBe(0);
+  expect(driver.calls.get("remove:build-b1")).toBe(1);
 });
 
 test("a failed spawn reports the husk as failed with a reason", async () => {

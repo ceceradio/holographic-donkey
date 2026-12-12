@@ -1,5 +1,11 @@
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -778,4 +784,180 @@ test -e .amp/in/orb-backup/shadow && echo shadow || echo no-shadow`,
     }
   },
   600_000,
+);
+
+test.skipIf(!enabled)(
+  "a build gives .agents/setup the project's secrets, never in incus arguments, and the template has no env file",
+  async () => {
+    if (!githubToken) throw new Error("set HD_TEST_GITHUB_TOKEN");
+    // A dummy value with characters that a shell could misread.
+    const value = `setup-secret-not-real 'q' "d" $HOME \\ end`;
+    // The test plays a repo whose .agents/setup writes the value to a file,
+    // prints it, and copies the env to /home/husk/.env. It replaces the
+    // clone's setup just before the setup wrapper runs.
+    const setupScript = `#!/usr/bin/env bash
+set -eu
+printf %s "$PROBE_SETUP" > /home/husk/setup-saw
+if [ -e /run/holographic-donkey/setup.env ]; then echo present; else echo gone; fi > /home/husk/setup-env-seen
+env | grep '^PROBE_SETUP=' > /home/husk/.env
+echo "setup sees $PROBE_SETUP"
+sleep 5
+`;
+    class SetupDriver extends IncusDriver {
+      override async exec(
+        id: string,
+        command: string[],
+        options: Parameters<IncusDriver["exec"]>[2],
+      ) {
+        if (command[2]?.includes("exec ./.agents/setup")) {
+          const write = await super.exec(
+            id,
+            [
+              "bash",
+              "-c",
+              "mkdir -p .agents && cat > .agents/setup && chmod 755 .agents/setup",
+            ],
+            { user: "root", cwd: "/workspace/repo", stdin: setupScript },
+          );
+          if (write.exitCode !== 0) throw new Error(write.stderr);
+        }
+        return super.exec(id, command, options);
+      }
+    }
+    const setupDriver = new SetupDriver({ project, base: template });
+    const log: string[] = [];
+    const agent = new HostAgent({
+      hostId: "incus-test",
+      hostAgentVersion: "test",
+      driver: setupDriver,
+      log: (message) => log.push(message),
+    });
+    await agent.init();
+    const envAsked: string[] = [];
+    const cp = new FakeControlPlane({
+      heartbeatIntervalMs: 60_000,
+      tokens: () => ({
+        ok: true,
+        kind: "github",
+        token: githubToken,
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        identity: { kind: "creator", login: "ceceradio" },
+      }),
+      env: (request) => {
+        envAsked.push(request.huskId);
+        return { ok: true, entries: [{ name: "PROBE_SETUP", value }] };
+      },
+    });
+    const [hostEnd, cpEnd] = createTransportPair();
+    cp.accept(cpEnd);
+    expect((await agent.connect(hostEnd)).type).toBe("register.accepted");
+
+    const stamp = Date.now();
+    const testProject = {
+      id: `setup-secrets-test-${stamp}`,
+      repo: REPO,
+      baseBranch: "main",
+      huskSize: { cpus: 1, memoryMiB: 1024, diskGiB: 10 },
+      githubIdentity: "creator" as const,
+    };
+    const heads = Bun.spawnSync([
+      "git",
+      "ls-remote",
+      `https://github.com/${REPO}.git`,
+      "refs/heads/main",
+    ]);
+    const head = heads.stdout.toString().split("\t")[0] ?? "";
+    expect(head).toMatch(/^[0-9a-f]{40}$/);
+    const buildAt = async (secretsVersion: number, jobId: string) => {
+      const out = output(
+        await cp.sendJob(
+          "incus-test",
+          {
+            kind: "build-template",
+            project: testProject,
+            baseCommit: head,
+            secretsVersion,
+          },
+          jobId,
+        ),
+      );
+      if (out.kind !== "build-template") throw new Error("not a build result");
+      made.templates.add(out.template);
+      return out.template;
+    };
+
+    // Reads every process's arguments on this host while the build runs.
+    // `incus exec` of the setup wrapper shows that setup runs.
+    let building = true;
+    let scans = 0;
+    let scansInSetup = 0;
+    const withValue: string[] = [];
+    const scan = (async () => {
+      while (building) {
+        let inSetup = false;
+        for (const pid of readdirSync("/proc")) {
+          if (!/^\d+$/.test(pid)) continue;
+          let args: string;
+          try {
+            args = readFileSync(`/proc/${pid}/cmdline`, "utf8");
+          } catch {
+            continue;
+          }
+          if (args.includes("setup-secret-not-real")) withValue.push(pid);
+          if (args.startsWith("incus\0") && args.includes("./.agents/setup")) {
+            inSetup = true;
+          }
+        }
+        scans++;
+        if (inSetup) scansInSetup++;
+        await Bun.sleep(100);
+      }
+    })();
+
+    const husk = `${huskId}-setup`;
+    try {
+      const first = await buildAt(3, `build:${stamp}:s3`).finally(() => {
+        building = false;
+      });
+      await scan;
+      expect(first.endsWith("-s3")).toBe(true);
+      expect(envAsked).toEqual([`build:${stamp}:s3`]);
+      console.error(`${scans} scans, ${scansInSetup} while setup ran`);
+      expect(scansInSetup).toBeGreaterThan(0);
+      expect(withValue).toEqual([]);
+
+      // A copy of the template, started without a spawn job, so no host
+      // agent step writes ~/.env, shows what the template holds.
+      made.husks.add(husk);
+      await driver.spawn(husk, first, testProject.huskSize);
+      const read = async (script: string) =>
+        (await driver.exec(husk, ["bash", "-c", script], { user: "root" }))
+          .stdout;
+      expect(await read("cat /home/husk/setup-saw")).toBe(value);
+      expect(await read("cat /home/husk/setup-env-seen")).toBe("gone\n");
+      expect(
+        await read(
+          `for f in ${HUSK_ENV_PATH} /run/holographic-donkey/setup.env; do if [ -e "$f" ]; then echo "$f"; fi; done`,
+        ),
+      ).toBe("");
+      await driver.remove(husk);
+
+      // A rebuild after a secret change gets a new name, and the older
+      // template is deleted after the save.
+      const second = await buildAt(4, `build:${stamp}:s4`);
+      expect(second.endsWith("-s4")).toBe(true);
+      expect(await driver.templateState(second)).toBe("current");
+      expect(await driver.templateState(first)).toBe("missing");
+    } finally {
+      building = false;
+      agent.stop();
+      const text = log.join("\n");
+      if (log.length > 0) console.error(text);
+      expect(text.includes("setup-secret-not-real")).toBe(false);
+      expect(text.includes(githubToken)).toBe(false);
+    }
+    // Setup printed the value; the log has it masked.
+    expect(log.join("\n")).toContain("setup sees [secret PROBE_SETUP]");
+  },
+  1_200_000,
 );
