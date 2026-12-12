@@ -9,6 +9,7 @@ import {
   ApiError,
   type ApiTurn,
   api,
+  type Husk,
   type Project,
   type SecretInfo,
   type Thread,
@@ -28,6 +29,58 @@ const huskLabels: Record<string, string> = {
   deleted: "Husk deleted",
   failed: "Husk failed",
 };
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** The delete warning shows in the last 3 days before the husk is deleted. */
+const DELETE_WARNING_MS = 3 * DAY_MS;
+
+/** What the thread header says about the husk. */
+function huskLabel(husk: Husk | null, preparing: boolean): string {
+  if (preparing) return "Preparing the project";
+  return husk ? (huskLabels[husk.state] ?? husk.state) : "No husk yet";
+}
+
+/**
+ * True if the husk could not restore its thread's earlier husk, and a turn
+ * ran in that earlier husk. If the thread's first husk failed before any
+ * turn ran, the next husk also reports `restored: false` (#128), but the
+ * agent lost nothing. A turn that failed and never started marks such a
+ * failed husk, so only a turn that ran before it counts.
+ */
+export function forgotEarlierTurns(
+  husk: Husk | null,
+  turns: ApiTurn[],
+): boolean {
+  if (husk?.restored !== false) return false;
+  const failedSpawns = turns.filter(
+    (t) => t.status === "failed" && t.startedAt === null,
+  );
+  const newestFailedSpawn = failedSpawns
+    .map((t) => t.createdAt)
+    .sort()
+    .at(-1);
+  return turns.some(
+    (t) =>
+      t.startedAt !== null &&
+      (newestFailedSpawn === undefined || t.createdAt < newestFailedSpawn),
+  );
+}
+
+/** Why a queued turn waits, in words. */
+function waitText(turn: ApiTurn, isMe: boolean, name: string): string | null {
+  switch (turn.waiting) {
+    case "cap":
+      return isMe
+        ? "Waits: you already have your maximum number of running turns. This turn starts when one of your turns ends."
+        : `Waits: ${name} already has their maximum number of running turns. This turn starts when one of their turns ends.`;
+    case "room":
+      return "Waits: no host has room for a husk now. This turn starts when room comes back.";
+    case "template":
+      return "Waits: the project's setup script runs in a new template. This turn starts when the template is ready. This can take some minutes.";
+    default:
+      return null;
+  }
+}
 
 export function ThreadListPage({ me }: { me: User }) {
   const data = useLoad(
@@ -196,6 +249,14 @@ export function ThreadView({
       !shown.has(turn.id),
   );
   const active = thread.activeTurnId ? turns[thread.activeTurnId] : undefined;
+  const husk = thread.husk;
+  const preparing = waiting.some(
+    (turn) => turn.status === "queued" && turn.waiting === "template",
+  );
+  const deletesAt = husk?.deletesAt ? Date.parse(husk.deletesAt) : null;
+  const deleteSoon =
+    deletesAt !== null && deletesAt - Date.now() <= DELETE_WARNING_MS;
+  const forgot = forgotEarlierTurns(husk, Object.values(turns));
 
   return (
     <div className="thread-page">
@@ -204,9 +265,14 @@ export function ThreadView({
           <h1>{thread.title}</h1>
           <div className="muted">
             {thread.repo} ·{" "}
-            {thread.husk ? huskLabels[thread.husk.state] : "No husk yet"}
+            <span
+              className={`husk-state husk-${preparing ? "preparing" : (husk?.state ?? "none")}`}
+            >
+              {huskLabel(husk, preparing)}
+            </span>
             {!stream.connected && !stream.closedReason && " · reconnecting…"}
           </div>
+          <HuskNote husk={husk} preparing={preparing} />
         </div>
       </header>
       <SharePanel thread={thread} me={me} />
@@ -229,8 +295,14 @@ export function ThreadView({
         >
           <header className="turn-header">
             <span className="turn-sender">{userName(turn.senderUserId)}</span>
-            <span className={`turn-status status-${turn.status}`}>
-              {turn.status === "queued" ? "Queued" : "Cancelled"}
+            <span
+              className={`turn-status status-${turn.status}${turn.waiting ? " waiting" : ""}`}
+            >
+              {turn.status === "queued"
+                ? turn.waiting
+                  ? "Waiting"
+                  : "Queued"
+                : "Cancelled"}
             </span>
             {turn.status === "queued" && (
               <button
@@ -244,6 +316,15 @@ export function ThreadView({
             )}
           </header>
           <p className="item-prompt">{turn.text}</p>
+          {turn.status === "queued" && turn.waiting && (
+            <p className="turn-wait small">
+              {waitText(
+                turn,
+                turn.senderUserId === me.id,
+                names.get(turn.senderUserId) ?? "The sender",
+              )}
+            </p>
+          )}
         </article>
       ))}
       {stream.timeline.turns.length === 0 && waiting.length === 0 && (
@@ -266,10 +347,50 @@ export function ThreadView({
             </button>
           </div>
         )}
+        {forgot && (
+          <p className="husk-callout" role="note">
+            This thread has a new husk, and the earlier husk could not be
+            restored. The agent does not remember the earlier turns of this
+            thread, and changes that were not pushed are not in the new husk.
+            Tell the agent again what it must know.
+          </p>
+        )}
+        {deleteSoon && husk?.deletesAt && (
+          <p className="husk-callout warning" role="note">
+            The husk will be deleted on {formatTime(husk.deletesAt)}. Unpushed
+            work and the agent's session are saved on the host, and the next
+            husk gets them back. Send a message to keep the husk.
+          </p>
+        )}
         <ReplyBox threadId={thread.id} busy={Boolean(thread.activeTurnId)} />
       </div>
     </div>
   );
+}
+
+/** What a paused, stopped, or preparing husk means for the next message. */
+function HuskNote({
+  husk,
+  preparing,
+}: {
+  husk: Husk | null;
+  preparing: boolean;
+}) {
+  let text: string | null = null;
+  if (preparing) {
+    text =
+      "The project's setup script runs in a new template. The first turn starts when the template is ready.";
+  } else if (husk?.state === "paused") {
+    text = `The husk is paused, and its programs are kept. A message wakes it at once.${
+      husk.stopsAt
+        ? ` If nobody uses it, it stops at ${formatTime(husk.stopsAt)}.`
+        : ""
+    }`;
+  } else if (husk?.state === "stopped") {
+    text =
+      "The husk is stopped, and the programs that ran in it ended. A message starts it again in about 10 seconds. Then the repo's .agents/resume script runs again.";
+  }
+  return text ? <p className="husk-note muted small">{text}</p> : null;
 }
 
 async function cancel(threadId: string, turnId: string) {
