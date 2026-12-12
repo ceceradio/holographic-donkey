@@ -60,6 +60,7 @@ type FakeUser = {
   lastTotp: { code: string; window: number } | null;
   passkeys: FakePasskey[];
   recoveryCodes: string[];
+  maxConcurrentTurns: number | null;
   createdAt: string;
 };
 type FakeSession = {
@@ -82,10 +83,17 @@ type FakeTurn = {
   text: string;
   status: "queued" | "running" | "completed" | "failed" | "cancelled";
   reason: string | null;
+  waiting: "cap" | "room" | "template" | null;
   createdAt: string;
   startedAt: string | null;
   endedAt: string | null;
   usage: Usage;
+};
+type FakeHusk = {
+  state: string;
+  /** Milliseconds, as `Date.now()`. */
+  lastUsedAt: number;
+  restored: boolean | null;
 };
 type FakeThread = {
   id: string;
@@ -93,7 +101,7 @@ type FakeThread = {
   title: string;
   creatorUserId: string;
   memberIds: string[];
-  husk: { state: string } | null;
+  husk: FakeHusk | null;
   activeTurnId: string | null;
   createdAt: string;
   updatedAt: string;
@@ -107,6 +115,12 @@ type FakeProject = {
   githubIdentity: "creator" | "bot";
   ownerUserId: string;
   createdAt: string;
+  template: {
+    state: "building" | "ready" | "failed";
+    commit: string | null;
+    builtAt: string | null;
+    reason: string | null;
+  } | null;
 };
 /** The fake keeps the value, as the server keeps it sealed, but never sends it. */
 type FakeSecret = { value: string; updatedAt: string };
@@ -150,6 +164,12 @@ const MAX_SECRETS = 100;
 const secretScope = (scope: "user" | "project", ownerId: string) =>
   `${scope}:${ownerId}`;
 const REAUTH_MS = 10 * 60 * 1000;
+// The server's default lifecycle settings (apps/server/README.md).
+const STOP_AFTER_MS = 60 * 60 * 1000;
+const DELETE_AFTER_MS = 7 * DAY;
+const DEFAULT_MAX_CONCURRENT_TURNS = 2;
+/** How long a fake template build takes. */
+const BUILD_MS = 20_000;
 const COMMON_PASSWORDS = new Set([
   "password1234",
   "123456789012",
@@ -167,6 +187,10 @@ const REPOS = [
 ];
 
 const iso = (ms = Date.now()) => new Date(ms).toISOString();
+const randomHex = (length: number) =>
+  Array.from(crypto.getRandomValues(new Uint8Array(length / 2)), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
 const randomToken = (bytes = 32) =>
   Buffer.from(crypto.getRandomValues(new Uint8Array(bytes))).toString(
     "base64url",
@@ -250,7 +274,10 @@ export function createFakeApi({
   const failures = new Map<string, { count: number; until: number }>();
   const sockets = new Set<ServerWebSocket<StreamData>>();
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
-  let nextId = 1;
+  /** Projects with a ready template, which a new husk can copy. */
+  const readyTemplates = new Set<string>(["proj-1"]);
+  // Above the seed IDs, such as thread-8, so a new ID never matches one.
+  let nextId = 100;
   const newId = (prefix: string) => `${prefix}-${nextId++}`;
 
   // Seed data.
@@ -272,6 +299,7 @@ export function createFakeApi({
       lastTotp: null,
       passkeys: [],
       recoveryCodes: [],
+      maxConcurrentTurns: null,
       createdAt: created,
       ...rest,
     });
@@ -291,6 +319,7 @@ export function createFakeApi({
   });
   addUser("user-bob", "bob", "Bob Ortiz", {
     totp: true,
+    maxConcurrentTurns: 1,
     recoveryCodes: Array.from({ length: 10 }, () => recoveryCode()),
   });
   addUser("user-carol", "carol", "Carol Diaz");
@@ -313,6 +342,28 @@ export function createFakeApi({
     githubIdentity: "creator",
     ownerUserId: "user-alice",
     createdAt: created,
+    template: {
+      state: "ready",
+      commit: "65845ee0c1b2d3e4f5a6b7c8d9e0f1a2b3c4d5e6",
+      builtAt: iso(Date.now() - 2 * 60 * 60 * 1000),
+      reason: null,
+    },
+  });
+  projects.set("proj-2", {
+    id: "proj-2",
+    repo: "alice-kim/notes",
+    baseBranch: "trunk",
+    huskSize: { cpus: 2, memoryMiB: 4096, diskGiB: 20 },
+    githubIdentity: "creator",
+    ownerUserId: "user-alice",
+    createdAt: created,
+    template: {
+      state: "failed",
+      commit: "9f3c2a1b7e6d5c4b3a291807f6e5d4c3b2a19087",
+      builtAt: iso(Date.now() - 3 * 60 * 60 * 1000),
+      reason:
+        ".agents/setup exited with code 1: npm error 404 Not Found - GET https://registry.npmjs.org/@alice-kim%2fprivate-theme",
+    },
   });
   secrets.set(
     secretScope("project", "proj-1"),
@@ -337,18 +388,26 @@ export function createFakeApi({
     text: string,
     status: FakeTurn["status"],
     usage: Usage,
-    reason: string | null = null,
+    {
+      reason = null,
+      threadId = "thread-1",
+      at = Date.now() - DAY,
+      waiting = null,
+    }: Partial<Pick<FakeTurn, "reason" | "threadId" | "waiting">> & {
+      at?: number;
+    } = {},
   ) =>
     turns.set(id, {
       id,
-      threadId: "thread-1",
+      threadId,
       senderUserId,
       text,
       status,
       reason,
-      createdAt: iso(Date.now() - DAY),
-      startedAt: iso(Date.now() - DAY),
-      endedAt: iso(Date.now() - DAY),
+      waiting,
+      createdAt: iso(at),
+      startedAt: status === "queued" ? null : iso(at),
+      endedAt: status === "queued" || status === "running" ? null : iso(at),
       usage,
     });
   seedTurn(
@@ -365,7 +424,10 @@ export function createFakeApi({
     "Append the word cherry to notes.txt.",
     "failed",
     noUsage(),
-    "Your Anthropic credential was rejected. Reconnect it in settings.",
+    {
+      reason:
+        "Your Anthropic credential was rejected. Reconnect it in settings.",
+    },
   );
   threads.set("thread-1", {
     id: "thread-1",
@@ -373,7 +435,7 @@ export function createFakeApi({
     title: "Codeword notes",
     creatorUserId: "user-alice",
     memberIds: ["user-alice", "user-bob"],
-    husk: { state: "running" },
+    husk: { state: "running", lastUsedAt: Date.now() - DAY, restored: null },
     activeTurnId: null,
     createdAt: iso(Date.now() - 2 * DAY),
     updatedAt: iso(Date.now() - DAY),
@@ -391,6 +453,119 @@ export function createFakeApi({
     updatedAt: iso(Date.now() - 3 * DAY),
     events: [],
   });
+  // One thread for each husk lifecycle state and each reason a turn waits.
+  const MIN = 60 * 1000;
+  const seedThread = (
+    id: string,
+    title: string,
+    ago: number,
+    husk: FakeHusk | null,
+    rest: Partial<FakeThread> = {},
+  ) =>
+    threads.set(id, {
+      id,
+      projectId: "proj-1",
+      title,
+      creatorUserId: "user-alice",
+      memberIds: ["user-alice"],
+      husk,
+      activeTurnId: null,
+      createdAt: iso(Date.now() - ago - MIN),
+      updatedAt: iso(Date.now() - ago),
+      events: [],
+      ...rest,
+    });
+  seedThread("thread-3", "Tidy the README", 40 * MIN, {
+    state: "paused",
+    lastUsedAt: Date.now() - 40 * MIN,
+    restored: null,
+  });
+  seedThread("thread-4", "Try a Bun upgrade", 5 * DAY, {
+    state: "stopped",
+    lastUsedAt: Date.now() - 5 * DAY - 2 * 60 * MIN,
+    restored: null,
+  });
+  // A new husk that could not restore the old one, after two turns ran.
+  seedThread("thread-5", "Speed up the tests", 10 * MIN, {
+    state: "running",
+    lastUsedAt: Date.now() - 10 * MIN,
+    restored: false,
+  });
+  seedTurn(
+    "turn-5a",
+    "user-alice",
+    "Profile the test suite.",
+    "completed",
+    success,
+    {
+      threadId: "thread-5",
+      at: Date.now() - 9 * DAY,
+    },
+  );
+  seedTurn(
+    "turn-5b",
+    "user-alice",
+    "Run the slow tests in parallel.",
+    "completed",
+    success,
+    {
+      threadId: "thread-5",
+      at: Date.now() - 12 * MIN,
+    },
+  );
+  // Bob's cap is 1. His turn on thread-6 runs until someone cancels it, so
+  // his turn on thread-7 waits for the cap.
+  seedThread(
+    "thread-6",
+    "Bob's long refactor",
+    2 * MIN,
+    { state: "running", lastUsedAt: Date.now() - 2 * MIN, restored: null },
+    { memberIds: ["user-alice", "user-bob"], activeTurnId: "turn-6" },
+  );
+  seedTurn(
+    "turn-6",
+    "user-bob",
+    "Rename every handler to match the API.",
+    "running",
+    noUsage(),
+    {
+      threadId: "thread-6",
+      at: Date.now() - 2 * MIN,
+    },
+  );
+  seedThread(
+    "thread-7",
+    "Bob's docs pass",
+    MIN,
+    { state: "paused", lastUsedAt: Date.now() - 30 * MIN, restored: null },
+    { memberIds: ["user-alice", "user-bob"] },
+  );
+  seedTurn(
+    "turn-7",
+    "user-bob",
+    "Check every link in the docs.",
+    "queued",
+    noUsage(),
+    {
+      threadId: "thread-7",
+      at: Date.now() - MIN,
+      waiting: "cap",
+    },
+  );
+  // The fake has no hosts, so this turn waits for room until it is cancelled.
+  seedThread("thread-8", "Find the flaky test", 3 * MIN, null);
+  seedTurn(
+    "turn-8",
+    "user-alice",
+    "Find out why the stream test fails 1 time in 20.",
+    "queued",
+    noUsage(),
+    {
+      threadId: "thread-8",
+      at: Date.now() - 3 * MIN,
+      waiting: "room",
+    },
+  );
 
   function recoveryCode() {
     return randomToken(6).toLowerCase().replace(/[-_]/g, "x").slice(0, 8);
@@ -414,7 +589,19 @@ export function createFakeApi({
     title: t.title,
     creatorUserId: t.creatorUserId,
     members: t.memberIds.map((id) => publicUser(userOf(id))),
-    husk: t.husk,
+    husk: t.husk && {
+      state: t.husk.state,
+      lastUsedAt: iso(t.husk.lastUsedAt),
+      stopsAt:
+        t.husk.state === "paused"
+          ? iso(t.husk.lastUsedAt + STOP_AFTER_MS)
+          : null,
+      deletesAt:
+        t.husk.state === "paused" || t.husk.state === "stopped"
+          ? iso(t.husk.lastUsedAt + DELETE_AFTER_MS)
+          : null,
+      restored: t.husk.restored,
+    },
     activeTurnId: t.activeTurnId,
     createdAt: t.createdAt,
     updatedAt: t.updatedAt,
@@ -618,16 +805,78 @@ export function createFakeApi({
     ];
   }
 
+  /** Records why a queued turn waits, and tells browsers if it changed. */
+  function setWaiting(
+    thread: FakeThread,
+    turn: FakeTurn,
+    waiting: FakeTurn["waiting"],
+  ) {
+    if (turn.waiting === waiting) return;
+    turn.waiting = waiting;
+    broadcast(thread, { type: "turn", turn });
+  }
+
+  /**
+   * Builds the project's template at a made-up commit. It is ready after
+   * BUILD_MS, and then the project's turns that wait for it start.
+   */
+  function buildTemplate(project: FakeProject) {
+    project.template = {
+      state: "building",
+      commit: randomHex(40),
+      builtAt: null,
+      reason: null,
+    };
+    clearTimeout(timers.get(`build-${project.id}`));
+    timers.set(
+      `build-${project.id}`,
+      setTimeout(() => {
+        if (project.template?.state !== "building") return;
+        project.template = {
+          ...project.template,
+          state: "ready",
+          builtAt: iso(),
+        };
+        readyTemplates.add(project.id);
+        kickWaiting(
+          (t) =>
+            t.waiting === "template" &&
+            threads.get(t.threadId)?.projectId === project.id,
+        );
+      }, BUILD_MS).unref(),
+    );
+  }
+
   function pump(thread: FakeThread) {
     if (thread.activeTurnId !== null) return;
     const next = [...turns.values()].find(
       (t) => t.threadId === thread.id && t.status === "queued",
     );
     if (!next) return;
+    // The fake has no hosts, so a turn that waits for room keeps waiting.
+    if (next.waiting === "room") return;
+    const sender = userOf(next.senderUserId);
+    const cap = sender.maxConcurrentTurns ?? DEFAULT_MAX_CONCURRENT_TURNS;
+    const running = [...turns.values()].filter(
+      (t) => t.senderUserId === sender.id && t.status === "running",
+    ).length;
+    if (running >= cap) return setWaiting(thread, next, "cap");
+    const project = projects.get(thread.projectId);
+    if (
+      project?.template?.state === "building" &&
+      !readyTemplates.has(project.id)
+    ) {
+      return setWaiting(thread, next, "template");
+    }
     next.status = "running";
+    next.waiting = null;
     next.startedAt = iso();
     thread.activeTurnId = next.id;
-    thread.husk = { state: "running" };
+    thread.husk = {
+      state: "running",
+      lastUsedAt: Date.now(),
+      restored: thread.husk?.restored ?? null,
+    };
     broadcast(thread, { type: "turn", turn: next });
     touch(thread);
     const steps = script(next);
@@ -665,8 +914,24 @@ export function createFakeApi({
     emit(thread, { type: "turn.ended", turnId: turn.id, outcome });
     broadcast(thread, { type: "turn", turn });
     thread.activeTurnId = null;
+    if (thread.husk) thread.husk.lastUsedAt = Date.now();
     touch(thread);
     pump(thread);
+    // A turn of the sender ended: start their oldest turn that waits for the cap.
+    kickWaiting(
+      (t) => t.senderUserId === turn.senderUserId && t.waiting === "cap",
+    );
+  }
+
+  /** Starts the threads whose first queued turn matches `match`, oldest first. */
+  function kickWaiting(match: (turn: FakeTurn) => boolean) {
+    const waiting = [...turns.values()]
+      .filter((t) => t.status === "queued" && match(t))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    for (const turn of waiting) {
+      const thread = threads.get(turn.threadId);
+      if (thread) pump(thread);
+    }
   }
 
   // Routes.
@@ -1205,9 +1470,48 @@ export function createFakeApi({
         users: [...users.values()].map((u) => ({
           ...publicUser(u),
           hasSecondFactor: factorCount(u) > 0,
+          maxConcurrentTurns: u.maxConcurrentTurns,
           createdAt: u.createdAt,
         })),
       }),
+    admin,
+  );
+  route(
+    "PUT",
+    "/api/admin/users/:id/max-concurrent-turns",
+    active,
+    (c) => {
+      const cap = c.body.maxConcurrentTurns;
+      if (
+        cap !== null &&
+        !(
+          typeof cap === "number" &&
+          Number.isInteger(cap) &&
+          cap >= 1 &&
+          cap <= 100
+        )
+      ) {
+        return fail(
+          400,
+          "invalid-request",
+          "maxConcurrentTurns: 1 to 100 or null",
+          {
+            issues: [
+              { path: ["maxConcurrentTurns"], message: "1 to 100 or null" },
+            ],
+          },
+        );
+      }
+      const user = c.params[0] ? users.get(c.params[0]) : undefined;
+      if (!user) return notFound();
+      user.maxConcurrentTurns = cap;
+      // A higher cap can start the user's turns that wait for it.
+      kickWaiting((t) => t.senderUserId === user.id && t.waiting === "cap");
+      return json(200, {
+        maxConcurrentTurns: cap,
+        defaultMaxConcurrentTurns: DEFAULT_MAX_CONCURRENT_TURNS,
+      });
+    },
     admin,
   );
   route(
@@ -1367,8 +1671,10 @@ export function createFakeApi({
       githubIdentity: c.body.githubIdentity === "bot" ? "bot" : "creator",
       ownerUserId: user.id,
       createdAt: iso(),
+      template: null,
     };
     projects.set(project.id, project);
+    buildTemplate(project);
     return json(201, { project });
   });
   route("GET", "/api/projects/:id", active, (c) => {
@@ -1390,6 +1696,13 @@ export function createFakeApi({
       project.githubIdentity = c.body.githubIdentity;
     }
     return json(200, { project });
+  });
+  route("POST", "/api/projects/:id/rebuild", active, (c) => {
+    const project = ownProject(c);
+    if (!project) return notFound();
+    // A build that already runs is not started again.
+    if (project.template?.state !== "building") buildTemplate(project);
+    return json(202, { project });
   });
   route("DELETE", "/api/projects/:id", active, (c) => {
     const project = ownProject(c);
@@ -1556,13 +1869,23 @@ export function createFakeApi({
       text,
       status: "queued",
       reason: null,
+      waiting: null,
       createdAt: iso(),
       startedAt: null,
       endedAt: null,
       usage: noUsage(),
     };
     turns.set(turnId, turn);
-    if (thread.husk === null) thread.husk = { state: "creating" };
+    // A message is an interaction, and wakes a paused or stopped husk.
+    if (thread.husk === null) {
+      thread.husk = {
+        state: "creating",
+        lastUsedAt: Date.now(),
+        restored: null,
+      };
+    } else {
+      thread.husk.lastUsedAt = Date.now();
+    }
     broadcast(thread, { type: "turn", turn });
     setTimeout(() => pump(thread), 400);
     return json(202, { turn });
@@ -1573,8 +1896,10 @@ export function createFakeApi({
     if (!thread || turn?.threadId !== thread.id) return notFound();
     if (turn.status === "queued") {
       turn.status = "cancelled";
+      turn.waiting = null;
       turn.endedAt = iso();
       broadcast(thread, { type: "turn", turn });
+      pump(thread);
     } else if (turn.status === "running") {
       // A running turn ends when the runner confirms.
       setTimeout(() => finish(thread, turn, { status: "cancelled" }), 300);

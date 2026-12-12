@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { type FormEvent, useState } from "react";
 import { type AdminUser, api, type InviteInfo } from "../api.ts";
 import { ErrorText, formatTime, useAction, useLoad } from "../ui.tsx";
 
@@ -149,11 +149,17 @@ export function AdminPage({ currentUserId }: { currentUserId: string }) {
       </section>
       <section className="panel">
         <h2>Users</h2>
+        <p className="muted small">
+          Max running turns is how many turns a user can have running at one
+          time, on all threads. More turns wait in the queue. Leave the field
+          empty to use the server default.
+        </p>
         <table>
           <thead>
             <tr>
               <th>User</th>
               <th>Second factor</th>
+              <th>Max running turns</th>
               <th>Joined</th>
               <th />
             </tr>
@@ -167,6 +173,9 @@ export function AdminPage({ currentUserId }: { currentUserId: string }) {
                   {user.isAdmin && <span className="badge">Admin</span>}
                 </td>
                 <td>{user.hasSecondFactor ? "Yes" : "Not set up"}</td>
+                <td>
+                  <CapControl user={user} />
+                </td>
                 <td>{formatTime(user.createdAt)}</td>
                 <td className="num">
                   {user.id !== currentUserId && user.hasSecondFactor && (
@@ -202,5 +211,64 @@ export function AdminPage({ currentUserId }: { currentUserId: string }) {
         </table>
       </section>
     </>
+  );
+}
+
+/**
+ * Sets how many turns a user can have running at one time, as the sender,
+ * across all threads. An empty field sets the server default.
+ */
+function CapControl({ user }: { user: AdminUser }) {
+  const [value, setValue] = useState(
+    user.maxConcurrentTurns === null ? "" : String(user.maxConcurrentTurns),
+  );
+  const [saved, setSaved] = useState<string | null>(null);
+  const action = useAction();
+  const save = (event: FormEvent) => {
+    event.preventDefault();
+    action.run(async () => {
+      const cap = value.trim() === "" ? null : Number(value);
+      const result = await api.sensitive(() =>
+        api.put<{
+          maxConcurrentTurns: number | null;
+          defaultMaxConcurrentTurns: number;
+        }>(
+          `/api/admin/users/${encodeURIComponent(user.id)}/max-concurrent-turns`,
+          { maxConcurrentTurns: cap },
+        ),
+      );
+      setSaved(
+        result.maxConcurrentTurns === null
+          ? `Saved: the default, ${result.defaultMaxConcurrentTurns}`
+          : "Saved",
+      );
+    });
+  };
+  return (
+    <form className="row cap" onSubmit={save}>
+      <input
+        type="number"
+        min={1}
+        max={100}
+        step={1}
+        className="cap-input"
+        aria-label={`Max running turns for ${user.username}`}
+        placeholder="Default"
+        value={value}
+        onChange={(event) => {
+          setValue(event.target.value);
+          setSaved(null);
+        }}
+      />
+      <button type="submit" className="small" disabled={action.busy}>
+        Save
+      </button>
+      {saved && (
+        <span className="ok small" role="status">
+          {saved}
+        </span>
+      )}
+      <ErrorText error={action.error} />
+    </form>
   );
 }

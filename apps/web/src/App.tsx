@@ -153,7 +153,7 @@ function ActivePage({
     case "/":
       return <ThreadListPage me={user} />;
     case "/projects":
-      return <ProjectsPage />;
+      return <ProjectsPage me={user} />;
     case "/settings/account":
       return <AccountPage onLoggedOut={onLoggedOut} />;
     case "/settings/security":
