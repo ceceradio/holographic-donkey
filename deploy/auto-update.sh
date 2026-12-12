@@ -97,7 +97,7 @@ gate_problem() {
   elif [[ -z $approvers ]]; then
     say "no approver IDs are set. Give --approvers with the numeric GitHub user IDs of the people who approve deploys"
   elif [[ ! $approvers =~ ^[1-9][0-9]{0,11}(,[1-9][0-9]{0,11}){0,19}$ ]]; then
-    say "the approver IDs must be numeric GitHub user IDs, separated by commas, such as 509475"
+    say "the approver IDs must be numeric GitHub user IDs (at most 20), separated by commas, such as 509475"
   elif [[ ! $approval_workflow =~ ^\.github/workflows/[A-Za-z0-9_-][A-Za-z0-9._-]*\.ya?ml$ ]]; then
     say "the approval workflow must be a file in .github/workflows/"
   fi
