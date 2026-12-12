@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import type { EnvAnswer } from "@holographic-donkey/protocol";
+import {
+  type EnvAnswer,
+  RESERVED_ENV_NAME_PREFIXES,
+  RESERVED_ENV_NAMES,
+} from "@holographic-donkey/protocol";
 import {
   type ActiveUser,
   activeUser,
@@ -59,7 +63,13 @@ describe("secrets API", () => {
 
     const mine = await alice.client.req("GET", "/api/me/secrets");
     expect(mine.body).toEqual({
-      secrets: [{ name: "NPM_TOKEN", updatedAt: saved.body.secret.updatedAt }],
+      secrets: [
+        {
+          name: "NPM_TOKEN",
+          updatedAt: saved.body.secret.updatedAt,
+          reserved: false,
+        },
+      ],
     });
     const theirs = await alice.client.req(
       "GET",
@@ -204,6 +214,8 @@ describe("secrets API", () => {
       "ANTHROPIC_API_KEY",
       "ANTHROPIC_BASE_URL",
       "CLAUDE_CODE_X",
+      "RANDOM",
+      "PS1",
     ]) {
       const reply = await put(alice, `/api/me/secrets/${name}`, "probe-ok");
       expect([name, reply.status, reply.body.error.code]).toEqual([
@@ -211,6 +223,13 @@ describe("secrets API", () => {
         400,
         "reserved-name",
       ]);
+    }
+    // The message names every reserved name and prefix (#119).
+    const message = (await put(alice, "/api/me/secrets/PS1", "probe-ok")).body
+      .error.message as string;
+    expect(message).toStartWith("The name PS1 is reserved.");
+    for (const name of [...RESERVED_ENV_NAMES, ...RESERVED_ENV_NAME_PREFIXES]) {
+      expect(message).toContain(name);
     }
     const tooLong = "x".repeat(65_537);
     for (const value of ["", "a\0probe-nul", tooLong, 42, undefined]) {
@@ -245,6 +264,20 @@ describe("secrets API", () => {
       (await put(alice, `/api/projects/${projectId}/secrets/ONE_MORE`, "x"))
         .status,
     ).toBe(200);
+  });
+
+  test("API.md names every reserved name and prefix (#119)", async () => {
+    const doc = await Bun.file(new URL("../API.md", import.meta.url)).text();
+    const line = doc
+      .split("\n")
+      .find((x) => x.startsWith("- 400 `reserved-name`"));
+    // The first sentence gives the list.
+    const list = (line ?? "").split(". ")[0] as string;
+    const named = [...list.matchAll(/`([A-Z_0-9]+)`/g)].map((m) => m[1]);
+    expect(named).toEqual([
+      ...RESERVED_ENV_NAMES,
+      ...RESERVED_ENV_NAME_PREFIXES,
+    ]);
   });
 
   test("a project's secrets go with the project, and a user's with the user", async () => {
@@ -291,17 +324,25 @@ describe("env.request", () => {
     // A member's personal secrets never go to the creator's thread.
     await put(bob, "/api/me/secrets/BOB_ONLY", BOB_VALUE);
     // A reserved name stored before it became reserved is skipped.
-    await h.db.query(
-      "INSERT INTO secrets (id, scope, owner_id, name, value_sealed, updated_by) VALUES ($1, 'user', $2, 'ANTHROPIC_BASE_URL', $3, $2)",
-      [
-        crypto.randomUUID(),
-        alice.id,
-        await h.app.services.box.seal(
-          "https://probe-reserved.test",
-          `secret:user:${alice.id}:ANTHROPIC_BASE_URL`,
-        ),
-      ],
-    );
+    for (const [scope, ownerId, name] of [
+      ["user", alice.id, "ANTHROPIC_BASE_URL"],
+      ["project", projectId, "PS1"],
+    ]) {
+      await h.db.query(
+        "INSERT INTO secrets (id, scope, owner_id, name, value_sealed, updated_by) VALUES ($1, $2, $3, $4, $5, $6)",
+        [
+          crypto.randomUUID(),
+          scope,
+          ownerId,
+          name,
+          await h.app.services.box.seal(
+            "probe-reserved-value-not-real",
+            `secret:${scope}:${ownerId}:${name}`,
+          ),
+          alice.id,
+        ],
+      );
+    }
     const thread = await alice.client.req("POST", "/api/threads", {
       projectId,
       title: "Secrets",
@@ -329,6 +370,33 @@ describe("env.request", () => {
         { name: "SHARED", value: PERSONAL_VALUE },
       ],
     });
+
+    // The lists mark the reserved secrets, and the user can delete them (#119).
+    const marks = async (path: string) =>
+      (await alice.client.req("GET", path)).body.secrets.map(
+        (x: { name: string; reserved: boolean }) => [x.name, x.reserved],
+      );
+    const projectPath = `/api/projects/${projectId}/secrets`;
+    expect(await marks("/api/me/secrets")).toEqual([
+      ["ANTHROPIC_BASE_URL", true],
+      ["SHARED", false],
+    ]);
+    expect(await marks(projectPath)).toEqual([
+      ["PROJECT_ONLY", false],
+      ["PS1", true],
+      ["SHARED", false],
+    ]);
+    for (const path of [
+      "/api/me/secrets/ANTHROPIC_BASE_URL",
+      `${projectPath}/PS1`,
+    ]) {
+      expect((await alice.client.req("DELETE", path)).status).toBe(204);
+    }
+    expect(await marks("/api/me/secrets")).toEqual([["SHARED", false]]);
+    expect(await marks(projectPath)).toEqual([
+      ["PROJECT_ONLY", false],
+      ["SHARED", false],
+    ]);
 
     // Another host gets the same answer as for a husk that does not exist.
     const other = await connectHost(h, "host-2");

@@ -210,17 +210,19 @@ The server stores each value encrypted and never sends it back. The routes give 
 
 | Method and path | Body | Response | Notes |
 | --- | --- | --- | --- |
-| `GET /api/me/secrets` | | `{ secrets: { name, updatedAt }[] }` | Sorted by name. |
+| `GET /api/me/secrets` | | `{ secrets: { name, updatedAt, reserved }[] }` | Sorted by name. `reserved` is explained below the table. |
 | `PUT /api/me/secrets/:name` | `{ value }` | `{ secret: { name, updatedAt } }` | **(reauth)** Adds or replaces. |
 | `DELETE /api/me/secrets/:name` | | 204 | **(reauth)** 404 `not-found` if there is no such secret. |
-| `GET /api/projects/:id/secrets` | | `{ secrets: { name, updatedAt }[] }` | Project owner only; 404 `not-found` for other users. |
+| `GET /api/projects/:id/secrets` | | `{ secrets: { name, updatedAt, reserved }[] }` | Project owner only; 404 `not-found` for other users. |
 | `PUT /api/projects/:id/secrets/:name` | `{ value }` | `{ secret: { name, updatedAt } }` | **(reauth)** Project owner only. Rebuilds the project's setup templates. |
 | `DELETE /api/projects/:id/secrets/:name` | | 204 | **(reauth)** Project owner only. 404 `not-found` if there is no such secret. Rebuilds the project's setup templates. |
+
+**Reserved names.** `reserved` is `true` for a secret whose name became reserved after the server stored it. The server never sends such a secret to a husk. The user can delete it, but a `PUT` for its name gets 400 `reserved-name`. For all other secrets, `reserved` is `false`.
 
 Rules for `PUT`:
 
 - 400 `invalid-name`: the name does not match `^[A-Za-z_][A-Za-z0-9_]{0,127}$`.
-- 400 `reserved-name`: the name is `HOME`, `PATH`, `USER`, `LOGNAME`, or `SHELL`, or starts with `HD_`, `ANTHROPIC_`, or `CLAUDE_`.
+- 400 `reserved-name`: the name is `HOME`, `PATH`, `USER`, `LOGNAME`, `SHELL`, `RANDOM`, `SRANDOM`, `OPTIND`, `HISTCMD`, `SHELLOPTS`, `BASHOPTS`, `POSIXLY_CORRECT`, `UID`, `EUID`, `PPID`, `BASH_VERSINFO`, `PROMPT_COMMAND`, `PS1`, `BASH_ENV`, `PS0`, `PS2`, `PS4`, `ENV`, `MAILPATH`, `BASH_COMPAT`, or `BASH_XTRACEFD`, or starts with `HD_`, `ANTHROPIC_`, or `CLAUDE_`. This is the list in `RESERVED_ENV_NAMES` and `RESERVED_ENV_NAME_PREFIXES` in `packages/protocol/src/env.ts`. The message names each of them.
 - 400 `invalid-value`: the value is not a string of 1 to 65,536 bytes of UTF-8 with no NUL byte. Newlines are allowed. The error never contains the value.
 - 409 `too-many-secrets`: the scope already has 100 secrets. A replace of an existing name is still allowed.
 

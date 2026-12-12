@@ -6,6 +6,8 @@ import { ErrorText, Field, formatTime, useAction, useLoad } from "../ui.tsx";
  * Lists the secrets at `path` (`/api/me/secrets` or
  * `/api/projects/:id/secrets`) by name, and adds, replaces, and deletes them.
  * The API never sends a value, and the page drops a value once it is saved.
+ * A secret with a name that became reserved after it was stored (#119) has a
+ * mark and only a Delete button, because the server refuses a new value.
  */
 export function SecretsEditor({
   path,
@@ -64,16 +66,23 @@ export function SecretsEditor({
                 <div className="muted">
                   updated {formatTime(secret.updatedAt)}
                 </div>
+                {secret.reserved && (
+                  <div className="error">
+                    Not sent to husks: this name is reserved.
+                  </div>
+                )}
               </div>
               <div className="row">
-                <button
-                  type="button"
-                  className="small"
-                  disabled={action.busy}
-                  onClick={() => replace(secret.name)}
-                >
-                  Replace
-                </button>
+                {!secret.reserved && (
+                  <button
+                    type="button"
+                    className="small"
+                    disabled={action.busy}
+                    onClick={() => replace(secret.name)}
+                  >
+                    Replace
+                  </button>
+                )}
                 <button
                   type="button"
                   className="danger small"
