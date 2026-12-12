@@ -679,6 +679,39 @@ describe("secrets for setup", () => {
     });
   });
 
+  test("a failed rebuild after a secret change spawns from HUSK_TEMPLATE, never from the out-of-date template", async () => {
+    const alice = await owner();
+    const projectId = await project(alice);
+    const host = await connectHost(h, "host-1", {
+      host: {
+        buildTemplate: () => ({
+          ok: false,
+          error: { code: "internal", message: ".agents/setup exited with 1" },
+        }),
+      },
+    });
+    await readyTemplate(h, projectId, "host-1", "tpl-old");
+    await putProject(alice, projectId, "TOKEN", PROJECT_VALUE);
+    await until(
+      async () => (await getTemplate(alice, projectId))?.state === "failed",
+    );
+    expect(builds(host.agent)).toHaveLength(1);
+
+    const threadId = await thread(alice, projectId);
+    await send(alice, threadId);
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "completed",
+    );
+    const used = await Promise.all(
+      spawns(host.agent).map(
+        async (id) => ((await job(id)) as { template: string }).template,
+      ),
+    );
+    expect(used).toEqual(["husk-template"]);
+    // The failed build is the newest: the spawn starts no other build.
+    expect(builds(host.agent)).toHaveLength(1);
+  });
+
   test("a secret change after a build read the secrets makes its template out of date, and builds once more", async () => {
     const alice = await owner();
     const projectId = await project(alice);

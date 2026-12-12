@@ -73,10 +73,7 @@ export class Secrets {
     );
     const at = this.deps.now();
     const row = await this.deps.db.transaction(async (tx) => {
-      // One writer at a time for each owner, so the limit holds.
-      await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
-        `secrets:${scope}:${ownerId}`,
-      ]);
+      await lockOwner(tx, scope, ownerId);
       const exists = await one(
         tx,
         "SELECT 1 FROM secrets WHERE scope = $1 AND owner_id = $2 AND name = $3",
@@ -124,12 +121,14 @@ export class Secrets {
     actor: { userId: string; ip: string },
   ): Promise<void> {
     await this.deps.db.transaction(async (tx) => {
+      // The same lock order as put. A 404 rolls back the version change.
+      await lockOwner(tx, scope, ownerId);
+      if (scope === "project") await bumpVersion(tx, ownerId);
       const rows = await tx.query(
         "DELETE FROM secrets WHERE scope = $1 AND owner_id = $2 AND name = $3 RETURNING id",
         [scope, ownerId, name],
       );
       if (rows.length === 0) throw notFound();
-      if (scope === "project") await bumpVersion(tx, ownerId);
     });
     await this.deps.audit.record({
       action: "secret.removed",
@@ -196,8 +195,13 @@ export class Secrets {
    * `expires_at`, and only on the host that runs it. Gives the project's
    * secrets, never personal secrets, without reserved names. It saves the
    * project's secrets version on the template row in the same transaction.
-   * The project row is locked first, so a secret change waits for this
-   * read, or this read sees the change and its new version.
+   * One statement locks the template row (`FOR UPDATE`) and the project row
+   * (`FOR SHARE`); it takes no advisory lock and no `secrets` row lock. A
+   * secret change locks the project row with its version `UPDATE`. So a
+   * change that started first makes this statement wait, and this read then
+   * sees the new version and the new secrets. A change that starts later
+   * waits until this transaction ends, and the template keeps the older
+   * version, so it is out of date.
    */
   private async envForBuild(hostId: string, jobId: string): Promise<EnvAnswer> {
     return this.deps.db.transaction(async (tx) => {
@@ -244,6 +248,21 @@ const HUSK_NOT_FOUND: EnvAnswer = {
   ok: false,
   error: { code: "husk-not-found", message: "This host has no such husk." },
 };
+
+/**
+ * One writer at a time for each owner, so the limit holds. A change takes
+ * its locks in this order: this lock, the project row (`bumpVersion`), then
+ * the `secrets` row. Another order can deadlock with a concurrent change.
+ */
+async function lockOwner(
+  tx: Db,
+  scope: SecretScope,
+  ownerId: string,
+): Promise<void> {
+  await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+    `secrets:${scope}:${ownerId}`,
+  ]);
+}
 
 /** Makes the project's templates out of date. Call it in the change's transaction. */
 async function bumpVersion(tx: Db, projectId: string): Promise<void> {
