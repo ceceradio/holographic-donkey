@@ -351,7 +351,8 @@ async function removeEnvFiles(
 function maskSecrets(text: string, entries: readonly EnvEntry[]): string {
   const names = new Map<string, string>();
   for (const { name, value } of entries) {
-    const lines = value.includes("\n") ? value.split("\n") : [];
+    // `\r\n` too, so a line printed without its `\r` is found.
+    const lines = value.includes("\n") ? value.split(/\r?\n/) : [];
     for (const part of [value, ...lines]) {
       if (part.trim() !== "" || part === value) names.set(part, name);
     }

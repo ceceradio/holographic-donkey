@@ -1189,6 +1189,30 @@ test("setup output that prints a secret reaches the log and the job result only 
   expect(driver.calls.get("remove:build-b1")).toBe(1);
 });
 
+test("a value with \\r\\n line ends reaches the log and the job result only masked", async () => {
+  const value = "crlf-line-1-not-real\r\ncrlf-line-2-not-real";
+  // Setup prints each line without its `\r`.
+  const stdout = "first: crlf-line-1-not-real\n";
+  const stderr = "second: crlf-line-2-not-real\n";
+  const log: string[] = [];
+  const driver = buildDriver({ setup: { exitCode: 1, stdout, stderr } });
+  const cp = new FakeControlPlane({
+    tokens: projectTokens,
+    env: () => ({ ok: true, entries: [{ name: "CRLF_KEY", value }] }),
+  });
+  await setup({ driver, cp, log: (message) => log.push(message) });
+  const result = await cp.sendJob("chocolate", build(COMMIT_A), "b1");
+  expect(result.ok).toBe(false);
+  if (result.ok) return;
+  const text = log.join("\n");
+  expect(text).toContain("first: [secret CRLF_KEY]");
+  expect(result.error.message).toContain("second: [secret CRLF_KEY]");
+  for (const part of ["crlf-line-1-not-real", "crlf-line-2-not-real"]) {
+    expect(text.includes(part)).toBe(false);
+    expect(result.error.message.includes(part)).toBe(false);
+  }
+});
+
 test("a build whose env.request fails fails, names the step, and runs no setup", async () => {
   const driver = buildDriver();
   const cp = new FakeControlPlane({
