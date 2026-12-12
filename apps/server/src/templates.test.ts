@@ -366,6 +366,32 @@ describe("base branch polling", () => {
 });
 
 describe("build tokens", () => {
+  test("a build gets no token after its expires_at, also before the sweep fails it", async () => {
+    const alice = await owner();
+    const host = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+    });
+    const projectId = await project(alice);
+    await until(() => builds(host.agent).length === 1);
+    const buildId = builds(host.agent)[0] as string;
+    const read = () =>
+      host.agent.requestGithubToken(buildId, {
+        repo: REPO,
+        permission: "read",
+      });
+    expect(await read()).toMatchObject({ ok: true });
+    const minted = h.github.minted.length;
+
+    // Past expires_at. The harness starts no sweep, and nothing calls expireBuilds.
+    h.advance(60 * 60 * 1000 + 1);
+    expect(await read()).toMatchObject({
+      ok: false,
+      error: { code: "no-active-turn" },
+    });
+    expect(h.github.minted).toHaveLength(minted);
+    expect((await getTemplate(alice, projectId)).state).toBe("building");
+  });
+
   test("a build gets only a read token for its repo, only from its host, and only while it runs", async () => {
     const alice = await owner();
     const host = await connectHost(h, "host-1", {
