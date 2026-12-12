@@ -9,18 +9,17 @@ import {
 } from "./connection.ts";
 import { IncusDriver } from "./incus.ts";
 import { JobStore } from "./job-store.ts";
-import { buildTemplate } from "./template.ts";
 
 export const HOST_AGENT_VERSION = "0.1.0";
 
 const USAGE = `Usage:
   host-agent run --url wss://<control plane>:<HUSK_LISTEN port>${HOSTS_CONNECT_PATH} --host-id <id>
                  --host-token-file <file> [--project <incus project>] [--state-dir <dir>]
-  host-agent build-template --base <vm> --template <name> --repo <owner/name> [--branch <name>] [--project <incus project>]
+                 [--base <base VM>]
 
 The host token file holds the token that hd host add printed, with mode 600.
-Environment: HD_CONTROL_PLANE_URL, HD_HOST_ID, HD_HOST_TOKEN_FILE, HD_INCUS_PROJECT, HD_STATE_DIR.
-build-template reads a clone token from HD_CLONE_TOKEN, if set.`;
+--base is the stopped base VM that build-template jobs copy (default husk-base).
+Environment: HD_CONTROL_PLANE_URL, HD_HOST_ID, HD_HOST_TOKEN_FILE, HD_INCUS_PROJECT, HD_STATE_DIR, HD_BASE_VM.`;
 
 function fail(message: string): never {
   console.error(`${message}\n\n${USAGE}`);
@@ -38,14 +37,14 @@ async function main(argv: string[]): Promise<void> {
       project: { type: "string" },
       "state-dir": { type: "string" },
       base: { type: "string" },
-      template: { type: "string" },
-      repo: { type: "string" },
-      branch: { type: "string" },
     },
   });
   const env = process.env;
   const project = values.project ?? env.HD_INCUS_PROJECT ?? "default";
-  const driver = new IncusDriver({ project });
+  const driver = new IncusDriver({
+    project,
+    base: values.base ?? env.HD_BASE_VM,
+  });
 
   switch (positionals[0]) {
     case "run": {
@@ -78,19 +77,6 @@ async function main(argv: string[]): Promise<void> {
       }
       await connection.done;
       agent.stop();
-      return;
-    }
-    case "build-template": {
-      const { base, template, repo } = values;
-      if (!base || !template || !repo) {
-        fail("build-template needs --base, --template, and --repo.");
-      }
-      await buildTemplate(driver, {
-        base,
-        template,
-        project: { repo, baseBranch: values.branch ?? "main" },
-        token: env.HD_CLONE_TOKEN,
-      });
       return;
     }
     default:

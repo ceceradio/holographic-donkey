@@ -36,6 +36,7 @@ import {
   writeEnvFile,
 } from "./husk-files.ts";
 import { JobStore } from "./job-store.ts";
+import { buildProjectTemplate, type TemplateDriver } from "./template.ts";
 
 /**
  * The token relay socket in each husk, owned by the husk user with mode 0600.
@@ -48,8 +49,8 @@ export const RELAY_SOCKET = "/run/holographic-donkey/relay.sock";
  * connection.
  */
 export const RUNNER_SOCKET = "/run/holographic-donkey/agent-runner.sock";
-export const BUILD_TEMPLATE_NOT_SUPPORTED_REASON =
-  "This host agent cannot build templates yet. Run `host-agent build-template` on the host.";
+/** The lock key for template builds. Husk IDs have no `:`, so no husk uses it. */
+const BUILD_LOCK = "build:";
 export const STOP_NOT_SUPPORTED_REASON =
   "This host agent cannot stop husks yet (#113).";
 export const NOT_SUPPORTED_REASON =
@@ -68,7 +69,7 @@ const TokenAskSchema = TokenRequestSchema.shape.request;
 export interface HostAgentOptions {
   hostId: string;
   hostAgentVersion: string;
-  driver: HuskDriver;
+  driver: HuskDriver & TemplateDriver;
   /** Default: a store in memory only. */
   store?: JobStore;
   relaySocket?: string;
@@ -92,7 +93,7 @@ interface PendingRequest {
  */
 export class HostAgent {
   private readonly husks = new Map<string, HuskState>();
-  private readonly driver: HuskDriver;
+  private readonly driver: HuskDriver & TemplateDriver;
   private readonly store: JobStore;
   private readonly log: (message: string) => void;
   private transport?: Transport;
@@ -297,7 +298,7 @@ export class HostAgent {
     // A job ID without a result is still running; its result comes when it ends.
     if (this.store.has(jobId)) return;
     this.store.start(jobId);
-    void this.run(job).then((result) => {
+    void this.run(jobId, job).then((result) => {
       this.store.finish(jobId, result);
       this.sendResult(jobId, result);
     });
@@ -307,20 +308,42 @@ export class HostAgent {
     this.send({ type: "job.result", jobId, result });
   }
 
-  private async run(job: Job): Promise<JobResult> {
+  private async run(jobId: string, job: Job): Promise<JobResult> {
     try {
-      return { ok: true, output: await this.runJob(job) };
+      return { ok: true, output: await this.runJob(jobId, job) };
     } catch (error) {
       const code = error instanceof JobFailure ? error.code : "internal";
       return { ok: false, error: { code, message: errorMessage(error) } };
     }
   }
 
-  private runJob(job: Job): Promise<JobOutput> {
+  private runJob(jobId: string, job: Job): Promise<JobOutput> {
     if (job.kind === "build-template") {
-      return Promise.reject(
-        new JobFailure("internal", BUILD_TEMPLATE_NOT_SUPPORTED_REASON),
-      );
+      // One build at a time on this host; the others wait here.
+      return this.withLock(BUILD_LOCK, async () => {
+        const template = await buildProjectTemplate(this.driver, {
+          jobId,
+          job,
+          // The build job's ID goes in huskId (#81 decision 10). The token
+          // goes to the clone on stdin only.
+          cloneToken: async () => {
+            const answer = await this.requestToken(jobId, {
+              kind: "github",
+              repo: job.project.repo,
+              permission: "read",
+            });
+            if (!answer.ok) {
+              throw new Error(
+                `no token to clone ${job.project.repo}: ${answer.error.message}`,
+              );
+            }
+            return answer.token;
+          },
+          log: (message) => this.log(`build ${jobId}: ${message}`),
+        });
+        void this.sendCapacity();
+        return { kind: "build-template", template };
+      });
     }
     const { huskId } = job;
     switch (job.kind) {

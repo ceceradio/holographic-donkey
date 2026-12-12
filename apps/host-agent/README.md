@@ -1,6 +1,6 @@
 # Host agent
 
-Runs on each husk host, connects out to the control plane, and drives Incus there: creating, pausing, waking, and deleting husk VMs, cloning the project's repo, and carrying terminal, portal, and agent event streams back. Compiled to one binary with Bun.
+Runs on each husk host, connects out to the control plane, and drives Incus there: creating, pausing, waking, and deleting husk VMs, building each project's template, cloning the project's repo, and carrying terminal, portal, and agent event streams back. Compiled to one binary with Bun.
 
 Owned by the **host** track (`track:host`). See [PLAN.md](../../PLAN.md#phase-2-core-four-tracks).
 
@@ -9,13 +9,28 @@ Owned by the **host** track (`track:host`). See [PLAN.md](../../PLAN.md#phase-2-
 ```sh
 bun run build                     # dist/host-agent, one binary with the husk scripts inside
 host-agent run --url wss://<control plane>:<HUSK_LISTEN port>/hosts/connect \
-  --host-id chocolate --host-token-file /etc/holographic-donkey/host-token --project ci-vms
-host-agent build-template --base husk-base --template tpl-<project> --repo owner/name --branch main
+  --host-id chocolate --host-token-file /etc/holographic-donkey/host-token --project ci-vms \
+  --base husk-base
 ```
 
-`run` connects to the control plane's `HUSK_LISTEN` port at `/hosts/connect`, with `Authorization: Bearer <host token>` and no `Origin` header. The host token is the one `hd host add` printed; keep it in a file with mode 600, which `run` checks. `run` refuses a URL that is not `wss://`, and never logs the token. `run` keeps job IDs and unacked results in `--state-dir` (default `/var/lib/holographic-donkey`), so a restart never runs a job twice. `build-template` copies the base VM, clones the repo, runs `.agents/setup` as root with `HOME=/home/husk` (the `husk` user has no sudo), gives `husk` back its home and the repo, stops the VM, and keeps it as a template that spawn jobs copy. It reads a clone token from `HD_CLONE_TOKEN`. The protocol has a `build-template` job kind (#29), but `run` refuses every `build-template` job with a reason that says to run `host-agent build-template` on the host. A later host-track issue makes `run` build templates. Until #113, `run` also refuses every `stop` job with a reason, keeps no backups, answers a `spawn` with `restored: false`, and has no backup to keep for `delete` with `keepBackup`. #113 also makes a `delete` without `keepBackup` succeed for a husk that no longer exists, as the protocol says.
+`run` connects to the control plane's `HUSK_LISTEN` port at `/hosts/connect`, with `Authorization: Bearer <host token>` and no `Origin` header. The host token is the one `hd host add` printed; keep it in a file with mode 600, which `run` checks. `run` refuses a URL that is not `wss://`, and never logs the token. `run` keeps job IDs and unacked results in `--state-dir` (default `/var/lib/holographic-donkey`), so a restart never runs a job twice. Until #113, `run` also refuses every `stop` job with a reason, keeps no backups, answers a `spawn` with `restored: false`, and has no backup to keep for `delete` with `keepBackup`. #113 also makes a `delete` without `keepBackup` succeed for a husk that no longer exists, as the protocol says.
 
 Build the base VM with [`husk/build-base.sh`](../../husk/build-base.sh).
+
+## Templates
+
+`run` builds each project's template when the control plane sends a `build-template` job. There is no separate command.
+
+- One build runs at a time on each host. The others wait.
+- The build copies the base VM (`--base` or `HD_BASE_VM`, default `husk-base`) at 2 CPUs, 4 GiB, and 10 GiB, and installs the husk scripts.
+- It asks for the clone token with `token.request`, with the build job's ID in `huskId`. The token goes to the clone on stdin only, never in the job, a log, or a command's arguments. The clone is put at `baseCommit` on the base branch.
+- It runs `.agents/setup` as root with `HOME=/home/husk` (the `husk` user has no sudo), and gives `husk` back its home and the repo.
+- Before and after setup, it compares `agent-runner.service`, `agent-runner.socket`, `hd-api-key-helper`, and the scripts in `/opt/holographic-donkey` with the host agent's copies of the files in `husk/`. If one differs, the build fails, and the reason names the file.
+- It stops the VM and keeps it as the template, named `tpl-<8 hex of a hash of the project ID>-<12 hex of the commit>-s<secretsVersion>`, with `limits.cpu=1` and `limits.memory=256MiB`. The template keeps the project ID in `user.hd.template-project` and the base VM's `volatile.uuid` in `user.hd.base-uuid`.
+- Only after the save, it deletes the project's older templates. A delete waits until no spawn copies the template, and a spawn that starts during the delete fails with `no-template`.
+- A failed build deletes its VM and saves no template. A build VM that a host agent restart left is deleted at the next build.
+
+A `spawn` fails with `no-template` if its template does not exist. If a build made the template from another base VM than the current one, such as before `husk-base` was rebuilt, the spawn also fails with `no-template` and deletes the template.
 
 ## Modules
 
@@ -24,7 +39,8 @@ Build the base VM with [`husk/build-base.sh`](../../husk/build-base.sh).
 | `agent.ts` | The protocol side: register, capacity, heartbeats, jobs run once per job ID, husk state reports, the token relay, and `agent-events` channels |
 | `connection.ts` | The WebSocket transport, and reconnecting with backoff |
 | `job-store.ts` | Job IDs and results on disk, kept 24 hours after `job.ack` |
-| `incus.ts` | The Incus driver: `incus copy` of a stopped template, waiting for `incus exec`, pause, resume, `delete -f`, and API calls with `?project=`. Every name it passes to `incus` is a checked instance name after `--`. Capacity is the project's limits less its usage; with no project disk limit, disk is the real size and free space of the default profile's root pool. |
+| `incus.ts` | The Incus driver: `incus copy` of a stopped template, waiting for `incus exec`, pause, resume, `delete -f`, the template methods, and API calls with `?project=`. Every name it passes to `incus` is a checked instance name after `--`. Capacity is the project's limits less its usage; with no project disk limit, disk is the real size and free space of the default profile's root pool. |
+| `template.ts` | Builds a project's template from a `build-template` job, and names templates |
 | `husk-files.ts` | Installs the scripts from `husk/` in each new husk, clones the repo with a throwaway token, and writes the husk's env file |
 | `fake-driver.ts` | A driver whose husks live in memory, for tests |
 
@@ -51,4 +67,4 @@ cd apps/host-agent
 HD_INCUS_PROJECT=ci-vms HD_INCUS_TEMPLATE=husk-base HD_TEST_GITHUB_TOKEN=<token> bun run test:incus
 ```
 
-It spawns a husk from the template, runs `exec`, checks the git credential helper (read for a fetch, write only for a push, refused for another repo), that `husk` has no sudo, and the socket owners, opens an `agent-events` channel to the runner, checks that Claude Code runs as `husk` with no capabilities and that `husk` cannot open the runner socket, pauses and wakes the husk with a tmux process running, and deletes it. It also spawns the husk with test secrets and checks that `/home/husk/.env` is `husk:husk` 0600, that `hd-runner` cannot read it, that login and interactive bash shells of `husk` and a systemd unit with `EnvironmentFile=` read each value back exactly, and that a secret removed while the husk is paused is gone after the wake.
+It spawns a husk from the template, runs `exec`, checks the git credential helper (read for a fetch, write only for a push, refused for another repo), that `husk` has no sudo, and the socket owners, opens an `agent-events` channel to the runner, checks that Claude Code runs as `husk` with no capabilities and that `husk` cannot open the runner socket, pauses and wakes the husk with a tmux process running, and deletes it. A second test runs `build-template` jobs for this repo: it checks the template's limits, that a husk from it has the Bun that `.agents/setup` installs, that a second build at another commit replaces the first, and that a spawn from a template of another base VM fails with `no-template`. It keeps at most three VMs. It also spawns the husk with test secrets and checks that `/home/husk/.env` is `husk:husk` 0600, that `hd-runner` cannot read it, that login and interactive bash shells of `husk` and a systemd unit with `EnvironmentFile=` read each value back exactly, and that a secret removed while the husk is paused is gone after the wake.
