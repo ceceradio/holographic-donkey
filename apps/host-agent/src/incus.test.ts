@@ -12,7 +12,7 @@ import {
   type TokenResponse,
 } from "@holographic-donkey/protocol";
 import { HostAgent } from "./agent.ts";
-import { IncusDriver } from "./incus.ts";
+import { BASE_UUID_KEY, IncusDriver } from "./incus.ts";
 
 // Runs the host agent against a real Incus host, with FakeControlPlane in
 // place of the control plane. Opt in with `bun run test:incus` in
@@ -30,9 +30,17 @@ const githubToken = process.env.HD_TEST_GITHUB_TOKEN ?? "";
 const REPO = "ceceradio/holographic-donkey";
 const huskId = `incus-test-${Date.now()}`;
 
-const driver = new IncusDriver({ project });
+const driver = new IncusDriver({ project, base: template });
+/** Templates and husks the template test made, deleted at the end. */
+const made = { templates: new Set<string>(), husks: new Set<string>() };
 afterAll(async () => {
-  if (enabled) await driver.remove(huskId).catch(() => {});
+  if (!enabled) return;
+  await driver.remove(huskId).catch(() => {});
+  for (const id of made.husks) await driver.remove(id).catch(() => {});
+  for (const name of made.templates) {
+    await driver.deleteTemplate(name).catch(() => {});
+  }
+  await driver.removeBuilds().catch(() => {});
 });
 
 const asked: TokenRequest[] = [];
@@ -391,4 +399,171 @@ test.skipIf(!enabled)(
     }
   },
   300_000,
+);
+
+test.skipIf(!enabled)(
+  "a build-template job builds a project template, replaces it, and a spawn refuses one from an older base VM",
+  async () => {
+    if (!githubToken) throw new Error("set HD_TEST_GITHUB_TOKEN");
+    const log: string[] = [];
+    const agent = new HostAgent({
+      hostId: "incus-test",
+      hostAgentVersion: "test",
+      driver,
+      log: (message) => log.push(message),
+    });
+    await agent.init();
+    const buildTokens: TokenRequest[] = [];
+    const cp = new FakeControlPlane({
+      heartbeatIntervalMs: 60_000,
+      tokens: (request) => {
+        if (request.huskId.startsWith("build:")) buildTokens.push(request);
+        return {
+          ok: true,
+          kind: "github",
+          token: githubToken,
+          expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+          identity: { kind: "creator", login: "ceceradio" },
+        };
+      },
+    });
+    const [hostEnd, cpEnd] = createTransportPair();
+    cp.accept(cpEnd);
+    expect((await agent.connect(hostEnd)).type).toBe("register.accepted");
+
+    const stamp = Date.now();
+    const testProject = {
+      id: `template-test-${stamp}`,
+      repo: REPO,
+      baseBranch: "main",
+      huskSize: { cpus: 1, memoryMiB: 1024, diskGiB: 10 },
+      githubIdentity: "creator" as const,
+    };
+    const buildAt = async (baseCommit: string, jobId: string) => {
+      const out = output(
+        await cp.sendJob(
+          "incus-test",
+          {
+            kind: "build-template",
+            project: testProject,
+            baseCommit,
+            secretsVersion: 0,
+          },
+          jobId,
+        ),
+      );
+      if (out.kind !== "build-template") throw new Error("not a build result");
+      made.templates.add(out.template);
+      return out.template;
+    };
+    const spawnFrom = (id: string, tpl: string) => {
+      made.husks.add(id);
+      return cp.sendJob("incus-test", {
+        kind: "spawn",
+        huskId: id,
+        project: testProject,
+        template: tpl,
+        size: testProject.huskSize,
+        gpus: 0,
+      });
+    };
+
+    try {
+      // The repo's own .agents/setup installs Bun in husk's home.
+      const heads = Bun.spawnSync([
+        "git",
+        "ls-remote",
+        `https://github.com/${REPO}.git`,
+        "refs/heads/main",
+      ]);
+      const head = heads.stdout.toString().split("\t")[0] ?? "";
+      expect(head).toMatch(/^[0-9a-f]{40}$/);
+
+      let started = Date.now();
+      const first = await buildAt(head, `build:${stamp}:1`);
+      console.error(`first build took ${Date.now() - started} ms`);
+      // The build asked for a read token with its job ID, and only that.
+      expect(buildTokens.map((r) => [r.huskId, r.request])).toEqual([
+        [
+          `build:${stamp}:1`,
+          { kind: "github", repo: REPO, permission: "read" },
+        ],
+      ]);
+      // The template holds 256 MiB and 1 CPU of the project's limits.
+      const config = (
+        await Bun.$`incus --project ${project} config show -- ${first}`.text()
+      ).toString();
+      expect(config).toContain('limits.cpu: "1"');
+      expect(config).toContain("limits.memory: 256MiB");
+
+      // A husk from the template has what setup wrote.
+      const husk1 = `${huskId}-a`;
+      output(await spawnFrom(husk1, first));
+      const bun = await driver.exec(
+        husk1,
+        [
+          "bash",
+          "-lc",
+          "test -x /home/husk/.bun/bin/bun && stat -c %U /home/husk/.bun/bin/bun",
+        ],
+        { user: "husk" },
+      );
+      expect(bun.stdout.trim()).toBe("husk");
+      const parent = (
+        await driver.exec(husk1, ["git", "rev-parse", `${head}~1`], {
+          user: "husk",
+          cwd: "/workspace/repo",
+        })
+      ).stdout.trim();
+      expect(parent).toMatch(/^[0-9a-f]{40}$/);
+      await driver.remove(husk1);
+
+      // A second build at another commit. While it runs, the first
+      // template stays. After the save, the first template is gone. The
+      // test keeps at most three VMs, for the project's disk limit, so a
+      // spawn during the build is tested with a stub in incus-driver.test.ts.
+      started = Date.now();
+      let building = true;
+      const second = buildAt(parent, `build:${stamp}:2`).finally(() => {
+        building = false;
+      });
+      let sawBoth = false;
+      while (building && !sawBoth) {
+        const names =
+          await Bun.$`incus --project ${project} list --format csv --columns n`.text();
+        sawBoth =
+          names.includes("husk-build-") &&
+          (await driver.templateState(first)) === "current";
+        await Bun.sleep(500);
+      }
+      expect(sawBoth).toBe(true);
+      const secondName = await second;
+      console.error(`second build took ${Date.now() - started} ms`);
+      expect(secondName).not.toBe(first);
+      expect(await driver.templateState(first)).toBe("missing");
+      expect(await driver.templateState(secondName)).toBe("current");
+
+      // After the base VM is rebuilt, a spawn from an older template fails
+      // with no-template and deletes it. A changed UUID plays the rebuild.
+      await Bun.$`incus --project ${project} config set -- ${secondName} ${BASE_UUID_KEY}=00000000-0000-0000-0000-000000000000`;
+      const husk3 = `${huskId}-c`;
+      const refused = await spawnFrom(husk3, secondName);
+      expect(refused.ok).toBe(false);
+      if (!refused.ok) expect(refused.error.code).toBe("no-template");
+      expect(await driver.templateState(secondName)).toBe("missing");
+
+      // No build VM is left.
+      const left = (
+        await Bun.$`incus --project ${project} list --format csv --columns n`.text()
+      )
+        .split("\n")
+        .filter((n) => n.startsWith("husk-build-"));
+      expect(left).toEqual([]);
+    } finally {
+      agent.stop();
+      expect(log.join("\n").includes(githubToken)).toBe(false);
+      if (log.length > 0) console.error(log.join("\n"));
+    }
+  },
+  1_200_000,
 );

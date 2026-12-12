@@ -12,9 +12,21 @@ import {
   JobFailure,
   spawnProcess,
 } from "./driver.ts";
+import {
+  DEFAULT_BASE,
+  TEMPLATE_LIMITS,
+  type TemplateDriver,
+  type TemplateState,
+} from "./template.ts";
 
 /** The config key that names the husk a VM belongs to. */
 export const HUSK_ID_KEY = "user.hd.husk-id";
+/** The config key that names the build a build VM belongs to. */
+export const BUILD_ID_KEY = "user.hd.build-id";
+/** The config key on a template with the ID of its project. */
+export const TEMPLATE_PROJECT_KEY = "user.hd.template-project";
+/** The config key on a template with the `volatile.uuid` of the base VM it was made from. */
+export const BASE_UUID_KEY = "user.hd.base-uuid";
 /** The husk user's UID. husk/build-base.sh creates the user with this UID. */
 export const HUSK_UID = 1500;
 const HUSK_ENV = ["HOME=/home/husk", "USER=husk", "LOGNAME=husk"];
@@ -43,6 +55,63 @@ export interface IncusDriverOptions {
   project: string;
   /** The `incus` binary. Default `incus`. Tests point it at a stub. */
   incus?: string;
+  /** The stopped base VM that template builds copy. Default `husk-base`. */
+  base?: string;
+}
+
+type Instance = { name: string; config: Record<string, string> };
+
+/**
+ * Counts the copies of each template that run now. A delete waits until no
+ * copy runs, and a copy that starts during a delete fails with `no-template`.
+ */
+class TemplateCopies {
+  private readonly running = new Map<
+    string,
+    { count: number; done: Promise<void>; resolve: () => void }
+  >();
+  private readonly deleting = new Set<string>();
+
+  async copy<T>(template: string, fn: () => Promise<T>): Promise<T> {
+    if (this.deleting.has(template)) {
+      throw new JobFailure(
+        "no-template",
+        `template ${template} is being deleted`,
+      );
+    }
+    let entry = this.running.get(template);
+    if (!entry) {
+      let resolve!: () => void;
+      const done = new Promise<void>((r) => {
+        resolve = r;
+      });
+      entry = { count: 0, done, resolve };
+      this.running.set(template, entry);
+    }
+    entry.count++;
+    try {
+      return await fn();
+    } finally {
+      if (--entry.count === 0) {
+        this.running.delete(template);
+        entry.resolve();
+      }
+    }
+  }
+
+  async delete(template: string, fn: () => Promise<void>): Promise<void> {
+    this.deleting.add(template);
+    try {
+      for (;;) {
+        const entry = this.running.get(template);
+        if (!entry) break;
+        await entry.done;
+      }
+      await fn();
+    } finally {
+      this.deleting.delete(template);
+    }
+  }
 }
 
 /** Incus's status for an instance, mapped to a husk state. */
@@ -118,12 +187,15 @@ async function collect(
   return { exitCode, stdout, stderr, timedOut };
 }
 
-/** Drives husk VMs with the `incus` CLI. */
-export class IncusDriver implements HuskDriver {
+/** Drives husk VMs and templates with the `incus` CLI. */
+export class IncusDriver implements HuskDriver, TemplateDriver {
   private readonly incus: string;
+  private readonly base: string;
+  private readonly copies = new TemplateCopies();
 
   constructor(private readonly options: IncusDriverOptions) {
     this.incus = options.incus ?? "incus";
+    this.base = checkInstanceName(options.base ?? DEFAULT_BASE, "the base VM");
   }
 
   async list(): Promise<{ huskId: string; state: HuskState }[]> {
@@ -177,31 +249,34 @@ export class IncusDriver implements HuskDriver {
     };
   }
 
+  /**
+   * Copies `template` as the husk's VM and starts it. Fails with
+   * `no-template` if the template does not exist, or if a build made it from
+   * another base VM, and then deletes it.
+   */
   async spawn(huskId: string, template: string, size: HuskSize): Promise<void> {
     checkInstanceName(template, "the template");
     const name = vmName(huskId);
-    await this.run([
-      "copy",
-      "--instance-only",
-      "-c",
-      `${HUSK_ID_KEY}=${huskId}`,
-      "-c",
-      `limits.cpu=${size.cpus}`,
-      "-c",
-      `limits.memory=${size.memoryMiB}MiB`,
-      "-d",
-      `root,size=${size.diskGiB}GiB`,
-      "--",
-      template,
-      name,
-    ]).catch((error) => {
-      throw /not found/i.test(error.message)
-        ? new JobFailure(
-            "internal",
-            `no template ${template}: ${error.message}`,
-          )
-        : error;
-    });
+    let stale = false;
+    try {
+      await this.copies.copy(template, async () => {
+        const state = await this.templateState(template);
+        if (state !== "current") {
+          stale = state === "stale";
+          throw new JobFailure(
+            "no-template",
+            stale
+              ? `template ${template} was made from an older base VM ${this.base}, so it was deleted`
+              : `no template ${template} on this host`,
+          );
+        }
+        await this.copy(template, name, size, `${HUSK_ID_KEY}=${huskId}`);
+      });
+    } catch (error) {
+      // The spawn fails with no-template also if this delete fails.
+      if (stale) await this.deleteTemplate(template).catch(() => {});
+      throw error;
+    }
     await this.run(["start", "--", name]);
     await this.waitForAgent(name);
   }
@@ -252,16 +327,125 @@ export class IncusDriver implements HuskDriver {
     ]);
   }
 
-  /**
-   * Stops a husk's VM and turns it into a template: renames it to `template`
-   * and drops its husk ID, so the host agent no longer lists it as a husk.
-   */
-  async saveTemplate(huskId: string, template: string): Promise<void> {
+  async templateState(template: string): Promise<TemplateState> {
     checkInstanceName(template, "the template");
-    const name = vmName(huskId);
+    const instance = await this.instance(template);
+    if (!instance) return "missing";
+    // A save that stopped part way leaves the build ID on the VM.
+    if (instance.config[BUILD_ID_KEY]) return "stale";
+    const made = instance.config[BASE_UUID_KEY];
+    if (!made) return "current";
+    // While the base VM is rebuilt it can be missing; then keep the template.
+    const base = await this.instance(this.base);
+    const uuid = base?.config["volatile.uuid"];
+    return uuid && uuid !== made ? "stale" : "current";
+  }
+
+  async removeBuilds(): Promise<void> {
+    for (const instance of await this.instances()) {
+      if (!instance.config[BUILD_ID_KEY]) continue;
+      await this.run(["delete", "-f", "--", instance.name]);
+    }
+  }
+
+  async startBuild(buildId: string, size: HuskSize): Promise<string> {
+    const base = await this.instance(this.base);
+    const uuid = base?.config["volatile.uuid"];
+    if (!uuid) {
+      throw new Error(`no base VM ${this.base} with a volatile.uuid`);
+    }
+    const name = vmName(buildId);
+    await this.copy(this.base, name, size, `${BUILD_ID_KEY}=${buildId}`);
+    await this.run(["start", "--", name]);
+    await this.waitForAgent(name);
+    return uuid;
+  }
+
+  /**
+   * Stops a build VM and turns it into a template: sets TEMPLATE_LIMITS, the
+   * project ID, and the base VM's UUID, renames it to `template`, and drops
+   * its build ID last. If a step fails, the VM keeps its build ID, so
+   * `templateState` calls it stale and `removeBuilds` deletes it.
+   */
+  async saveTemplate(
+    buildId: string,
+    template: string,
+    made: { projectId: string; baseUuid: string },
+  ): Promise<void> {
+    checkInstanceName(template, "the template");
+    const name = vmName(buildId);
     await this.run(["stop", "--", name]);
+    await this.run([
+      "config",
+      "set",
+      "--",
+      name,
+      `limits.cpu=${TEMPLATE_LIMITS.cpus}`,
+      `limits.memory=${TEMPLATE_LIMITS.memoryMiB}MiB`,
+      `${TEMPLATE_PROJECT_KEY}=${made.projectId}`,
+      `${BASE_UUID_KEY}=${made.baseUuid}`,
+    ]);
     await this.run(["move", "--", name, template]);
-    await this.run(["config", "unset", "--", template, HUSK_ID_KEY]);
+    await this.run(["config", "unset", "--", template, BUILD_ID_KEY]);
+  }
+
+  async projectTemplates(projectId: string): Promise<string[]> {
+    // A husk copied from a template keeps the template's keys, so skip husks.
+    return (await this.instances())
+      .filter(
+        ({ config }) =>
+          config[TEMPLATE_PROJECT_KEY] === projectId &&
+          !config[HUSK_ID_KEY] &&
+          !config[BUILD_ID_KEY],
+      )
+      .map(({ name }) => name);
+  }
+
+  async deleteTemplate(template: string): Promise<void> {
+    checkInstanceName(template, "the template");
+    await this.copies.delete(template, async () => {
+      await this.run(["delete", "-f", "--", template]).catch((error) => {
+        if (!/not found/i.test(error.message)) throw error;
+      });
+    });
+  }
+
+  /** Copies a stopped VM with the given size and one extra config key. */
+  private async copy(
+    source: string,
+    name: string,
+    size: HuskSize,
+    key: string,
+  ): Promise<void> {
+    await this.run([
+      "copy",
+      "--instance-only",
+      "-c",
+      key,
+      "-c",
+      `limits.cpu=${size.cpus}`,
+      "-c",
+      `limits.memory=${size.memoryMiB}MiB`,
+      "-d",
+      `root,size=${size.diskGiB}GiB`,
+      "--",
+      source,
+      name,
+    ]);
+  }
+
+  private async instances(): Promise<Instance[]> {
+    return (await this.query("/1.0/instances?recursion=1")) as Instance[];
+  }
+
+  /** One instance, or undefined if it does not exist. */
+  private async instance(name: string): Promise<Instance | undefined> {
+    try {
+      return (await this.query(`/1.0/instances/${name}`)) as Instance;
+    } catch (error) {
+      if (/not found/i.test(errorText(error))) return undefined;
+      throw error;
+    }
   }
 
   private execArgs(
@@ -340,4 +524,8 @@ export class IncusDriver implements HuskDriver {
     }
     return stdout;
   }
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
