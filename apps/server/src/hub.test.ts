@@ -122,7 +122,7 @@ test("runs spawn, exec, pause, wake, and delete against FakeHostAgent", async ()
   expect(hub.capacity("host-1")?.cpus.total).toBe(16);
   expect(await hub.jobs.run("host-1", "j-spawn", spawn("h1"))).toEqual({
     ok: true,
-    output: { kind: "spawn", huskId: "h1" },
+    output: { kind: "spawn", huskId: "h1", restored: false },
   });
   expect(
     await hub.jobs.run("host-1", "j-exec", {

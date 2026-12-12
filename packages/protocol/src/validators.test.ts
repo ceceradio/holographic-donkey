@@ -175,6 +175,141 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
     { type: "job", jobId: "", job: { kind: "delete", huskId: "husk-1" } },
   ],
   [
+    "job (spawn with restoreFrom)",
+    JobMessageSchema,
+    {
+      type: "job",
+      jobId: "job-7",
+      job: {
+        kind: "spawn",
+        huskId: "husk-2",
+        project,
+        template: "template-project-1",
+        size: project.huskSize,
+        gpus: 0,
+        restoreFrom: "husk-1",
+      },
+    },
+    {
+      type: "job",
+      jobId: "job-7",
+      job: {
+        kind: "spawn",
+        huskId: "husk-2",
+        project,
+        template: "template-project-1",
+        size: project.huskSize,
+        gpus: 0,
+        restoreFrom: "",
+      },
+    },
+  ],
+  [
+    "job (stop)",
+    JobMessageSchema,
+    { type: "job", jobId: "job-8", job: { kind: "stop", huskId: "husk-1" } },
+    { type: "job", jobId: "job-8", job: { kind: "stop" } },
+  ],
+  [
+    "job (delete with keepBackup)",
+    JobMessageSchema,
+    {
+      type: "job",
+      jobId: "job-9",
+      job: { kind: "delete", huskId: "husk-1", keepBackup: true },
+    },
+    {
+      type: "job",
+      jobId: "job-9",
+      job: { kind: "delete", huskId: "husk-1", keepBackup: "yes" },
+    },
+  ],
+  [
+    "job.result (spawn)",
+    JobResultMessageSchema,
+    {
+      type: "job.result",
+      jobId: "job-7",
+      result: {
+        ok: true,
+        output: { kind: "spawn", huskId: "husk-2", restored: true },
+      },
+    },
+    {
+      type: "job.result",
+      jobId: "job-7",
+      result: { ok: true, output: { kind: "spawn", huskId: "husk-2" } },
+    },
+  ],
+  [
+    "job.result (stop)",
+    JobResultMessageSchema,
+    {
+      type: "job.result",
+      jobId: "job-8",
+      result: {
+        ok: true,
+        output: {
+          kind: "stop",
+          huskId: "husk-1",
+          backup: { bytes: 52_428_800, dropped: ["untracked"] },
+        },
+      },
+    },
+    {
+      type: "job.result",
+      jobId: "job-8",
+      result: { ok: true, output: { kind: "stop", huskId: "husk-1" } },
+    },
+  ],
+  [
+    "job.result (stop without a backup)",
+    JobResultMessageSchema,
+    {
+      type: "job.result",
+      jobId: "job-8",
+      result: {
+        ok: true,
+        output: { kind: "stop", huskId: "husk-1", backup: null },
+      },
+    },
+    {
+      type: "job.result",
+      jobId: "job-8",
+      result: {
+        ok: true,
+        output: {
+          kind: "stop",
+          huskId: "husk-1",
+          backup: { bytes: -1, dropped: [] },
+        },
+      },
+    },
+  ],
+  [
+    "job.result (no-template)",
+    JobResultMessageSchema,
+    {
+      type: "job.result",
+      jobId: "job-7",
+      result: {
+        ok: false,
+        error: {
+          code: "no-template",
+          message: "template tpl-1a2b3c4d was made from another husk-base",
+        },
+      },
+    },
+    {
+      type: "job.result",
+      jobId: "job-7",
+      result: {
+        ok: false,
+        error: { code: "template-missing", message: "no template" },
+      },
+    },
+  ],
+  [
     "job (exec)",
     JobMessageSchema,
     {
@@ -705,6 +840,119 @@ test("env messages travel only from the host agent to the control plane and back
   expect(ControlPlaneMessageSchema.safeParse(request).success).toBe(false);
   expect(ControlPlaneMessageSchema.safeParse(response).success).toBe(true);
   expect(HostMessageSchema.safeParse(response).success).toBe(false);
+});
+
+test("restoreFrom takes only a husk ID, never a path", () => {
+  const job = (restoreFrom: string) => ({
+    type: "job",
+    jobId: "job-7",
+    job: {
+      kind: "spawn",
+      huskId: "husk-2",
+      project,
+      template: "template-project-1",
+      size: project.huskSize,
+      gpus: 0,
+      restoreFrom,
+    },
+  });
+  for (const id of ["husk-1", "0b9f6c2e-4a7d-4e1b-9c3a-2f5d8e6b1a90", "a_b"]) {
+    expect(JobMessageSchema.safeParse(job(id)).success).toBe(true);
+  }
+  for (const id of [
+    "../jobs.json",
+    "..",
+    ".",
+    "/etc/passwd",
+    "a/b",
+    "a\\b",
+    "husk-1.bak",
+    "~husk",
+    "husk 1",
+    "husk-1\n",
+    "a".repeat(129),
+  ]) {
+    expect(JobMessageSchema.safeParse(job(id)).success).toBe(false);
+  }
+});
+
+test("a job's huskId is never a path", () => {
+  const ok = (job: object) =>
+    JobMessageSchema.safeParse({ type: "job", jobId: "job-1", job }).success;
+  for (const huskId of ["../jobs.json", "/etc/passwd", "a/b", "husk-1.bak"]) {
+    expect(ok({ kind: "stop", huskId })).toBe(false);
+    expect(ok({ kind: "delete", huskId, keepBackup: true })).toBe(false);
+    expect(ok({ kind: "wake", huskId })).toBe(false);
+  }
+  expect(ok({ kind: "stop", huskId: "husk-1" })).toBe(true);
+  expect(
+    ok({ kind: "delete", huskId: "0b9f6c2e-4a7d-4e1b-9c3a-2f5d8e6b1a90" }),
+  ).toBe(true);
+  expect(
+    JobResultMessageSchema.safeParse({
+      type: "job.result",
+      jobId: "job-1",
+      result: {
+        ok: true,
+        output: { kind: "stop", huskId: "../jobs.json", backup: null },
+      },
+    }).success,
+  ).toBe(false);
+});
+
+test("husk reports refuse a path as a husk ID, but token and env requests take a build job ID", () => {
+  expect(
+    HuskStateReportSchema.safeParse({
+      type: "husk.state",
+      huskId: "../jobs.json",
+      state: "running",
+      at,
+    }).success,
+  ).toBe(false);
+  expect(
+    RegisterSchema.safeParse({
+      type: "register",
+      hostId: "chocolate",
+      hostAgentVersion: "0.0.0",
+      protocolVersion: 4,
+      husks: [{ huskId: "../jobs.json", state: "stopped" }],
+    }).success,
+  ).toBe(false);
+  // In a build-template job, huskId holds the build job's ID, which can
+  // contain ":".
+  expect(
+    TokenRequestSchema.safeParse({
+      type: "token.request",
+      requestId: "token-1",
+      huskId: "build:abc",
+      request: { kind: "github", repo: project.repo, permission: "read" },
+    }).success,
+  ).toBe(true);
+  expect(
+    EnvRequestSchema.safeParse({
+      type: "env.request",
+      requestId: "env-1",
+      huskId: "build:abc",
+    }).success,
+  ).toBe(true);
+});
+
+test("a stop output names only the known dropped parts", () => {
+  const result = (dropped: string[]) => ({
+    type: "job.result",
+    jobId: "job-8",
+    result: {
+      ok: true,
+      output: { kind: "stop", huskId: "husk-1", backup: { bytes: 1, dropped } },
+    },
+  });
+  expect(
+    JobResultMessageSchema.safeParse(result(["untracked", "orb-backup"]))
+      .success,
+  ).toBe(true);
+  expect(JobResultMessageSchema.safeParse(result(["session"])).success).toBe(
+    false,
+  );
 });
 
 test("control messages reject unknown fields, so a typo fails loudly", () => {

@@ -174,7 +174,7 @@ test("a husk goes through spawn, exec, pause, wake, and delete", async () => {
 
   expect(await cp.sendJob("chocolate", spawn)).toEqual({
     ok: true,
-    output: { kind: "spawn", huskId: "husk-1" },
+    output: { kind: "spawn", huskId: "husk-1", restored: false },
   });
   expect(
     await cp.sendJob("chocolate", {
@@ -213,6 +213,231 @@ test("a husk goes through spawn, exec, pause, wake, and delete", async () => {
   expect(host.husks.get("husk-1")).toBe("deleted");
 });
 
+test("a stopped husk's backup comes back in the next husk of its thread", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  await cp.sendJob("chocolate", spawn);
+
+  expect(
+    await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" }),
+  ).toEqual({
+    ok: true,
+    output: {
+      kind: "stop",
+      huskId: "husk-1",
+      backup: { bytes: 1024, dropped: [] },
+    },
+  });
+  expect(host.husks.get("husk-1")).toBe("stopped");
+  // A lifecycle delete keeps the backup.
+  await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-1",
+    keepBackup: true,
+  });
+  const restore = { ...spawn, huskId: "husk-2", restoreFrom: "husk-1" };
+  expect(await cp.sendJob("chocolate", restore)).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-2", restored: true },
+  });
+  // The restore used the backup up.
+  expect(
+    await cp.sendJob("chocolate", { ...restore, huskId: "husk-3" }),
+  ).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-3", restored: false },
+  });
+});
+
+test("a thread delete removes the backup, and a stopped husk cannot stop again", async () => {
+  const host = new FakeHostAgent({
+    hostId: "chocolate",
+    backup: () => ({ bytes: 100, dropped: ["untracked"] }),
+  });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  const stop = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  expect(stop.ok && stop.output.kind === "stop" && stop.output.backup).toEqual({
+    bytes: 100,
+    dropped: ["untracked"],
+  });
+  const again = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  expect(again.ok || again.error.code).toBe("invalid-state");
+
+  await cp.sendJob("chocolate", { kind: "delete", huskId: "husk-1" });
+  expect(host.backups.has("husk-1")).toBe(false);
+  const restore = await cp.sendJob("chocolate", {
+    ...spawn,
+    huskId: "husk-2",
+    restoreFrom: "husk-1",
+  });
+  expect(restore.ok && restore.output).toEqual({
+    kind: "spawn",
+    huskId: "husk-2",
+    restored: false,
+  });
+});
+
+test("a thread delete after a lifecycle delete removes the kept backup", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-1",
+    keepBackup: true,
+  });
+  expect(host.backups.has("husk-1")).toBe(true);
+
+  expect(
+    await cp.sendJob("chocolate", { kind: "delete", huskId: "husk-1" }),
+  ).toEqual({ ok: true, output: { kind: "delete", huskId: "husk-1" } });
+  // A delete of a husk the host never had also succeeds.
+  expect(
+    (await cp.sendJob("chocolate", { kind: "delete", huskId: "husk-9" })).ok,
+  ).toBe(true);
+  // With keepBackup, a missing husk is still an error.
+  const keep = await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-9",
+    keepBackup: true,
+  });
+  expect(keep.ok || keep.error.code).toBe("husk-not-found");
+
+  const restore = await cp.sendJob("chocolate", {
+    ...spawn,
+    huskId: "husk-2",
+    restoreFrom: "husk-1",
+  });
+  expect(restore.ok && restore.output).toEqual({
+    kind: "spawn",
+    huskId: "husk-2",
+    restored: false,
+  });
+});
+
+test("a wake fails with no-capacity until a stop frees room, and the host reports the new capacity", async () => {
+  let freeMiB = 2048;
+  const capacity = () => ({
+    cpus: { total: 4, free: 2 },
+    memoryMiB: { total: 4096, free: freeMiB },
+    diskGiB: { total: 50, free: 30 },
+    gpus: [],
+  });
+  const host = new FakeHostAgent({
+    hostId: "chocolate",
+    capacity,
+    fail: (job) =>
+      job.kind === "wake" && freeMiB < 4096
+        ? { code: "no-capacity", message: "no room to set the size back" }
+        : undefined,
+  });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  await settle();
+  expect(cp.capacity.get("chocolate")?.memoryMiB.free).toBe(2048);
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+
+  const wake = { kind: "wake", huskId: "husk-1" } as const;
+  const refused = await cp.sendJob("chocolate", wake);
+  expect(refused.ok || refused.error.code).toBe("no-capacity");
+  expect(host.husks.get("husk-1")).toBe("stopped");
+
+  // The control plane evicts another husk; the host then has room.
+  await cp.sendJob("chocolate", { ...spawn, huskId: "husk-2" });
+  freeMiB = 4096;
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-2" });
+  await settle();
+  expect(cp.capacity.get("chocolate")?.memoryMiB.free).toBe(4096);
+  expect((await cp.sendJob("chocolate", wake)).ok).toBe(true);
+});
+
+test("a spawn from a template the host does not have fails with no-template until a build makes it", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate", templates: [] });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+
+  expect(await cp.sendJob("chocolate", spawn)).toEqual({
+    ok: false,
+    error: { code: "no-template", message: "no template template-project-1" },
+  });
+  const build = await cp.sendJob("chocolate", {
+    kind: "build-template",
+    project,
+    baseCommit: "0123456789abcdef0123456789abcdef01234567",
+    secretsVersion: 0,
+  });
+  const template =
+    build.ok && build.output.kind === "build-template"
+      ? build.output.template
+      : "";
+  const result = await cp.sendJob("chocolate", { ...spawn, template });
+  expect(result.ok).toBe(true);
+});
+
+test("a build gets only a read token for its project's repo, only while it runs, and only on its host", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate", autoComplete: false });
+  const other = new FakeHostAgent({ hostId: "vanilla" });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  await connect(other, cp);
+  const build = cp.sendJob(
+    "chocolate",
+    {
+      kind: "build-template",
+      project,
+      baseCommit: "0123456789abcdef0123456789abcdef01234567",
+      secretsVersion: 0,
+    },
+    "build-1",
+  );
+  await settle();
+  const code = (
+    answer: Awaited<ReturnType<FakeHostAgent["requestTurnToken"]>>,
+  ) => (answer.ok ? answer.kind : answer.error.code);
+
+  const read = { repo: project.repo, permission: "read" as const };
+  expect(code(await host.requestGithubToken("build-1", read))).toBe("github");
+  expect(
+    code(
+      await host.requestGithubToken("build-1", {
+        ...read,
+        permission: "write",
+      }),
+    ),
+  ).toBe("repo-not-allowed");
+  expect(
+    code(
+      await host.requestGithubToken("build-1", {
+        ...read,
+        repo: "ceceradio/other",
+      }),
+    ),
+  ).toBe("repo-not-allowed");
+  expect(code(await host.requestTurnToken("build-1"))).toBe("no-active-turn");
+  expect(code(await other.requestGithubToken("build-1", read))).toBe(
+    "no-active-turn",
+  );
+
+  host.completeJobs();
+  await build;
+  expect(code(await host.requestGithubToken("build-1", read))).toBe(
+    "no-active-turn",
+  );
+});
+
 test("a job survives a dropped connection mid-job and runs once", async () => {
   const host = new FakeHostAgent({ hostId: "chocolate", autoComplete: false });
   const cp = new FakeControlPlane();
@@ -236,7 +461,7 @@ test("a job survives a dropped connection mid-job and runs once", async () => {
   await connect(host, cp);
   expect(await result).toEqual({
     ok: true,
-    output: { kind: "spawn", huskId: "husk-1" },
+    output: { kind: "spawn", huskId: "husk-1", restored: false },
   });
   expect(host.runs.get("job-spawn")).toBe(1);
   expect(cp.stateReports.filter((r) => r.state === "creating")).toHaveLength(0);
@@ -418,7 +643,7 @@ test("a host agent with the protocol version before this one is rejected", async
   const cp = new FakeControlPlane();
   const reply = await connect(host, cp);
   expect(reply.type).toBe("register.rejected");
-  expect(PROTOCOL_VERSION).toBe(3);
+  expect(PROTOCOL_VERSION).toBe(4);
 });
 
 test("a host agent with an incompatible protocol version is rejected with a clear message", async () => {

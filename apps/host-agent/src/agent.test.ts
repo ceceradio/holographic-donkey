@@ -33,6 +33,7 @@ import {
   BUILD_TEMPLATE_NOT_SUPPORTED_REASON,
   HostAgent,
   NOT_SUPPORTED_REASON,
+  STOP_NOT_SUPPORTED_REASON,
 } from "./agent.ts";
 import { keepConnected } from "./connection.ts";
 import { JobFailure, spawnProcess } from "./driver.ts";
@@ -197,7 +198,7 @@ test("a husk goes through spawn, exec, pause, wake, and delete", async () => {
 
   expect(await cp.sendJob("chocolate", spawn)).toEqual({
     ok: true,
-    output: { kind: "spawn", huskId: "husk-1" },
+    output: { kind: "spawn", huskId: "husk-1", restored: false },
   });
   // The clone used a token the control plane gave for this husk's repo.
   const clone = driver.execs.find((e) => e.command.includes(REPO_DIR));
@@ -266,6 +267,21 @@ test("a husk goes through spawn, exec, pause, wake, and delete", async () => {
   expect(wire.invalid).toEqual([]);
 });
 
+test("a stop job fails with a reason and leaves the husk running", async () => {
+  const { cp, driver, wire } = await setup();
+  await cp.sendJob("chocolate", spawn);
+  const execs = driver.execs.length;
+  expect(
+    await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" }),
+  ).toEqual({
+    ok: false,
+    error: { code: "internal", message: STOP_NOT_SUPPORTED_REASON },
+  });
+  expect(driver.execs.length).toBe(execs);
+  expect(cp.stateReports.at(-1)?.state).toBe("running");
+  expect(wire.invalid).toEqual([]);
+});
+
 test("a build-template job fails with a reason, once per job ID, and later jobs still run", async () => {
   const { cp, driver, wire } = await setup();
   const build: Job = {
@@ -287,7 +303,7 @@ test("a build-template job fails with a reason, once per job ID, and later jobs 
 
   expect(await cp.sendJob("chocolate", spawn)).toEqual({
     ok: true,
-    output: { kind: "spawn", huskId: "husk-1" },
+    output: { kind: "spawn", huskId: "husk-1", restored: false },
   });
   expect(wire.invalid).toEqual([]);
 });
@@ -710,7 +726,7 @@ test("a retried job ID runs once, and a dropped connection mid-job loses nothing
   expect((await agent.connect(wire2.hostEnd)).type).toBe("register.accepted");
   expect(await result).toEqual({
     ok: true,
-    output: { kind: "spawn", huskId: "husk-1" },
+    output: { kind: "spawn", huskId: "husk-1", restored: false },
   });
   await settle();
   expect(driver.calls.get("spawn:husk-1")).toBe(1);
