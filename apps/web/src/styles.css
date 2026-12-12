@@ -699,3 +699,72 @@ button.link:hover:not(:disabled) {
   background: none;
   text-decoration: underline;
 }
+
+/* Husk lifecycle */
+
+.husk-state.husk-paused,
+.husk-state.husk-stopped {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.husk-state.husk-preparing {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.husk-note {
+  margin: 4px 0 0;
+}
+
+.status-queued.waiting,
+.turn-wait {
+  color: var(--warn);
+}
+
+.turn-wait {
+  margin: 0;
+}
+
+.husk-callout {
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  font-size: 14px;
+}
+
+.husk-callout.warning {
+  border-color: #f0c38e;
+  background: #fff8ec;
+}
+
+.template {
+  margin-top: 8px;
+  font-size: 14px;
+}
+
+.template-failed strong {
+  color: var(--bad);
+}
+
+.template-reason {
+  margin: 6px 0 0;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: #fff5f5;
+  color: var(--bad);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+
+.cap {
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+
+.cap-input {
+  width: 6em;
+}

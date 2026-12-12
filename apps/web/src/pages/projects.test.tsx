@@ -8,7 +8,12 @@ import {
   setupDom,
   step,
 } from "../test-dom.tsx";
-import { GithubPage, githubAppSetupPrompt, isGithubUrl } from "./projects.tsx";
+import {
+  GithubPage,
+  githubAppSetupPrompt,
+  isGithubUrl,
+  ProjectsPage,
+} from "./projects.tsx";
 
 setupDom();
 
@@ -139,5 +144,60 @@ describe("isGithubUrl", () => {
     expect(isGithubUrl("https://github.com/apps/hd")).toBe(true);
     expect(isGithubUrl("https://github.com.evil.test/")).toBe(false);
     expect(isGithubUrl("javascript:alert(1)")).toBe(false);
+  });
+});
+
+describe("project template", () => {
+  const project = (ownerUserId: string) => ({
+    id: "proj-1",
+    repo: "owner/repo",
+    baseBranch: "main",
+    huskSize: { cpus: 2, memoryMiB: 4096, diskGiB: 20 },
+    githubIdentity: "creator",
+    ownerUserId,
+    createdAt: "2026-12-10T00:00:00Z",
+    template: {
+      state: "failed",
+      commit: "9f3c2a1b7e6d5c4b",
+      builtAt: "2026-12-10T00:00:00Z",
+      reason: "setup exited with code 1",
+    },
+  });
+  const me = {
+    id: "user-alice",
+    username: "alice",
+    displayName: "Alice",
+    isAdmin: false,
+  };
+
+  async function openProjects(ownerUserId: string) {
+    net.answer("GET /api/projects", {
+      status: 200,
+      body: { projects: [project(ownerUserId)] },
+    });
+    net.answer("GET /api/github/repos", { status: 200, body: { repos: [] } });
+    const page = await render(<ProjectsPage me={me} />);
+    await settle();
+    return page;
+  }
+
+  test("shows a failed build with its reason, and the owner rebuilds", async () => {
+    const page = await openProjects(me.id);
+    expect(page.textContent).toContain("Failed at commit 9f3c2a1");
+    expect(page.querySelector(".template-reason")?.textContent).toBe(
+      "setup exited with code 1",
+    );
+    net.answer("POST /api/projects/proj-1/rebuild", {
+      status: 202,
+      body: { project: project(me.id) },
+    });
+    await step(() => button(page, "Rebuild").click());
+    await settle();
+    expect(net.sent("POST /api/projects/proj-1/rebuild")).toHaveLength(1);
+  });
+
+  test("has no rebuild button for a user who is not the owner", async () => {
+    const page = await openProjects("user-bob");
+    expect(() => button(page, "Rebuild")).toThrow();
   });
 });
