@@ -39,6 +39,7 @@ import {
 } from "./routes/threads.ts";
 import { Secrets } from "./secrets.ts";
 import type { Services } from "./services.ts";
+import { Templates } from "./templates.ts";
 import { Turns } from "./turns.ts";
 
 const MUTATING = new Set(["POST", "PUT", "PATCH", "DELETE"]);
@@ -148,6 +149,15 @@ export function createApp(deps: AppDeps): App {
     events,
     now,
   };
+  const templates = new Templates({
+    db,
+    hub,
+    log,
+    github: deps.github,
+    huskTemplate: config.huskTemplate,
+    buildTimeoutMs: config.buildTimeoutMs,
+    now,
+  });
   const turns = new Turns({
     db,
     box: deps.box,
@@ -156,24 +166,29 @@ export function createApp(deps: AppDeps): App {
     log,
     github: deps.github,
     githubConnections: githubConnections(partial),
-    huskTemplate: config.huskTemplate,
     settings: config.lifecycle,
+    templates,
     jobTimeoutMs: deps.jobTimeoutMs,
     now,
   });
+  templates.kick = (threadId) => turns.kick(threadId);
   const secrets = new Secrets({
     db,
     box: deps.box,
     audit: partial.audit,
     now,
   });
-  const services: Services = { ...partial, turns, secrets };
+  const services: Services = { ...partial, turns, secrets, templates };
   sessions.onRevoke = (ids) => events.closeSessions(ids, 4401);
   hub.handlers = {
-    token: (hostId, request) => turns.token(hostId, request),
+    token: async (hostId, request) =>
+      (await templates.token(hostId, request)) ?? turns.token(hostId, request),
     env: (hostId, huskId) => secrets.envFor(hostId, huskId),
     huskState: (hostId, report) => turns.huskState(hostId, report),
-    registered: (hostId) => turns.hostRegistered(hostId),
+    registered: async (hostId) => {
+      await templates.hostRegistered(hostId);
+      await turns.hostRegistered(hostId);
+    },
     capacity: (hostId) => turns.capacityReported(hostId),
     disconnected: () => {},
   };
@@ -562,6 +577,7 @@ export function createApp(deps: AppDeps): App {
     husk,
     close() {
       turns.close();
+      templates.close();
       hub.closeAll();
     },
   };

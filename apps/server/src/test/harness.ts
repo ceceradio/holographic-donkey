@@ -23,6 +23,9 @@ import { createLogger } from "../log.ts";
 export const WEB_ORIGIN = "https://hd.example.lan";
 export const PASSWORD = "correct horse battery staple 42";
 
+/** The base branch head of a repo that FakeGithub has no head for. */
+export const DEFAULT_HEAD = "a".repeat(40);
+
 /** A GitHub App in memory. Tokens look like GitHub's, so the log test can look for them. */
 export class FakeGithub implements GithubApp {
   readonly botLogin = "hd-test[bot]";
@@ -85,6 +88,25 @@ export class FakeGithub implements GithubApp {
     const token = `ghu_${crypto.randomUUID().replaceAll("-", "")}`;
     this.scoped.push({ from: accessToken, token, repo, permission });
     return { token, expiresAt: new Date(Date.now() + 3_600_000) };
+  }
+
+  /** Each repo's base branch head. Default: `DEFAULT_HEAD`. */
+  readonly heads = new Map<string, string>();
+  /** Every branchHead call, with the ETag it sent. */
+  readonly headCalls: { repo: string; branch: string; etag?: string }[] = [];
+
+  async branchHead(
+    _installationId: number,
+    repo: string,
+    branch: string,
+    etag?: string,
+  ) {
+    this.headCalls.push({ repo, branch, etag });
+    const commit = this.heads.get(repo) ?? DEFAULT_HEAD;
+    const current = `"${commit}"`;
+    return etag === current
+      ? ("not-modified" as const)
+      : { commit, etag: current };
   }
 
   async installationToken(
@@ -203,6 +225,8 @@ export async function startServer(
     trustProxy: false,
     huskTemplate: "husk-template",
     lifecycle: { ...DEFAULT_LIFECYCLE, ...options.lifecycle },
+    basePollIntervalMs: 300_000,
+    buildTimeoutMs: 3_600_000,
     webDistDir: options.webDistDir,
   };
   const github = new FakeGithub();
@@ -466,6 +490,33 @@ export async function connectHost(
   const connect = async () => agent.connect(await hostSocket(h, token));
   const reply = await connect();
   return { agent, token, runners, runnerFor, reply, connect };
+}
+
+/**
+ * Gives a project a ready template on a host, as a finished build would, so
+ * a spawn does not wait for a build.
+ */
+export async function readyTemplate(
+  h: Harness,
+  projectId: string,
+  hostId: string,
+  name = `tpl-${projectId}`,
+): Promise<string> {
+  const id = crypto.randomUUID();
+  await h.db.query(
+    `INSERT INTO templates (id, project_id, host_id, base_commit, name, build_job_id, state, built_at)
+     VALUES ($1, $2, $3, $4, $5, $6, 'ready', $7)`,
+    [
+      id,
+      projectId,
+      hostId,
+      DEFAULT_HEAD,
+      name,
+      `build:${id}`,
+      new Date(h.clock.t),
+    ],
+  );
+  return id;
 }
 
 /** Waits for `check` to be true, polling the event loop. */

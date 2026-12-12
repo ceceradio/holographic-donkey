@@ -12,6 +12,7 @@ import {
   activeUser,
   connectHost,
   type Harness,
+  readyTemplate,
   startServer,
   until,
   WEB_ORIGIN,
@@ -523,6 +524,9 @@ test("a capped turn starts when the sender's other start fails", async () => {
     autoComplete: false,
     fail: failOnce("internal", (job) => job.kind === "spawn"),
   });
+  // A ready template, so the first job is the spawn, not a template build.
+  const [project] = await h.db.query<{ id: string }>("SELECT id FROM projects");
+  await readyTemplate(h, project?.id as string, "host-1");
   // The first spawn waits on the host, so it holds the only slot.
   await send(alice, first);
   await until(() => fake.agent.runningJobIds.length === 1);
