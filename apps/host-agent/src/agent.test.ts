@@ -39,7 +39,7 @@ import { JobFailure, spawnProcess } from "./driver.ts";
 import { FakeDriver, FakeProcess } from "./fake-driver.ts";
 import { cloneRepo, HUSK_FILES, REPO_DIR } from "./husk-files.ts";
 import { JobStore } from "./job-store.ts";
-import { CHECKED_FILES, templateName } from "./template.ts";
+import { CHECKED_FILES, type TemplateState, templateName } from "./template.ts";
 
 const HUSK_DIR = join(import.meta.dir, "../../../husk");
 
@@ -481,6 +481,125 @@ test("two build-template jobs on one host run one after the other", async () => 
   expect((await first).ok).toBe(true);
   expect((await second).ok).toBe(true);
   expect(started).toEqual(["build-b1", "build-b2"]);
+});
+
+test("a spawn during a build copies the first template, which is deleted only after the save", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((r) => {
+    release = r;
+  });
+  const order: string[] = [];
+  const first = templateName(build(COMMIT_A));
+  const atSpawn: TemplateState[] = [];
+  const driver: FakeDriver = buildDriver({
+    before: async (action, id) => {
+      order.push(`${action}:${id}`);
+      if (action === "spawn") atSpawn.push(await driver.templateState(first));
+      if (action === "saveTemplate" && id === "build-b2") await held;
+    },
+  });
+  const { cp } = await setup({ driver });
+  expect((await cp.sendJob("chocolate", build(COMMIT_A), "b1")).ok).toBe(true);
+  order.length = 0;
+  const second = cp.sendJob("chocolate", build(COMMIT_B), "b2");
+  for (let i = 0; i < 50 && !order.includes("saveTemplate:build-b2"); i++) {
+    await settle();
+  }
+  expect(order).toContain("saveTemplate:build-b2");
+  // The build waits in saveTemplate; a spawn from the first template runs.
+  expect(await cp.sendJob("chocolate", { ...spawn, template: first })).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-1", restored: false },
+  });
+  expect(atSpawn).toEqual(["current"]);
+  expect(driver.husks.get("husk-1")?.template).toBe(first);
+  release();
+  expect((await second).ok).toBe(true);
+  expect(order.indexOf(`deleteTemplate:${first}`)).toBeGreaterThan(
+    order.indexOf("spawn:husk-1"),
+  );
+  expect(driver.templates.has(first)).toBe(false);
+});
+
+test("a build whose template exists already for the current base VM builds nothing", async () => {
+  const driver = buildDriver();
+  const asked: TokenRequest[] = [];
+  const cp = new FakeControlPlane({
+    tokens: (request) => {
+      asked.push(request);
+      return projectTokens(request);
+    },
+  });
+  await setup({ driver, cp });
+  const template = templateName(build(COMMIT_A));
+  driver.templates.set(template, {
+    projectId: project.id,
+    baseUuid: driver.baseUuid,
+  });
+  expect(await cp.sendJob("chocolate", build(COMMIT_A), "b1")).toEqual({
+    ok: true,
+    output: { kind: "build-template", template },
+  });
+  expect(driver.calls.get("startBuild:build-b1")).toBeUndefined();
+  expect(driver.calls.get(`deleteTemplate:${template}`)).toBeUndefined();
+  expect(asked).toEqual([]);
+});
+
+test("a build deletes a template of the same name from an older base VM, then builds it again", async () => {
+  const order: string[] = [];
+  const driver = buildDriver({
+    before: (action, id) => {
+      order.push(`${action}:${id}`);
+    },
+  });
+  const { cp } = await setup({ driver });
+  {
+    const template = templateName(build(COMMIT_A));
+    driver.templates.set(template, {
+      projectId: project.id,
+      baseUuid: "base-uuid-old",
+    });
+    expect(await cp.sendJob("chocolate", build(COMMIT_A), "b1")).toEqual({
+      ok: true,
+      output: { kind: "build-template", template },
+    });
+    expect(order).toEqual([
+      `deleteTemplate:${template}`,
+      "startBuild:build-b1",
+      "saveTemplate:build-b1",
+    ]);
+    expect(driver.templates.get(template)?.baseUuid).toBe(driver.baseUuid);
+  }
+});
+
+test("a build deletes the build VMs that an earlier build left", async () => {
+  let removeFails = true;
+  const driver = buildDriver({
+    before: (action, id) => {
+      // The first build stops in saveTemplate, and its VM cannot be
+      // deleted then, as after a host agent restart.
+      if (action === "saveTemplate" && id === "build-b1") {
+        throw new Error("the host agent stopped");
+      }
+      if (action === "remove" && id === "build-b1" && removeFails) {
+        removeFails = false;
+        throw new Error("cannot delete it now");
+      }
+    },
+  });
+  const { cp } = await setup({ driver });
+  expect((await cp.sendJob("chocolate", build(COMMIT_A), "b1")).ok).toBe(false);
+  expect(driver.husks.has("build-b1")).toBe(true);
+  driver.husks.set("husk-9", {
+    state: "running",
+    template: "tpl-x",
+    size: project.huskSize,
+  });
+  // The next build deletes the left build VM, and the husk stays.
+  expect((await cp.sendJob("chocolate", build(COMMIT_B), "b2")).ok).toBe(true);
+  expect(driver.husks.has("build-b1")).toBe(false);
+  expect(driver.husks.has("husk-9")).toBe(true);
+  expect(driver.calls.get("remove:build-b1")).toBe(2);
 });
 
 test("a failed spawn reports the husk as failed with a reason", async () => {

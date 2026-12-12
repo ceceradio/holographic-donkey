@@ -42,7 +42,7 @@ export type TemplateState = "missing" | "current" | "stale";
 export interface TemplateDriver {
   /**
    * `missing` if there is no such template. `stale` if it was made from
-   * another base VM than the current one. `current` otherwise, also for a
+   * another base VM than the current one, or if its save did not end. `current` otherwise, also for a
    * stopped VM that no build made, such as the base VM itself.
    */
   templateState(template: string): Promise<TemplateState>;

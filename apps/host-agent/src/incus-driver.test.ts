@@ -219,7 +219,7 @@ test("a saved template gets 256 MiB, 1 CPU, its project, and the base VM's UUID"
   expect(lines.find((l) => l.includes(" copy "))).toEndWith(`-- base ${name}`);
   expect(lines).toContain(`--project p move -- ${name} tpl-c`);
   expect(lines).toContain(
-    "--project p config set -- tpl-c limits.cpu=1 limits.memory=256MiB user.hd.template-project=project-1 user.hd.base-uuid=uuid-new",
+    `--project p config set -- ${name} limits.cpu=1 limits.memory=256MiB user.hd.template-project=project-1 user.hd.base-uuid=uuid-new`,
   );
   // A husk copied from a template is not one of the project's templates.
   expect(await driver.projectTemplates("project-1")).toEqual(["tpl-a"]);
@@ -244,4 +244,76 @@ test("a template delete waits for a copy that runs", async () => {
   expect(copy).toBeGreaterThanOrEqual(0);
   expect(del).toBeGreaterThan(copy);
   expect(lines.filter((l) => l.includes(" copy ")).length).toBe(1);
+});
+
+test("removeBuilds deletes only the VMs with a build ID", async () => {
+  const incus = templateStub("builds", [
+    base,
+    { name: "husk-build-1", config: { "user.hd.build-id": "build-1" } },
+    { name: "husk-a", config: { "user.hd.husk-id": "a" } },
+    { name: "tpl-a", config: { "user.hd.template-project": "project-1" } },
+  ]);
+  const driver = new IncusDriver({ project: "p", incus, base: "base" });
+  writeFileSync(log, "");
+  await driver.removeBuilds();
+  const deletes = readFileSync(log, "utf8")
+    .split("\n")
+    .filter((l) => l.includes(" delete "));
+  expect(deletes).toEqual(["--project p delete -f -- husk-build-1"]);
+});
+
+test("a save whose config step fails leaves the build ID, so the VM is no current template", async () => {
+  const name = vmName("build:1");
+  // incus fails `config set`; the VM keeps its build ID under its own name.
+  const path = join(dir, "incus-save-fails");
+  const vm = { name, config: { "user.hd.build-id": "build:1" } };
+  writeFileSync(
+    path,
+    `#!/bin/sh
+printf '%s\\n' "$*" >> '${log}'
+case "$*" in
+  *" config set "*) echo 'Error: config failed' >&2; exit 1 ;;
+  *"/1.0/instances/base?"*) echo '${JSON.stringify(base)}' ;;
+  *"/1.0/instances/${name}?"*) echo '${JSON.stringify(vm)}' ;;
+  *"/1.0/instances?recursion=1"*) echo '${JSON.stringify([base, vm])}' ;;
+  "query -- /1.0/instances/"*) echo 'Error: Instance not found' >&2; exit 1 ;;
+esac
+`,
+  );
+  chmodSync(path, 0o755);
+  const driver = new IncusDriver({ project: "p", incus: path, base: "base" });
+  writeFileSync(log, "");
+  const error = await driver
+    .saveTemplate("build:1", "tpl-c", {
+      projectId: "project-1",
+      baseUuid: "uuid-new",
+    })
+    .catch((e) => e);
+  expect(error.message).toContain("config failed");
+  const lines = readFileSync(log, "utf8").split("\n");
+  // The VM was not renamed and keeps its build ID.
+  expect(lines.some((l) => l.includes(" move "))).toBe(false);
+  expect(lines.some((l) => l.includes(" unset "))).toBe(false);
+  // A VM that still has a build ID is never a current template, and the
+  // next build deletes it.
+  expect(await driver.templateState(name)).toBe("stale");
+  expect(await driver.templateState("tpl-c")).toBe("missing");
+  writeFileSync(log, "");
+  await driver.removeBuilds();
+  expect(readFileSync(log, "utf8")).toContain(`delete -f -- ${name}`);
+});
+
+test("a save sets the template keys before the move and drops the build ID last", async () => {
+  const incus = templateStub("order", [base]);
+  const driver = new IncusDriver({ project: "p", incus, base: "base" });
+  writeFileSync(log, "");
+  await driver.saveTemplate("build:1", "tpl-c", {
+    projectId: "project-1",
+    baseUuid: "uuid-new",
+  });
+  const steps = readFileSync(log, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((l) => l.split(" ").slice(2, 4).join(" "));
+  expect(steps).toEqual(["stop --", "config set", "move --", "config unset"]);
 });

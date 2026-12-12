@@ -95,6 +95,8 @@ export class FakeDriver implements HuskDriver, TemplateDriver {
     string,
     { projectId: string; baseUuid: string }
   >();
+  /** The IDs of build VMs in `husks`. */
+  readonly builds = new Set<string>();
   /** The base VM's `volatile.uuid`. Change it to play a rebuilt base VM. */
   baseUuid = "base-uuid-1";
   readonly husks = new Map<
@@ -162,6 +164,7 @@ export class FakeDriver implements HuskDriver, TemplateDriver {
   async remove(huskId: string): Promise<void> {
     await this.action("remove", huskId);
     this.husks.delete(huskId);
+    this.builds.delete(huskId);
   }
 
   async exec(
@@ -193,11 +196,14 @@ export class FakeDriver implements HuskDriver, TemplateDriver {
     return made.baseUuid === this.baseUuid ? "current" : "stale";
   }
 
-  async removeBuilds(): Promise<void> {}
+  async removeBuilds(): Promise<void> {
+    for (const buildId of this.builds) await this.remove(buildId);
+  }
 
   async startBuild(buildId: string, size: HuskSize): Promise<string> {
     await this.action("startBuild", buildId);
     this.husks.set(buildId, { state: "running", template: "base", size });
+    this.builds.add(buildId);
     return this.baseUuid;
   }
 
@@ -208,6 +214,7 @@ export class FakeDriver implements HuskDriver, TemplateDriver {
   ): Promise<void> {
     await this.action("saveTemplate", buildId);
     this.husks.delete(buildId);
+    this.builds.delete(buildId);
     this.templates.set(template, made);
   }
 

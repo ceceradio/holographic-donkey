@@ -331,6 +331,8 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     checkInstanceName(template, "the template");
     const instance = await this.instance(template);
     if (!instance) return "missing";
+    // A save that stopped part way leaves the build ID on the VM.
+    if (instance.config[BUILD_ID_KEY]) return "stale";
     const made = instance.config[BASE_UUID_KEY];
     if (!made) return "current";
     // While the base VM is rebuilt it can be missing; then keep the template.
@@ -360,9 +362,10 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
   }
 
   /**
-   * Stops a build VM and turns it into a template: renames it to `template`,
-   * drops its build ID, and sets TEMPLATE_LIMITS, the project ID, and the
-   * base VM's UUID.
+   * Stops a build VM and turns it into a template: sets TEMPLATE_LIMITS, the
+   * project ID, and the base VM's UUID, renames it to `template`, and drops
+   * its build ID last. If a step fails, the VM keeps its build ID, so
+   * `templateState` calls it stale and `removeBuilds` deletes it.
    */
   async saveTemplate(
     buildId: string,
@@ -372,18 +375,18 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     checkInstanceName(template, "the template");
     const name = vmName(buildId);
     await this.run(["stop", "--", name]);
-    await this.run(["move", "--", name, template]);
-    await this.run(["config", "unset", "--", template, BUILD_ID_KEY]);
     await this.run([
       "config",
       "set",
       "--",
-      template,
+      name,
       `limits.cpu=${TEMPLATE_LIMITS.cpus}`,
       `limits.memory=${TEMPLATE_LIMITS.memoryMiB}MiB`,
       `${TEMPLATE_PROJECT_KEY}=${made.projectId}`,
       `${BASE_UUID_KEY}=${made.baseUuid}`,
     ]);
+    await this.run(["move", "--", name, template]);
+    await this.run(["config", "unset", "--", template, BUILD_ID_KEY]);
   }
 
   async projectTemplates(projectId: string): Promise<string[]> {
