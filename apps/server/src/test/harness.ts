@@ -9,7 +9,11 @@ import {
 import { generate } from "otplib";
 import { type App, createApp } from "../app.ts";
 import { hashPassword } from "../auth/passwords.ts";
-import type { Config } from "../config.ts";
+import {
+  type Config,
+  DEFAULT_LIFECYCLE,
+  type LifecycleSettings,
+} from "../config.ts";
 import { randomToken, SecretBox, sha256 } from "../crypto.ts";
 import { createTestDb, type Db } from "../db.ts";
 import type { GithubApp, ReachableRepo, UserTokens } from "../github.ts";
@@ -168,7 +172,11 @@ export interface Harness {
 }
 
 export async function startServer(
-  options: { jobTimeoutMs?: number; webDistDir?: string } = {},
+  options: {
+    jobTimeoutMs?: number;
+    webDistDir?: string;
+    lifecycle?: Partial<LifecycleSettings>;
+  } = {},
 ): Promise<Harness> {
   const clock = { t: Date.parse("2026-12-10T12:00:00Z") };
   const now = () => new Date(clock.t);
@@ -194,6 +202,7 @@ export async function startServer(
     huskListen: { hostname: "127.0.0.1", port: 0 },
     trustProxy: false,
     huskTemplate: "husk-template",
+    lifecycle: { ...DEFAULT_LIFECYCLE, ...options.lifecycle },
     webDistDir: options.webDistDir,
   };
   const github = new FakeGithub();
