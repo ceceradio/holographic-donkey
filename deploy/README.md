@@ -5,7 +5,7 @@ Runs Holographic Donkey on your own machine with Incus: the control plane, a hos
 ## What you need
 
 - A machine with Ubuntu 24.04 or Debian 12, root access, and a LAN address. Husks are VMs, so the CPU must support virtualization (KVM).
-- At least 16 GiB of free memory: 6 GiB for the control plane, 2 GiB for the host agent and the system, 4 GiB for one husk, and 4 GiB for a template build. Each 4 GiB more gives room for one more running husk. `install` stops before it changes anything if the machine is too small.
+- At least 16 GiB of free memory: 6 GiB for the control plane, 2 GiB for the host agent and the system, 4 GiB for one husk, and 4 GiB for a template build. Each 4 GiB more gives room for one more running husk. `install` stops before it changes anything if the machine is too small when it chooses the limits.
 - Free disk for the husk limit: 10 GiB for `husk-base`, 10 GiB for each project template, 20 GiB for each husk, running or stopped, and 10 GiB for a template build. With the defaults (2 projects, one running and one stopped husk), that is 80 GiB.
 - A GitHub account, to make a GitHub App.
 - A Claude credential for each person who uses it.

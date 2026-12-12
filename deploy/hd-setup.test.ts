@@ -176,3 +176,33 @@ test("a machine without room for one husk and one build stops", () => {
   expect(r.code).toBe(1);
   expect(r.out).toContain("needs 16 GiB");
 });
+
+test.each([
+  ["a CPU count with a leading 0", "husk_cpu=08", "--husk-cpu"],
+  ["a project count with a leading 0", "projects=010", "--projects"],
+  [
+    "a disk size that wraps around",
+    "husk_disk=18446744073709551676GiB",
+    "--husk-disk",
+  ],
+  ["a memory size without a unit", "husk_memory=16", "--husk-memory"],
+])("%s stops the run and changes nothing", (_, vars, flag) => {
+  const limits = `husk_cpu=15 husk_memory=20GiB husk_instances=10 husk_disk=160GiB ${vars}`;
+  const before = readFileSync(join(dir, "setup-state"), "utf8");
+  const r = plan(24, limits);
+  expect(r.code).toBe(1);
+  expect(r.out).toContain(`${flag} must be a whole number`);
+  expect(readFileSync(join(dir, "setup-state"), "utf8")).toBe(before);
+});
+
+test("a bad value in the install state stops the run and changes nothing", () => {
+  writeFileSync(
+    join(dir, "setup-state"),
+    "set HUSK_PROJECTS=2\nset HUSK_CPU=08\nset HUSK_MEMORY=20GiB\nset HUSK_INSTANCES=10\nset HUSK_DISK=160GiB\n",
+  );
+  const before = readFileSync(join(dir, "setup-state"), "utf8");
+  const r = plan(24);
+  expect(r.code).toBe(1);
+  expect(r.out).toContain("--husk-cpu must be a whole number");
+  expect(readFileSync(join(dir, "setup-state"), "utf8")).toBe(before);
+});

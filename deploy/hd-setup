@@ -702,13 +702,28 @@ mib_text() {
   if (($1 % 1024 == 0)); then printf '%sGiB' $(($1 / 1024)); else printf '%sMiB' "$1"; fi
 }
 
+# Each value comes from a flag or from the install state. Bash reads a number
+# with a leading 0 as octal and wraps very large numbers, so a strict pattern
+# checks each value before any arithmetic.
+count_ok() {
+  [[ $2 =~ ^[1-9][0-9]{0,5}$ ]] || die "--$1 must be a whole number from 1 to 999999, not '$2'. Nothing was changed."
+}
+# Sets size_mib to a size such as 12GiB or 512MiB, in MiB.
+size_ok() {
+  if [[ ! $2 =~ ^([1-9][0-9]{0,6})(GiB|MiB)$ ]]; then
+    die "--$1 must be a whole number from 1 to 9999999 with GiB or MiB, such as 12GiB, not '$2'. Nothing was changed."
+  fi
+  size_mib=$((10#${BASH_REMATCH[1]}))
+  if [[ ${BASH_REMATCH[2]} == GiB ]]; then size_mib=$((size_mib * 1024)); fi
+}
+
 # Chooses the limits of the project husks: from flags, from an earlier run, or
 # from the free memory of this machine. It changes nothing, so it runs before
 # preflight, and it stops if the machine is too small.
 plan_limits() {
   projects=${projects:-$(setting HUSK_PROJECTS)}
   ask projects "Projects to plan a template for" 2
-  [[ $projects =~ ^[0-9]+$ ]] && ((projects >= 1)) || die "--projects must be a number of 1 or more."
+  count_ok projects "$projects"
   husk_cpu=${husk_cpu:-$(setting HUSK_CPU)}
   husk_memory=${husk_memory:-$(setting HUSK_MEMORY)}
   husk_instances=${husk_instances:-$(setting HUSK_INSTANCES)}
@@ -718,7 +733,7 @@ plan_limits() {
     avail=$(awk '/MemAvailable/ { print int($2 / 1048576) }' "$meminfo")
     # hd-host (1 GiB) and the system; hd-control adds 6 GiB.
     reserve=2
-    [[ $role == control ]] && reserve=8
+    if [[ $role == control ]]; then reserve=8; fi
     real=$((avail - reserve))
     if [[ -z $husk_memory ]] && ((real < 8)); then
       die "this machine is too small. It has $avail GiB of free memory and needs $((reserve + 8)) GiB: $reserve GiB for the containers and the system, 4 GiB for one husk, and 4 GiB for a template build. Nothing was changed."
@@ -726,7 +741,7 @@ plan_limits() {
     # Real memory: the running husks and one template build. The stopped VMs
     # use no real memory, but they count in the limit.
     husks=$(((real - 4) / 4))
-    ((husks < 1)) && husks=1
+    if ((husks < 1)); then husks=1; fi
     husk_need "$projects" "$husks" "$husks"
     say "Limits for the project husks, for husk-base, $projects project template(s), $husks running husk(s) of 2 CPU and 4 GiB, $husks stopped husk(s), and one template build:"
     ask husk_cpu "CPUs for all husks" "$need_cpu"
@@ -734,11 +749,13 @@ plan_limits() {
     ask husk_instances "Instances in husks" "$need_instances"
     ask husk_disk "Disk for all husks" "${need_disk}GiB"
   fi
-  local memory=0 disk=0
-  [[ $husk_memory =~ ^([0-9]+)GiB$ ]] && memory=$((BASH_REMATCH[1] * 1024))
-  [[ $husk_memory =~ ^([0-9]+)MiB$ ]] && memory=${BASH_REMATCH[1]}
-  [[ $husk_disk =~ ^([0-9]+)GiB$ ]] && disk=${BASH_REMATCH[1]}
-  [[ $husk_cpu =~ ^[0-9]+$ && $husk_instances =~ ^[0-9]+$ ]] || die "--husk-cpu and --husk-instances must be numbers."
+  count_ok husk-cpu "$husk_cpu"
+  count_ok husk-instances "$husk_instances"
+  local memory disk size_mib
+  size_ok husk-memory "$husk_memory"
+  memory=$size_mib
+  size_ok husk-disk "$husk_disk"
+  disk=$((size_mib / 1024))
   # The smallest limits: husk-base, the project templates, one running husk,
   # and one template build.
   husk_need "$projects" 1 0
