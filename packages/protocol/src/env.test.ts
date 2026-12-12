@@ -105,7 +105,7 @@ test("reserved names cover the proxy settings and the husk's own variables", () 
   }
 });
 
-test("reserved names cover the bash names whose assignment runs code or ends the shell (#109, #144)", () => {
+test("reserved names cover the bash names whose assignment runs code or ends the shell (#109, #144, #145)", () => {
   for (const name of [
     "RANDOM",
     "SRANDOM",
@@ -121,6 +121,13 @@ test("reserved names cover the bash names whose assignment runs code or ends the
     "PROMPT_COMMAND",
     "PS1",
     "BASH_ENV",
+    "PS0",
+    "PS2",
+    "PS4",
+    "ENV",
+    "MAILPATH",
+    "BASH_COMPAT",
+    "BASH_XTRACEFD",
   ]) {
     expect(isReservedEnvName(name)).toBe(true);
     // Bash names match with case, as the rule does: these are ordinary names.
@@ -140,49 +147,76 @@ test("bash runs no code from a value and does not stop for any bash variable nam
       .stdout.toString()
       .split("\n")
       // compgen -v in a new shell does not list these names, because they are not set.
-      .concat(["PROMPT_COMMAND", "PS1", "BASH_ENV"])
+      .concat([
+        "PROMPT_COMMAND",
+        "PS1",
+        "BASH_ENV",
+        "PS0",
+        "PS2",
+        "PS4",
+        "ENV",
+        "MAILPATH",
+        "BASH_COMPAT",
+        "BASH_XTRACEFD",
+      ])
       .filter((name) => name !== "" && !isReservedEnvName(name));
     expect(names).toContain("SECONDS");
     const marker = join(dir, "ran");
     const file = join(dir, "env");
-    // Source the file, then start an interactive bash, which uses
-    // PROMPT_COMMAND and PS1, and a non-interactive bash, which uses BASH_ENV.
-    const script =
-      'set -a; . "$1"; set +a; bash --norc -i </dev/null >/dev/null 2>&1; bash --norc -c true';
+    // The second value is for MAILPATH: bash runs the message after "?" when
+    // the file "mail" in the current directory changes.
+    const values = [`a[$(touch ${marker})]`, `mail?$(touch ${marker})`];
+    // Source the file, then start these shells:
+    // - An interactive bash that reads a command (PS0, PS1, PROMPT_COMMAND),
+    //   a command on more than one line (PS2), and changes the mail file
+    //   (MAILPATH). Bash remembers the start time as the mail file's time, so
+    //   the new time is in the future.
+    // - An interactive bash in POSIX mode and an interactive sh (ENV).
+    // - A non-interactive bash with set -x (BASH_ENV, PS4).
+    const input =
+      "true\nif true\nthen true\nfi\necho x > mail; touch -m -d tomorrow mail\n";
+    const script = [
+      'set -a; . "$1"; set +a; rm -f mail',
+      `printf '${input}' | MAILCHECK=0 bash --norc -i >/dev/null 2>&1`,
+      "bash --norc --posix -i </dev/null >/dev/null 2>&1",
+      "sh -i </dev/null >/dev/null 2>&1",
+      "bash --norc -xc true 2>/dev/null",
+    ].join("\n");
     for (const mode of ["normal", "posix"]) {
       for (const name of names) {
-        writeFileSync(
-          file,
-          formatEnvFile([{ name, value: `a[$(touch ${marker})]` }]),
-        );
-        const run = Bun.spawnSync(
-          [
-            "bash",
-            "--norc",
-            ...(mode === "posix" ? ["--posix"] : []),
-            "-c",
-            script,
-            "bash",
-            file,
-          ],
-          { env },
-        );
-        // A read-only name prints "readonly variable". In POSIX mode, the shell also exits with 127.
-        expect({ mode, name, stderr: run.stderr.toString() }).toEqual({
-          mode,
-          name,
-          stderr: "",
-        });
-        expect({ mode, name, exitCode: run.exitCode }).toEqual({
-          mode,
-          name,
-          exitCode: 0,
-        });
-        expect({ mode, name, ran: existsSync(marker) }).toEqual({
-          mode,
-          name,
-          ran: false,
-        });
+        for (const value of values) {
+          writeFileSync(file, formatEnvFile([{ name, value }]));
+          const run = Bun.spawnSync(
+            [
+              "bash",
+              "--norc",
+              ...(mode === "posix" ? ["--posix"] : []),
+              "-c",
+              script,
+              "bash",
+              file,
+            ],
+            { env, cwd: dir },
+          );
+          // A read-only name prints "readonly variable". In POSIX mode, the
+          // shell also exits with 127. A bad BASH_COMPAT prints an error.
+          const result = {
+            mode,
+            name,
+            value,
+            stderr: run.stderr.toString(),
+            exitCode: run.exitCode,
+            ran: existsSync(marker),
+          };
+          expect(result).toEqual({
+            mode,
+            name,
+            value,
+            stderr: "",
+            exitCode: 0,
+            ran: false,
+          });
+        }
       }
     }
   } finally {

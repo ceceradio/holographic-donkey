@@ -30,7 +30,11 @@ export const EnvNameSchema = z
  * `POSIXLY_CORRECT` ends the shell. `UID`, `EUID`, `PPID`, and
  * `BASH_VERSINFO` are read-only, and in POSIX mode an assignment to one ends
  * the shell (#144). Bash runs the value of `PROMPT_COMMAND` and `PS1` in an
- * interactive shell, and of `BASH_ENV` in a new bash process (#144).
+ * interactive shell, and of `BASH_ENV` in a new bash process (#144). It also
+ * runs the value of `PS0` and `PS2` in an interactive shell, of `PS4` with
+ * `set -x`, of `ENV` in `bash --posix -i` and `sh -i`, and the message after
+ * `?` in `MAILPATH` when the mail file changes. A bad `BASH_COMPAT` or
+ * `BASH_XTRACEFD` prints an error in each new bash (#145).
  */
 export const RESERVED_ENV_NAMES = [
   "HOME",
@@ -52,6 +56,13 @@ export const RESERVED_ENV_NAMES = [
   "PROMPT_COMMAND",
   "PS1",
   "BASH_ENV",
+  "PS0",
+  "PS2",
+  "PS4",
+  "ENV",
+  "MAILPATH",
+  "BASH_COMPAT",
+  "BASH_XTRACEFD",
 ] as const;
 
 /** Prefixes a secret's name may not start with. `ANTHROPIC_` keeps model calls on the model proxy. */
