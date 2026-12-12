@@ -10,6 +10,7 @@ import type {
   HuskProcess,
   HuskUser,
 } from "./driver.ts";
+import type { TemplateDriver, TemplateState } from "./template.ts";
 
 /**
  * A process in a fake husk. The test plays the process: `emit` writes to its
@@ -80,12 +81,22 @@ export interface FakeDriverOptions {
   ) => ExecOutput | Promise<ExecOutput>;
   /** Starts a long-lived process. Default: a FakeProcess the test drives. */
   open?: (huskId: string, command: string[]) => HuskProcess;
-  /** Runs before each spawn, pause, wake, stop, or remove; throw to fail it, or wait to slow it. */
+  /**
+   * Runs before each spawn, pause, wake, stop, remove, startBuild,
+   * saveTemplate, or deleteTemplate; throw to fail it, or wait to slow it.
+   */
   before?: (action: string, huskId: string) => void | Promise<void>;
 }
 
-/** A host whose husks exist only in memory. */
-export class FakeDriver implements HuskDriver {
+/** A host whose husks and templates exist only in memory. */
+export class FakeDriver implements HuskDriver, TemplateDriver {
+  /** Saved templates, with the project and base VM they were made from. */
+  readonly templates = new Map<
+    string,
+    { projectId: string; baseUuid: string }
+  >();
+  /** The base VM's `volatile.uuid`. Change it to play a rebuilt base VM. */
+  baseUuid = "base-uuid-1";
   readonly husks = new Map<
     string,
     { state: HuskState; template: string; size: HuskSize }
@@ -174,6 +185,41 @@ export class FakeDriver implements HuskDriver {
     this.processes.push(process);
     this.processUsers.push(user);
     return process;
+  }
+
+  async templateState(template: string): Promise<TemplateState> {
+    const made = this.templates.get(template);
+    if (!made) return "missing";
+    return made.baseUuid === this.baseUuid ? "current" : "stale";
+  }
+
+  async removeBuilds(): Promise<void> {}
+
+  async startBuild(buildId: string, size: HuskSize): Promise<string> {
+    await this.action("startBuild", buildId);
+    this.husks.set(buildId, { state: "running", template: "base", size });
+    return this.baseUuid;
+  }
+
+  async saveTemplate(
+    buildId: string,
+    template: string,
+    made: { projectId: string; baseUuid: string },
+  ): Promise<void> {
+    await this.action("saveTemplate", buildId);
+    this.husks.delete(buildId);
+    this.templates.set(template, made);
+  }
+
+  async projectTemplates(projectId: string): Promise<string[]> {
+    return [...this.templates]
+      .filter(([, made]) => made.projectId === projectId)
+      .map(([name]) => name);
+  }
+
+  async deleteTemplate(template: string): Promise<void> {
+    await this.action("deleteTemplate", template);
+    this.templates.delete(template);
   }
 
   private async action(action: string, huskId: string): Promise<void> {

@@ -30,7 +30,6 @@ import {
   type Transport,
 } from "@holographic-donkey/protocol";
 import {
-  BUILD_TEMPLATE_NOT_SUPPORTED_REASON,
   HostAgent,
   NOT_SUPPORTED_REASON,
   STOP_NOT_SUPPORTED_REASON,
@@ -40,6 +39,7 @@ import { JobFailure, spawnProcess } from "./driver.ts";
 import { FakeDriver, FakeProcess } from "./fake-driver.ts";
 import { cloneRepo, HUSK_FILES, REPO_DIR } from "./husk-files.ts";
 import { JobStore } from "./job-store.ts";
+import { CHECKED_FILES, templateName } from "./template.ts";
 
 const HUSK_DIR = join(import.meta.dir, "../../../husk");
 
@@ -282,30 +282,205 @@ test("a stop job fails with a reason and leaves the husk running", async () => {
   expect(wire.invalid).toEqual([]);
 });
 
-test("a build-template job fails with a reason, once per job ID, and later jobs still run", async () => {
-  const { cp, driver, wire } = await setup();
-  const build: Job = {
-    kind: "build-template",
-    project,
-    baseCommit: "0123456789abcdef0123456789abcdef01234567",
-    secretsVersion: 0,
+const build = (
+  baseCommit: string,
+): Extract<Job, { kind: "build-template" }> => ({
+  kind: "build-template",
+  project,
+  baseCommit,
+  secretsVersion: 0,
+});
+const COMMIT_A = "0123456789abcdef0123456789abcdef01234567";
+const COMMIT_B = "fedcba9876543210fedcba9876543210fedcba98";
+const sha256 = (text: string) =>
+  new Bun.CryptoHasher("sha256").update(text).digest("hex");
+
+/**
+ * A fake host whose `sha256sum` sees the husk files as the host agent has
+ * them. `changed` names a file that `.agents/setup` changes.
+ */
+function buildDriver(
+  options: { changed?: string; before?: FakeDriverBefore } = {},
+) {
+  const setupRan = new Set<string>();
+  return new FakeDriver({
+    before: options.before,
+    exec: (huskId, command) => {
+      if (command[0] === "bash" && command[2]?.includes(".agents/setup")) {
+        setupRan.add(huskId);
+      }
+      if (command[0] !== "sha256sum") {
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      const stdout = CHECKED_FILES.map(([path, text]) => {
+        const changed = setupRan.has(huskId) && path === options.changed;
+        return `${sha256(changed ? `${text}# changed\n` : text)}  ${path}\n`;
+      }).join("");
+      return { exitCode: 0, stdout, stderr: "" };
+    },
+  });
+}
+type FakeDriverBefore = (
+  action: string,
+  huskId: string,
+) => void | Promise<void>;
+
+test("a build-template job builds a template with a read token for the build job's ID", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "host-agent-build-"));
+  tempDirs.push(dir);
+  const storePath = join(dir, "jobs.json");
+  const log: string[] = [];
+  const driver = buildDriver();
+  const asked: TokenRequest[] = [];
+  const cp = new FakeControlPlane({
+    tokens: (request) => {
+      asked.push(request);
+      return projectTokens(request);
+    },
+  });
+  const { wire } = await setup({
+    driver,
+    cp,
+    store: new JobStore(storePath),
+    log: (message) => log.push(message),
+  });
+  // Job IDs can contain `:`.
+  const jobId = "build:project-1:1";
+  const template = templateName(build(COMMIT_A));
+  expect(template).toMatch(/^tpl-[0-9a-f]{8}-0123456789ab-s0$/);
+  const built: JobResult = {
+    ok: true,
+    output: { kind: "build-template", template },
   };
-  const refused: JobResult = {
-    ok: false,
-    error: { code: "internal", message: BUILD_TEMPLATE_NOT_SUPPORTED_REASON },
-  };
-  expect(await cp.sendJob("chocolate", build, "job-build")).toEqual(refused);
-  // A retried job ID gets the stored result.
-  expect(await cp.sendJob("chocolate", build, "job-build")).toEqual(refused);
-  // The refusal touched no VM.
-  expect(driver.execs).toEqual([]);
+  expect(await cp.sendJob("chocolate", build(COMMIT_A), jobId)).toEqual(built);
+  // A retried job ID gets the stored result and builds nothing.
+  expect(await cp.sendJob("chocolate", build(COMMIT_A), jobId)).toEqual(built);
+  expect(driver.calls.get(`startBuild:build-${jobId}`)).toBe(1);
+
+  expect(asked).toEqual([
+    {
+      type: "token.request",
+      requestId: expect.any(String),
+      huskId: jobId,
+      request: { kind: "github", repo: project.repo, permission: "read" },
+    },
+  ]);
+  expect(driver.templates.get(template)).toEqual({
+    projectId: project.id,
+    baseUuid: driver.baseUuid,
+  });
+  // The build VM is gone, and no husk was reported.
+  expect(driver.husks.size).toBe(0);
   expect(cp.stateReports).toEqual([]);
 
-  expect(await cp.sendJob("chocolate", spawn)).toEqual({
-    ok: true,
-    output: { kind: "spawn", huskId: "husk-1", restored: false },
-  });
+  // Setup ran as root in the repo at the commit, and its file check ran.
+  const commands = driver.execs.map((e) => e.command);
+  expect(commands).toContainEqual([
+    "git",
+    "checkout",
+    "--quiet",
+    "--force",
+    "-B",
+    project.baseBranch,
+    COMMIT_A,
+  ]);
+  const setupExec = driver.execs.find((e) =>
+    e.command[2]?.includes(".agents/setup"),
+  );
+  expect(setupExec?.options).toMatchObject({ user: "root", cwd: REPO_DIR });
+
+  // The token went to the clone on stdin only: not in any command, the
+  // job store file, or the log.
+  const token = `ghs_for_${jobId}`;
+  const clone = driver.execs.find((e) => e.command[2]?.includes("git clone"));
+  expect(atob(clone?.options.stdin?.trim() ?? "")).toBe(
+    `x-access-token:${token}`,
+  );
+  expect(JSON.stringify(commands).includes(token)).toBe(false);
+  expect(readFileSync(storePath, "utf8").includes(token)).toBe(false);
+  expect(log.join("\n").includes(token)).toBe(false);
   expect(wire.invalid).toEqual([]);
+});
+
+test("a second build saves the new template, then deletes the older one", async () => {
+  const order: string[] = [];
+  const driver = buildDriver({
+    before: (action, id) => {
+      order.push(`${action}:${id}`);
+    },
+  });
+  const { cp } = await setup({ driver });
+  const first = templateName(build(COMMIT_A));
+  const second = templateName(build(COMMIT_B));
+  expect(first).not.toBe(second);
+  // A rebuild at the same commit after a secret change gets a new name.
+  expect(templateName({ ...build(COMMIT_A), secretsVersion: 1 })).not.toBe(
+    first,
+  );
+  expect((await cp.sendJob("chocolate", build(COMMIT_A), "b1")).ok).toBe(true);
+  // Another project's template stays.
+  driver.templates.set("tpl-other", {
+    projectId: "project-2",
+    baseUuid: driver.baseUuid,
+  });
+  order.length = 0;
+  expect(await cp.sendJob("chocolate", build(COMMIT_B), "b2")).toEqual({
+    ok: true,
+    output: { kind: "build-template", template: second },
+  });
+  expect(order).toEqual([
+    "startBuild:build-b2",
+    "saveTemplate:build-b2",
+    `deleteTemplate:${first}`,
+  ]);
+  expect([...driver.templates.keys()].sort()).toEqual(
+    [second, "tpl-other"].sort(),
+  );
+});
+
+test("a setup that changes the runner unit fails the build, names the file, and saves no template", async () => {
+  const unit = "/etc/systemd/system/agent-runner.service";
+  const driver = buildDriver({ changed: unit });
+  const { cp } = await setup({ driver });
+  const result = await cp.sendJob("chocolate", build(COMMIT_A), "b1");
+  expect(result).toEqual({
+    ok: false,
+    error: {
+      code: "internal",
+      message: `.agents/setup changed ${unit}: it differs from the host agent's husk files`,
+    },
+  });
+  expect(driver.templates.size).toBe(0);
+  expect(driver.calls.get("remove:build-b1")).toBe(1);
+  expect(driver.husks.size).toBe(0);
+});
+
+test("two build-template jobs on one host run one after the other", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((r) => {
+    release = r;
+  });
+  const started: string[] = [];
+  const driver = buildDriver({
+    before: async (action, id) => {
+      if (action !== "startBuild") return;
+      started.push(id);
+      if (id === "build-b1") await held;
+    },
+  });
+  const { cp } = await setup({ driver });
+  const first = cp.sendJob("chocolate", build(COMMIT_A), "b1");
+  const second = cp.sendJob(
+    "chocolate",
+    { ...build(COMMIT_B), project: { ...project, id: "project-2" } },
+    "b2",
+  );
+  await settle();
+  expect(started).toEqual(["build-b1"]);
+  release();
+  expect((await first).ok).toBe(true);
+  expect((await second).ok).toBe(true);
+  expect(started).toEqual(["build-b1", "build-b2"]);
 });
 
 test("a failed spawn reports the husk as failed with a reason", async () => {
