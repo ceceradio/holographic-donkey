@@ -74,7 +74,7 @@ type Template = {
   state: "building" | "ready" | "failed"; // the project's newest build, on any host
   commit: string | null; // the base branch commit it builds from
   builtAt: string | null; // when the build ended
-  reason: string | null; // why it failed, such as the setup script's error
+  reason: string | null; // why it failed, such as the setup script's error; "secrets-changed" while it builds because a project secret changed
 };
 type Usage = { inputTokens: number; outputTokens: number; cacheCreationInputTokens: number; cacheReadInputTokens: number };
 type Turn = {
@@ -200,6 +200,8 @@ A project belongs to the user who made it. Only the owner can see or change it.
 
 **Setup templates.** Each host keeps a template of each project: a stopped VM after the repo's `.agents/setup` ran. A new husk copies the newest ready template on its host, also while a newer build runs. The server builds a template when the project is made, when a husk needs one on a host that has none, when the base branch moves, and on `rebuild`. It reads the base branch every 5 minutes for projects with a thread used in the last 7 days. While a project has no ready template on the husk's host, its turn stays `queued` with `waiting: "template"`. If the newest build failed and no template is ready, the husk starts without setup, and `template.reason` says why the build failed.
 
+**Secrets in setup.** `.agents/setup` gets the project's secrets as environment variables, never personal secrets. Each add, replace, or delete of a project secret makes the project's templates out of date, and the server builds them again on each connected host that has one. A new husk never copies an out-of-date template: its turn stays `queued` with `waiting: "template"` until the new build is ready. While that build runs, `template.reason` is `secrets-changed`. If the build fails, the husk starts without setup. A personal secret change rebuilds nothing.
+
 ## Secrets
 
 Secrets go to `~/.env` in husks (#80). **Personal** secrets go to the husks of threads that the user created. **Project** secrets go to each husk of the project; only the project's owner can see their names and change them. If a personal and a project secret have the same name, the husk gets the personal value.
@@ -212,8 +214,8 @@ The server stores each value encrypted and never sends it back. The routes give 
 | `PUT /api/me/secrets/:name` | `{ value }` | `{ secret: { name, updatedAt } }` | **(reauth)** Adds or replaces. |
 | `DELETE /api/me/secrets/:name` | | 204 | **(reauth)** 404 `not-found` if there is no such secret. |
 | `GET /api/projects/:id/secrets` | | `{ secrets: { name, updatedAt }[] }` | Project owner only; 404 `not-found` for other users. |
-| `PUT /api/projects/:id/secrets/:name` | `{ value }` | `{ secret: { name, updatedAt } }` | **(reauth)** Project owner only. |
-| `DELETE /api/projects/:id/secrets/:name` | | 204 | **(reauth)** Project owner only. 404 `not-found` if there is no such secret. |
+| `PUT /api/projects/:id/secrets/:name` | `{ value }` | `{ secret: { name, updatedAt } }` | **(reauth)** Project owner only. Rebuilds the project's setup templates. |
+| `DELETE /api/projects/:id/secrets/:name` | | 204 | **(reauth)** Project owner only. 404 `not-found` if there is no such secret. Rebuilds the project's setup templates. |
 
 Rules for `PUT`:
 

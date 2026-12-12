@@ -88,9 +88,11 @@ export class Templates {
 
   /**
    * The template for a new husk of the project on `hostId`: the newest ready
-   * one, also while a newer build runs. If none is ready and the newest
-   * build failed, `HUSK_TEMPLATE` without setup. Otherwise "wait": a build
-   * runs, or this starts one.
+   * one that is not out of date, also while a newer build runs. A template
+   * is out of date when its secrets version is lower than its project's
+   * (#97): a spawn never copies it. If no current template is ready and the
+   * newest build failed, `HUSK_TEMPLATE` without setup. Otherwise "wait": a
+   * build runs, or this starts one.
    */
   async choose(
     projectId: string,
@@ -99,9 +101,10 @@ export class Templates {
     await this.expireBuilds();
     const ready = await one(
       this.deps.db,
-      `SELECT id, name FROM templates
-       WHERE project_id = $1 AND host_id = $2 AND state = 'ready'
-       ORDER BY created_at DESC LIMIT 1`,
+      `SELECT tp.id, tp.name FROM templates tp JOIN projects p ON p.id = tp.project_id
+       WHERE tp.project_id = $1 AND tp.host_id = $2 AND tp.state = 'ready'
+         AND tp.secrets_version >= p.secrets_version
+       ORDER BY tp.created_at DESC LIMIT 1`,
       [projectId, hostId],
     );
     if (ready) {
@@ -117,7 +120,8 @@ export class Templates {
     if (newest?.state === "failed") {
       return { template: this.deps.huskTemplate, templateId: null };
     }
-    if (!newest) this.start(projectId, hostId);
+    // No build, or only an out-of-date template: build one.
+    if (newest?.state !== "building") this.start(projectId, hostId);
     return "wait";
   }
 
@@ -155,9 +159,26 @@ export class Templates {
   }
 
   /**
+   * A project secret changed, so the project's templates are out of date:
+   * build again at the base branch's head on each connected host that has
+   * a template of the project. A build that runs on a host builds once more
+   * when it ends (see `finished`).
+   */
+  async secretsChanged(projectId: string): Promise<void> {
+    try {
+      await this.buildOnHostsWithTemplate(projectId);
+    } catch (error) {
+      this.deps.log.error("template rebuild after a secret change failed", {
+        projectId,
+        error,
+      });
+    }
+  }
+
+  /**
    * Sends `build-template` to each connected host that has a template of the
    * project, at `commit` or at the base branch's head. Polling calls it on a
-   * new commit; #97 calls it after a project secret changes.
+   * new commit, and `secretsChanged` after a project secret changes.
    */
   async buildOnHostsWithTemplate(
     projectId: string,
@@ -391,10 +412,17 @@ export class Templates {
       await this.kickProject(projectId);
       return;
     }
+    // The build replaces a template that a secret change made out of date.
+    const outdated = await one(
+      this.deps.db,
+      `SELECT 1 FROM templates
+       WHERE project_id = $1 AND host_id = $2 AND state = 'ready' AND secrets_version < $3`,
+      [projectId, hostId, project.secrets_version],
+    );
     const row = await one(
       this.deps.db,
-      `INSERT INTO templates (id, project_id, host_id, base_commit, build_job_id, state, expires_at)
-       VALUES ($1, $2, $3, $4, $5, 'building', $6)
+      `INSERT INTO templates (id, project_id, host_id, base_commit, build_job_id, state, expires_at, secrets_version, reason)
+       VALUES ($1, $2, $3, $4, $5, 'building', $6, $7, $8)
        ON CONFLICT (project_id, host_id) WHERE state = 'building' DO NOTHING
        RETURNING *`,
       [
@@ -404,6 +432,8 @@ export class Templates {
         commit,
         `build:${id}`,
         new Date(this.deps.now().getTime() + this.deps.buildTimeoutMs),
+        project.secrets_version,
+        outdated ? "secrets-changed" : null,
       ],
     );
     if (!row) return;
@@ -424,8 +454,9 @@ export class Templates {
       kind: "build-template",
       project: toJobProject({ ...row, id: row.project_id }),
       baseCommit: row.base_commit as string,
-      // #97 sends the project's secrets version.
-      secretsVersion: 0,
+      // The project's version when the build started. A resent job keeps
+      // the version of the job in Redis.
+      secretsVersion: Number(row.secrets_version),
     };
     void this.deps.hub.jobs
       .run(row.host_id as string, jobId, job)
@@ -442,7 +473,7 @@ export class Templates {
       this.deps.db,
       `UPDATE templates SET state = $2, name = $3, reason = $4, built_at = $5
        WHERE id = $1 AND state = 'building'
-       RETURNING project_id, host_id, base_commit`,
+       RETURNING project_id, host_id, base_commit, secrets_version`,
       [
         templateId,
         ready ? "ready" : "failed",
@@ -471,18 +502,28 @@ export class Templates {
     } else {
       this.deps.log.warn("template build failed", { projectId, hostId });
     }
-    // The branch moved during the build: build its newest commit.
+    // The branch moved during the build: build its newest commit. A project
+    // secret changed after the build read the secrets: build again, at the
+    // newest commit the poll saw, or at the same commit.
     const project = await one(
       this.deps.db,
-      "SELECT head_commit FROM projects WHERE id = $1 AND head_branch = base_branch",
+      `SELECT secrets_version,
+         CASE WHEN head_branch = base_branch THEN head_commit END AS head_commit
+       FROM projects WHERE id = $1`,
       [projectId],
     );
-    if (
-      project?.head_commit &&
-      project.head_commit !== done.base_commit &&
-      this.deps.hub.isConnected(hostId)
-    ) {
-      await this.build(projectId, hostId, project.head_commit as string);
+    const moved =
+      project?.head_commit && project.head_commit !== done.base_commit
+        ? (project.head_commit as string)
+        : undefined;
+    const outdated =
+      project && Number(done.secrets_version) < Number(project.secrets_version);
+    if ((moved || outdated) && this.deps.hub.isConnected(hostId)) {
+      await this.build(
+        projectId,
+        hostId,
+        moved ?? (done.base_commit as string),
+      );
     }
     await this.kickProject(projectId);
   }

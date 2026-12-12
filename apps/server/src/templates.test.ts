@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import type { Job } from "@holographic-donkey/protocol";
+import type { EnvAnswer, Job } from "@holographic-donkey/protocol";
 import {
   type ActiveUser,
   activeUser,
@@ -468,5 +468,300 @@ describe("build tokens", () => {
       "no-active-turn",
     );
     expect(h.github.minted).toHaveLength(minted);
+  });
+});
+
+describe("secrets for setup", () => {
+  // Test values only.
+  const PROJECT_VALUE = "probe97-project-value-not-real";
+  const PERSONAL_VALUE = "probe97-personal-value-not-real";
+
+  const putProject = (
+    user: ActiveUser,
+    projectId: string,
+    name: string,
+    value: string,
+  ) =>
+    user.client.req("PUT", `/api/projects/${projectId}/secrets/${name}`, {
+      value,
+    });
+
+  const version = async (projectId: string) =>
+    Number(
+      (
+        await h.db.query<{ secrets_version: number }>(
+          "SELECT secrets_version FROM projects WHERE id = $1",
+          [projectId],
+        )
+      )[0]?.secrets_version,
+    );
+
+  const notFound: EnvAnswer = {
+    ok: false,
+    error: { code: "husk-not-found", message: "This host has no such husk." },
+  };
+
+  test("a running build gets the project's secrets and no personal secret, only from its host and before it ends or expires", async () => {
+    const alice = await owner();
+    const host = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+    });
+    const other = await connectHost(h, "host-2", {
+      host: { autoComplete: false },
+    });
+    const projectId = await project(alice);
+    expect(
+      (await putProject(alice, projectId, "SHARED", PROJECT_VALUE)).status,
+    ).toBe(200);
+    expect(
+      (await putProject(alice, projectId, "PROJECT_ONLY", "p2")).status,
+    ).toBe(200);
+    // The creator's personal secrets never go to setup, also with the same name.
+    await alice.client.req("PUT", "/api/me/secrets/SHARED", {
+      value: PERSONAL_VALUE,
+    });
+    await alice.client.req("PUT", "/api/me/secrets/PERSONAL_ONLY", {
+      value: PERSONAL_VALUE,
+    });
+    await until(
+      () => builds(host.agent).length === 1 && builds(other.agent).length === 1,
+    );
+    const buildId = builds(host.agent)[0] as string;
+    expect(buildId).toContain(":");
+
+    expect(await host.agent.requestEnv(buildId)).toEqual({
+      ok: true,
+      entries: [
+        { name: "PROJECT_ONLY", value: "p2" },
+        { name: "SHARED", value: PROJECT_VALUE },
+      ],
+    });
+    const saved = await h.db.query<{ secrets_version: number }>(
+      "SELECT secrets_version FROM templates WHERE build_job_id = $1",
+      [buildId],
+    );
+    expect(Number(saved[0]?.secrets_version)).toBe(2);
+
+    // Another host, or an unknown build ID.
+    expect(await other.agent.requestEnv(buildId)).toEqual(notFound);
+    expect(await host.agent.requestEnv("build:unknown")).toEqual(notFound);
+
+    // Past expires_at, before the sweep fails the build.
+    h.advance(60 * 60 * 1000 + 1);
+    expect(await host.agent.requestEnv(buildId)).toEqual(notFound);
+    h.advance(-(60 * 60 * 1000 + 1));
+    expect((await host.agent.requestEnv(buildId)).ok).toBe(true);
+
+    // A finished build.
+    host.agent.completeJobs();
+    await until(async () => {
+      const rows = await h.db.query(
+        "SELECT 1 FROM templates WHERE build_job_id = $1 AND state = 'ready'",
+        [buildId],
+      );
+      return rows.length === 1;
+    });
+    expect(await host.agent.requestEnv(buildId)).toEqual(notFound);
+
+    // host-2's build started before the secrets changed and never read
+    // them, so its template is out of date and it builds once more.
+    other.agent.completeJobs();
+    await until(() => builds(other.agent).length === 2);
+    expect(await job(builds(other.agent)[1] as string)).toMatchObject({
+      secretsVersion: 2,
+    });
+
+    // No value in Redis (the build job and its result), the logs, or the audit log.
+    const redis = h.kvWrites.join("\n");
+    const logs = h.lines.join("\n");
+    const audit = JSON.stringify(await h.db.query("SELECT * FROM audit_log"));
+    expect(redis).toContain(buildId);
+    expect(logs).toContain("env request refused");
+    for (const value of [PROJECT_VALUE, PERSONAL_VALUE]) {
+      expect(redis).not.toContain(value);
+      expect(logs).not.toContain(value);
+      expect(audit).not.toContain(value);
+    }
+  });
+
+  test("adding, replacing, and deleting a project secret each increment the version; a personal secret does not", async () => {
+    const alice = await owner();
+    const projectId = await project(alice);
+    expect(await version(projectId)).toBe(0);
+    await putProject(alice, projectId, "TOKEN", "one");
+    expect(await version(projectId)).toBe(1);
+    await putProject(alice, projectId, "TOKEN", "two");
+    expect(await version(projectId)).toBe(2);
+    const removed = await alice.client.req(
+      "DELETE",
+      `/api/projects/${projectId}/secrets/TOKEN`,
+    );
+    expect(removed.status).toBe(204);
+    expect(await version(projectId)).toBe(3);
+    // A refused change does not count.
+    await putProject(alice, projectId, "HOME", "x");
+    await alice.client.req("DELETE", `/api/projects/${projectId}/secrets/NONE`);
+    await alice.client.req("PUT", "/api/me/secrets/TOKEN", { value: "x" });
+    await alice.client.req("DELETE", "/api/me/secrets/TOKEN");
+    expect(await version(projectId)).toBe(3);
+  });
+
+  test("a secret change sends one build with the new version to each connected host with a template", async () => {
+    const alice = await owner();
+    const projectId = await project(alice);
+    const one = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+    });
+    const two = await connectHost(h, "host-2", {
+      host: { autoComplete: false },
+    });
+    const none = await connectHost(h, "host-3", {
+      host: { autoComplete: false },
+    });
+    await readyTemplate(h, projectId, "host-1", "tpl-1");
+    await readyTemplate(h, projectId, "host-2", "tpl-2");
+
+    await putProject(alice, projectId, "TOKEN", PROJECT_VALUE);
+    expect(builds(one.agent)).toHaveLength(1);
+    expect(builds(two.agent)).toHaveLength(1);
+    expect(builds(none.agent)).toHaveLength(0);
+    for (const agent of [one.agent, two.agent]) {
+      expect(await job(builds(agent)[0] as string)).toMatchObject({
+        kind: "build-template",
+        baseCommit: DEFAULT_HEAD,
+        secretsVersion: 1,
+      });
+    }
+    expect(await getTemplate(alice, projectId)).toMatchObject({
+      state: "building",
+      reason: "secrets-changed",
+    });
+    // A second change while the builds run starts no second build now.
+    await putProject(alice, projectId, "TOKEN", "probe97-second-not-real");
+    expect(builds(one.agent)).toHaveLength(1);
+    expect(builds(two.agent)).toHaveLength(1);
+  });
+
+  test("a spawn while the only ready template is out of date waits with template, then spawns from the new template", async () => {
+    const alice = await owner();
+    const projectId = await project(alice);
+    const host = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+    });
+    await readyTemplate(h, projectId, "host-1", "tpl-old");
+    // The change happens while no host is connected for the rebuild.
+    await h.db.query(
+      "UPDATE projects SET secrets_version = secrets_version + 1 WHERE id = $1",
+      [projectId],
+    );
+
+    const threadId = await thread(alice, projectId);
+    await send(alice, threadId);
+    await until(async () => {
+      const [turn] = await turns(alice, threadId);
+      return turn?.status === "queued" && turn.waiting === "template";
+    });
+    expect(spawns(host.agent)).toHaveLength(0);
+    // The spawn started the rebuild.
+    await until(() => builds(host.agent).length === 1);
+    expect(await job(builds(host.agent)[0] as string)).toMatchObject({
+      secretsVersion: 1,
+    });
+
+    await until(async () => {
+      host.agent.completeJobs();
+      return spawns(host.agent).length === 1;
+    });
+    expect(
+      (await job(spawns(host.agent)[0] as string)) as unknown,
+    ).toMatchObject({
+      template: `template-${projectId}-${DEFAULT_HEAD.slice(0, 12)}-s1`,
+    });
+  });
+
+  test("a failed rebuild after a secret change spawns from HUSK_TEMPLATE, never from the out-of-date template", async () => {
+    const alice = await owner();
+    const projectId = await project(alice);
+    const host = await connectHost(h, "host-1", {
+      host: {
+        buildTemplate: () => ({
+          ok: false,
+          error: { code: "internal", message: ".agents/setup exited with 1" },
+        }),
+      },
+    });
+    await readyTemplate(h, projectId, "host-1", "tpl-old");
+    await putProject(alice, projectId, "TOKEN", PROJECT_VALUE);
+    await until(
+      async () => (await getTemplate(alice, projectId))?.state === "failed",
+    );
+    expect(builds(host.agent)).toHaveLength(1);
+
+    const threadId = await thread(alice, projectId);
+    await send(alice, threadId);
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "completed",
+    );
+    const used = await Promise.all(
+      spawns(host.agent).map(
+        async (id) => ((await job(id)) as { template: string }).template,
+      ),
+    );
+    expect(used).toEqual(["husk-template"]);
+    // The failed build is the newest: the spawn starts no other build.
+    expect(builds(host.agent)).toHaveLength(1);
+  });
+
+  test("a secret change after a build read the secrets makes its template out of date, and builds once more", async () => {
+    const alice = await owner();
+    const projectId = await project(alice);
+    const host = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+    });
+    await readyTemplate(h, projectId, "host-1", "tpl-old");
+    await putProject(alice, projectId, "TOKEN", "probe97-first-not-real");
+    expect(builds(host.agent)).toHaveLength(1);
+    const first = builds(host.agent)[0] as string;
+    expect((await host.agent.requestEnv(first)).ok).toBe(true);
+
+    await putProject(alice, projectId, "TOKEN", PROJECT_VALUE);
+    expect(builds(host.agent)).toHaveLength(1);
+    host.agent.completeJobs();
+    await until(() => builds(host.agent).length === 2);
+    const second = builds(host.agent)[1] as string;
+    expect(await job(second)).toMatchObject({
+      baseCommit: DEFAULT_HEAD,
+      secretsVersion: 2,
+    });
+    const rows = await h.db.query<{ state: string; secrets_version: number }>(
+      "SELECT state, secrets_version FROM templates WHERE build_job_id = $1",
+      [first],
+    );
+    expect(rows[0]?.state).toBe("ready");
+    expect(Number(rows[0]?.secrets_version)).toBe(1);
+    expect(await getTemplate(alice, projectId)).toMatchObject({
+      state: "building",
+      reason: "secrets-changed",
+    });
+
+    // A spawn now waits: the first build's template is out of date.
+    const threadId = await thread(alice, projectId);
+    await send(alice, threadId);
+    await until(
+      async () => (await turns(alice, threadId))[0]?.waiting === "template",
+    );
+    expect(spawns(host.agent)).toHaveLength(0);
+    expect((await host.agent.requestEnv(second)).ok).toBe(true);
+    await until(async () => {
+      host.agent.completeJobs();
+      return spawns(host.agent).length === 1;
+    });
+    expect(
+      (await job(spawns(host.agent)[0] as string)) as unknown,
+    ).toMatchObject({
+      template: `template-${projectId}-${DEFAULT_HEAD.slice(0, 12)}-s2`,
+    });
+    // The second build read the newest secrets: no third build.
+    expect(builds(host.agent)).toHaveLength(2);
   });
 });
