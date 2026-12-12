@@ -370,10 +370,12 @@ export class HostHub {
         return;
       }
       case "token.request": {
-        // The host agent fills in huskId; it must be one of this host's husks.
+        // The host agent fills in huskId; it must be one of this host's husks,
+        // or the ID of a template build sent to this host.
         const owned = await one(
           this.db,
-          "SELECT 1 FROM husks WHERE id = $1 AND host_id = $2",
+          `SELECT 1 FROM husks WHERE id = $1 AND host_id = $2
+           UNION ALL SELECT 1 FROM templates WHERE build_job_id = $1 AND host_id = $2`,
           [message.huskId, hostId],
         );
         const response: TokenResponse["response"] =
