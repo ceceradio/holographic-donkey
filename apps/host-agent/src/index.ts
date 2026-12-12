@@ -64,6 +64,7 @@ async function main(argv: string[]): Promise<void> {
         hostAgentVersion: HOST_AGENT_VERSION,
         driver,
         store: new JobStore(join(stateDir, "jobs.json")),
+        backupDir: join(stateDir, "backups"),
       });
       await agent.init();
       const connection = keepConnected(agent, {
