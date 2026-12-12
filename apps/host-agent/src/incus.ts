@@ -27,6 +27,14 @@ export const BUILD_ID_KEY = "user.hd.build-id";
 export const TEMPLATE_PROJECT_KEY = "user.hd.template-project";
 /** The config key on a template with the `volatile.uuid` of the base VM it was made from. */
 export const BASE_UUID_KEY = "user.hd.base-uuid";
+/** The config key that keeps a stopped husk's size, which `wake` sets back. */
+export const SIZE_KEY = "user.hd.size";
+/** The limits of a stopped husk, so it holds little of the project's quota. */
+const STOPPED_LIMITS = ["limits.memory=256MiB", "limits.cpu=1"];
+const CPU_LIMIT = /^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$/;
+const MEMORY_LIMIT = /^[0-9]+(\.[0-9]+)?(B|[kMGTPE]i?B|%)?$/;
+/** Incus's error when a change goes over a project limit. */
+const QUOTA_ERROR = /Reached maximum aggregate value/;
 /** The husk user's UID. husk/build-base.sh creates the user with this UID. */
 export const HUSK_UID = 1500;
 const HUSK_ENV = ["HOME=/home/husk", "USER=husk", "LOGNAME=husk"];
@@ -59,7 +67,11 @@ export interface IncusDriverOptions {
   base?: string;
 }
 
-type Instance = { name: string; config: Record<string, string> };
+type Instance = {
+  name: string;
+  status: string;
+  config: Record<string, string>;
+};
 
 /**
  * Counts the copies of each template that run now. A delete waits until no
@@ -153,7 +165,7 @@ type Resource = { limit: number; usage: number };
 /** Runs a command to its end and collects its output. */
 async function collect(
   argv: string[],
-  options: { stdin?: string; timeoutMs?: number } = {},
+  options: { stdin?: string | Uint8Array; timeoutMs?: number } = {},
 ): Promise<ExecOutput & { timedOut: boolean }> {
   const child = Bun.spawn(argv, {
     stdin: options.stdin === undefined ? "ignore" : "pipe",
@@ -174,7 +186,7 @@ async function collect(
     // Not awaited: the result comes when the process exits, also if the
     // write never ends. A write to a killed process fails; ignore that.
     void (async () => {
-      stdin.write(options.stdin as string);
+      stdin.write(options.stdin as string | Uint8Array);
       await stdin.end();
     })().catch(() => {});
   }
@@ -287,13 +299,67 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
 
   async wake(huskId: string): Promise<void> {
     const name = vmName(huskId);
+    const { config } = await this.existing(huskId);
+    const saved = config[SIZE_KEY];
+    if (saved) {
+      const { cpu, memory } = JSON.parse(saved) as {
+        cpu?: unknown;
+        memory?: unknown;
+      };
+      if (
+        typeof cpu !== "string" ||
+        typeof memory !== "string" ||
+        !CPU_LIMIT.test(cpu) ||
+        !MEMORY_LIMIT.test(memory)
+      ) {
+        throw new Error(`the saved size of VM ${name} is not valid`);
+      }
+      await this.run([
+        "config",
+        "set",
+        "--",
+        name,
+        `limits.cpu=${cpu}`,
+        `limits.memory=${memory}`,
+      ]).catch((error) => {
+        // Only a project quota error means "no room". Any other error fails
+        // the job with its own message: the control plane waits for room
+        // after `no-capacity`, so a wrong one makes a turn wait for all time.
+        throw QUOTA_ERROR.test(error.message)
+          ? new JobFailure(
+              "no-capacity",
+              `Incus refused to set husk ${huskId} back to ${cpu} CPUs and ${memory}: ${error.message}`,
+            )
+          : error;
+      });
+      await this.run(["config", "unset", "--", name, SIZE_KEY]);
+    }
     // `incus start` resumes a frozen VM and boots a stopped one.
     await this.run(["start", "--", name]);
     await this.waitForAgent(name);
   }
 
   async stop(huskId: string): Promise<void> {
-    await this.run(["stop", "--force", "--", vmName(huskId)]);
+    const name = vmName(huskId);
+    const { status, config } = await this.existing(huskId);
+    if (status !== "Stopped") {
+      // A forced stop loses what the guest has not written to its disk yet,
+      // so write it first. A sync that fails or hangs does not block the stop.
+      await collect(
+        [this.incus, ...this.execArgs(name, ["sync"], { user: "root" })],
+        { timeoutMs: 30_000 },
+      );
+      await this.run(["stop", "--force", "--", name]);
+    }
+    // Save the size once: a second stop must not save the shrunk size.
+    if (!config[SIZE_KEY]) {
+      const size = JSON.stringify({
+        cpu: config["limits.cpu"],
+        memory: config["limits.memory"],
+      });
+      await this.run(["config", "set", "--", name, `${SIZE_KEY}=${size}`]);
+    }
+    await this.run(["config", "set", "--", name, ...STOPPED_LIMITS]);
   }
 
   async remove(huskId: string): Promise<void> {
@@ -436,6 +502,15 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
 
   private async instances(): Promise<Instance[]> {
     return (await this.query("/1.0/instances?recursion=1")) as Instance[];
+  }
+
+  /** A husk's VM. Throws JobFailure `husk-not-found` if it does not exist. */
+  private async existing(huskId: string): Promise<Instance> {
+    const instance = await this.instance(vmName(huskId));
+    if (!instance) {
+      throw new JobFailure("husk-not-found", `no VM for husk ${huskId}`);
+    }
+    return instance;
   }
 
   /** One instance, or undefined if it does not exist. */

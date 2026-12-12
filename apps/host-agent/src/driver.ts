@@ -14,7 +14,7 @@ export interface ExecOptions {
   env?: Record<string, string>;
   timeoutMs?: number;
   /** Written to the command's stdin, which is then closed. */
-  stdin?: string;
+  stdin?: string | Uint8Array;
 }
 
 export interface ExecOutput {
@@ -57,7 +57,12 @@ export interface HuskDriver {
   pause(huskId: string): Promise<void>;
   /** Resumes a paused husk or starts a stopped one, and resolves once it runs commands. */
   wake(huskId: string): Promise<void>;
-  /** Stops the VM at once, as `incus stop --force` does. */
+  /**
+   * Writes the guest's data to its disk, then stops the VM at once, as
+   * `incus stop --force` does, unless it is stopped already. Then shrinks its quota: saves its size and sets it to
+   * 256 MiB and 1 CPU. `wake` sets the saved size back before the VM starts, and
+   * throws JobFailure `no-capacity` if the project has no room for it.
+   */
   stop(huskId: string): Promise<void>;
   remove(huskId: string): Promise<void>;
   /** Runs a command to its end. Throws JobFailure `timeout` after `timeoutMs`. */

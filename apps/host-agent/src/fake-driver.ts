@@ -101,7 +101,13 @@ export class FakeDriver implements HuskDriver, TemplateDriver {
   baseUuid = "base-uuid-1";
   readonly husks = new Map<
     string,
-    { state: HuskState; template: string; size: HuskSize }
+    {
+      state: HuskState;
+      template: string;
+      size: HuskSize;
+      /** True while a stopped husk holds 256 MiB and 1 CPU, as `stop` leaves it. */
+      shrunk?: boolean;
+    }
   >();
   /** Every command run with `exec`, in order. */
   readonly execs: {
@@ -153,12 +159,16 @@ export class FakeDriver implements HuskDriver, TemplateDriver {
 
   async wake(huskId: string): Promise<void> {
     await this.action("wake", huskId);
-    this.husk(huskId).state = "running";
+    const husk = this.husk(huskId);
+    husk.state = "running";
+    husk.shrunk = false;
   }
 
   async stop(huskId: string): Promise<void> {
     await this.action("stop", huskId);
-    this.husk(huskId).state = "stopped";
+    const husk = this.husk(huskId);
+    husk.state = "stopped";
+    husk.shrunk = true;
   }
 
   async remove(huskId: string): Promise<void> {

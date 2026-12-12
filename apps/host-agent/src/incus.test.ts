@@ -1,4 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   createTransportPair,
   type EnvEntry,
@@ -12,7 +15,8 @@ import {
   type TokenResponse,
 } from "@holographic-donkey/protocol";
 import { HostAgent } from "./agent.ts";
-import { BASE_UUID_KEY, IncusDriver } from "./incus.ts";
+import { BASE_UUID_KEY, IncusDriver, SIZE_KEY, vmName } from "./incus.ts";
+import { backupFile, RESUME_LOG } from "./lifecycle.ts";
 
 // Runs the host agent against a real Incus host, with FakeControlPlane in
 // place of the control plane. Opt in with `bun run test:incus` in
@@ -29,13 +33,19 @@ const template = process.env.HD_INCUS_TEMPLATE ?? "husk-base";
 const githubToken = process.env.HD_TEST_GITHUB_TOKEN ?? "";
 const REPO = "ceceradio/holographic-donkey";
 const huskId = `incus-test-${Date.now()}`;
+// The stop, backup, and restore test spawns two husks of one thread.
+const stopId = `${huskId}-stop`;
+const restoreId = `${huskId}-restore`;
+const testHusks = new Set([huskId, stopId, restoreId]);
 
 const driver = new IncusDriver({ project, base: template });
+const backupDir = mkdtempSync(join(tmpdir(), "hd-backups-"));
 /** Templates and husks the template test made, deleted at the end. */
 const made = { templates: new Set<string>(), husks: new Set<string>() };
 afterAll(async () => {
+  rmSync(backupDir, { recursive: true, force: true });
   if (!enabled) return;
-  await driver.remove(huskId).catch(() => {});
+  for (const id of testHusks) await driver.remove(id).catch(() => {});
   for (const id of made.husks) await driver.remove(id).catch(() => {});
   for (const name of made.templates) {
     await driver.deleteTemplate(name).catch(() => {});
@@ -64,7 +74,7 @@ const PRINT_ENV = `for n in ${NAMES.join(" ")}; do printf '%s\\0' "$(printenv "$
 function tokens(request: TokenRequest): TokenResponse["response"] {
   asked.push(request);
   const expiresAt = new Date(Date.now() + 3600_000).toISOString();
-  if (request.huskId !== huskId) {
+  if (!testHusks.has(request.huskId)) {
     return { ok: false, error: { code: "unavailable", message: "wrong husk" } };
   }
   if (request.request.kind === "turn") {
@@ -566,4 +576,206 @@ test.skipIf(!enabled)(
     }
   },
   1_200_000,
+);
+
+/** The project's memory usage in MiB, as Incus counts it for its limits. */
+async function memoryUsageMiB(): Promise<number> {
+  const proc = Bun.spawnSync([
+    "incus",
+    "query",
+    `/1.0/projects/${project}/state?project=${project}`,
+  ]);
+  const state = JSON.parse(proc.stdout.toString());
+  return state.resources.memory.usage / 1024 / 1024;
+}
+
+test.skipIf(!enabled)(
+  "a real husk stops with a backup and a shrunk quota, wakes, and its work comes back in the thread's next husk",
+  async () => {
+    if (!githubToken) throw new Error("set HD_TEST_GITHUB_TOKEN");
+    const log: string[] = [];
+    const agent = new HostAgent({
+      hostId: "incus-test",
+      hostAgentVersion: "test",
+      driver,
+      backupDir,
+      log: (message) => log.push(message),
+    });
+    await agent.init();
+    const cp = new FakeControlPlane({ tokens, heartbeatIntervalMs: 60_000 });
+    const [hostEnd, cpEnd] = createTransportPair();
+    cp.accept(cpEnd);
+    expect((await agent.connect(hostEnd)).type).toBe("register.accepted");
+    const size = { cpus: 1, memoryMiB: 1024, diskGiB: 10 };
+    const spawnJob = (id: string, restoreFrom?: string): Job => ({
+      kind: "spawn",
+      huskId: id,
+      project: {
+        id: "project-1",
+        repo: REPO,
+        baseBranch: "main",
+        huskSize: size,
+        githubIdentity: "creator",
+      },
+      template,
+      size,
+      gpus: 0,
+      ...(restoreFrom ? { restoreFrom } : {}),
+    });
+    const sh = async (id: string, script: string) => {
+      const out = await driver.exec(id, ["bash", "-c", script], {
+        user: "husk",
+        cwd: "/workspace/repo",
+      });
+      if (out.exitCode !== 0) throw new Error(`${script}: ${out.stderr}`);
+      return out.stdout;
+    };
+    try {
+      output(await cp.sendJob("incus-test", spawnJob(stopId)));
+      // The five kinds of work, a resume script that sleeps 60 s, and a
+      // symlink out of the repo.
+      await sh(
+        stopId,
+        `set -e
+git config user.email t@t; git config user.name t
+git checkout -qb hd-backup-test
+echo unpushed > unpushed.txt; git add unpushed.txt; git commit -qm unpushed
+echo changed >> README.md
+echo untracked > untracked.txt
+mkdir -p .amp/in/orb-backup .agents
+echo orb > .amp/in/orb-backup/kept.txt
+ln -s /etc/shadow .amp/in/orb-backup/shadow
+ln -s /etc escape
+printf '#!/bin/sh\\necho resume ran as $(id -un)\\nsleep 60\\n' > .agents/resume
+chmod 755 .agents/resume
+mkdir -p ~/.claude/projects/-workspace-repo
+echo '{"turn":1}' > ~/.claude/projects/-workspace-repo/session.jsonl`,
+      );
+
+      const before = await memoryUsageMiB();
+      const stopped = output(
+        await cp.sendJob("incus-test", { kind: "stop", huskId: stopId }),
+      );
+      if (stopped.kind !== "stop") throw new Error("not a stop result");
+      expect(stopped.backup?.dropped).toEqual([]);
+      expect(existsSync(backupFile(backupDir, stopId))).toBe(true);
+      // The project's memory usage counts 256 MiB for the stopped husk.
+      expect(before - (await memoryUsageMiB())).toBe(1024 - 256);
+      const configGet = (key: string) =>
+        Bun.spawnSync([
+          "incus",
+          "--project",
+          project,
+          "config",
+          "get",
+          "--",
+          vmName(stopId),
+          key,
+        ])
+          .stdout.toString()
+          .trim();
+      const saved = configGet(SIZE_KEY);
+      expect(JSON.parse(saved)).toEqual({ cpu: "1", memory: "1024MiB" });
+      // A second stop of the stopped VM writes no backup, keeps the saved
+      // size, and does not save the shrunk size over it.
+      const again = output(
+        await cp.sendJob("incus-test", { kind: "stop", huskId: stopId }),
+      );
+      expect(again).toEqual({ kind: "stop", huskId: stopId, backup: null });
+      expect(configGet(SIZE_KEY)).toBe(saved);
+      expect(configGet("limits.memory")).toBe("256MiB");
+      expect(configGet("limits.cpu")).toBe("1");
+
+      // The wake sets the size back and runs .agents/resume, but waits for
+      // it only about 10 s.
+      const started = Date.now();
+      output(await cp.sendJob("incus-test", { kind: "wake", huskId: stopId }));
+      const took = Date.now() - started;
+      console.error(`wake took ${took} ms`);
+      expect(took).toBeLessThan(40_000);
+      expect((await memoryUsageMiB()) - before).toBe(0);
+      expect(
+        (await driver.exec(stopId, ["cat", RESUME_LOG], { user: "root" }))
+          .stdout,
+      ).toContain("resume ran as husk");
+      const owner = await driver.exec(
+        stopId,
+        ["stat", "-c", "%U", RESUME_LOG],
+        { user: "root" },
+      );
+      expect(owner.stdout.trim()).toBe("husk");
+
+      output(await cp.sendJob("incus-test", { kind: "stop", huskId: stopId }));
+      output(
+        await cp.sendJob("incus-test", {
+          kind: "delete",
+          huskId: stopId,
+          keepBackup: true,
+        }),
+      );
+      const restored = output(
+        await cp.sendJob("incus-test", spawnJob(restoreId, stopId)),
+      );
+      expect(restored).toEqual({
+        kind: "spawn",
+        huskId: restoreId,
+        restored: true,
+      });
+      expect(existsSync(backupFile(backupDir, stopId))).toBe(false);
+      const state = await sh(
+        restoreId,
+        `git branch --show-current
+git log -1 --format=%s
+tail -1 README.md
+cat untracked.txt .amp/in/orb-backup/kept.txt ~/.claude/projects/-workspace-repo/session.jsonl
+readlink escape
+test -e .amp/in/orb-backup/shadow && echo shadow || echo no-shadow`,
+      );
+      expect(state).toBe(
+        'hd-backup-test\nunpushed\nchanged\nuntracked\norb\n{"turn":1}\n/etc\nno-shadow\n',
+      );
+      // The resume script came back with the repo, and ran after the spawn.
+      expect(
+        (await driver.exec(restoreId, ["cat", RESUME_LOG], { user: "root" }))
+          .stdout,
+      ).toContain("resume ran as husk");
+
+      // A wake that Incus refuses for lack of quota fails with no-capacity,
+      // and the husk stays stopped and shrunk.
+      output(
+        await cp.sendJob("incus-test", { kind: "stop", huskId: restoreId }),
+      );
+      const incus = (...args: string[]) =>
+        Bun.spawnSync(["incus", "--project", project, ...args])
+          .stdout.toString()
+          .trim();
+      incus(
+        "config",
+        "set",
+        "--",
+        vmName(restoreId),
+        `${SIZE_KEY}={"cpu":"1","memory":"1000GiB"}`,
+      );
+      const refused = await cp.sendJob("incus-test", {
+        kind: "wake",
+        huskId: restoreId,
+      });
+      expect(refused.ok ? undefined : refused.error.code).toBe("no-capacity");
+      expect(agent.huskState(restoreId)).toBe("stopped");
+      expect(
+        incus("config", "get", "--", vmName(restoreId), "limits.memory"),
+      ).toBe("256MiB");
+      expect(
+        (await driver.list()).find((h) => h.huskId === restoreId)?.state,
+      ).toBe("stopped");
+
+      output(
+        await cp.sendJob("incus-test", { kind: "delete", huskId: restoreId }),
+      );
+    } finally {
+      agent.stop();
+      if (log.length > 0) console.error(log.join("\n"));
+    }
+  },
+  600_000,
 );
