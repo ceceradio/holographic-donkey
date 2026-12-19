@@ -37,6 +37,8 @@ export type Project = {
   baseBranch: string;
   huskSize: HuskSize;
   githubIdentity: "creator" | "bot";
+  /** The template installs Incus, so husks can launch VMs (#422). */
+  nestedIncus: boolean;
   ownerUserId: string;
   createdAt: string;
   /** The project's newest setup template build. Null until the first build starts. */

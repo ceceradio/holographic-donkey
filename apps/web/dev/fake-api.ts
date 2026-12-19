@@ -141,6 +141,7 @@ type FakeProject = {
   baseBranch: string;
   huskSize: { cpus: number; memoryMiB: number; diskGiB: number };
   githubIdentity: "creator" | "bot";
+  nestedIncus: boolean;
   ownerUserId: string;
   createdAt: string;
   template: {
@@ -424,6 +425,7 @@ export function createFakeApi({
     baseBranch: "main",
     huskSize: { cpus: 2, memoryMiB: 4096, diskGiB: 20 },
     githubIdentity: "creator",
+    nestedIncus: false,
     ownerUserId: "user-alice",
     createdAt: created,
     template: {
@@ -439,6 +441,7 @@ export function createFakeApi({
     baseBranch: "trunk",
     huskSize: { cpus: 2, memoryMiB: 4096, diskGiB: 20 },
     githubIdentity: "creator",
+    nestedIncus: false,
     ownerUserId: "user-alice",
     createdAt: created,
     template: {
@@ -1986,12 +1989,13 @@ export function createFakeApi({
       id: newId("proj"),
       repo: repo.repo,
       baseBranch: str(c.body, "baseBranch") || repo.defaultBranch,
-      huskSize: (c.body.huskSize as FakeProject["huskSize"]) ?? {
-        cpus: 2,
-        memoryMiB: 4096,
-        diskGiB: 20,
-      },
+      huskSize:
+        (c.body.huskSize as FakeProject["huskSize"]) ??
+        (c.body.nestedIncus === true
+          ? { cpus: 4, memoryMiB: 8192, diskGiB: 30 }
+          : { cpus: 2, memoryMiB: 4096, diskGiB: 20 }),
       githubIdentity: c.body.githubIdentity === "bot" ? "bot" : "creator",
+      nestedIncus: c.body.nestedIncus === true,
       ownerUserId: user.id,
       createdAt: iso(),
       template: null,
@@ -2060,10 +2064,25 @@ export function createFakeApi({
     ) {
       project.githubIdentity = c.body.githubIdentity;
     }
-    if (moved && moved.repo !== project.repo) {
-      project.repo = moved.repo;
-      buildTemplate(project);
+    // A change of nested Incus rebuilds the template (#422). Turning it on
+    // without a size raises the size to at least 4 CPU, 8 GiB, and 30 GiB.
+    const nestedChanged =
+      typeof c.body.nestedIncus === "boolean" &&
+      c.body.nestedIncus !== project.nestedIncus;
+    if (nestedChanged) {
+      project.nestedIncus = c.body.nestedIncus === true;
+      if (project.nestedIncus && !c.body.huskSize) {
+        const old = project.huskSize;
+        project.huskSize = {
+          cpus: Math.max(old.cpus, 4),
+          memoryMiB: Math.max(old.memoryMiB, 8192),
+          diskGiB: Math.max(old.diskGiB, 30),
+        };
+      }
     }
+    const renamed = moved !== undefined && moved.repo !== project.repo;
+    if (moved) project.repo = moved.repo;
+    if (renamed || nestedChanged) buildTemplate(project);
     return json(200, { project });
   });
   route("POST", "/api/projects/:id/rebuild", active, (c) => {

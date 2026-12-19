@@ -218,6 +218,17 @@ export function isGithubUrl(url: string | null) {
 /** How often the page reads the projects again while a template builds. */
 const BUILD_POLL_MS = 5000;
 const DEFAULT_SIZE: HuskSize = { cpus: 2, memoryMiB: 4096, diskGiB: 20 };
+/** The server's smallest husk size with nested Incus on (#422). */
+const NESTED_SIZE: HuskSize = { cpus: 4, memoryMiB: 8192, diskGiB: 30 };
+
+/** Raises each part of `size` to at least NESTED_SIZE, as the server does. */
+const nestedSize = (size: HuskSize): HuskSize => ({
+  cpus: Math.max(size.cpus, NESTED_SIZE.cpus),
+  memoryMiB: Math.max(size.memoryMiB, NESTED_SIZE.memoryMiB),
+  diskGiB: Math.max(size.diskGiB, NESTED_SIZE.diskGiB),
+});
+
+const NESTED_INCUS_HELP = `Agents in the husk use a restricted Incus project. They can run VMs and unprivileged containers in the husk, but they cannot see what the project's setup script made as root, and they cannot set Incus project limits. The husk uses a larger size: at least ${NESTED_SIZE.cpus} CPUs, ${NESTED_SIZE.memoryMiB / 1024} GiB memory, and ${NESTED_SIZE.diskGiB} GiB disk.`;
 
 export function ProjectsPage({ me }: { me: User }) {
   const projects = useLoad(
@@ -290,6 +301,11 @@ export function ProjectsPage({ me }: { me: User }) {
               project={project}
               isOwner={project.ownerUserId === me.id}
               onRebuilt={projects.reload}
+            />
+            <NestedIncusSetting
+              project={project}
+              isOwner={project.ownerUserId === me.id}
+              onChanged={projects.reload}
             />
             <ProjectSecrets projectId={project.id} />
             {project.ownerUserId === me.id && (
@@ -454,6 +470,47 @@ function TemplateStatus({
   );
 }
 
+/** The project's nested Incus setting (#423), which only the owner changes. */
+function NestedIncusSetting({
+  project,
+  isOwner,
+  onChanged,
+}: {
+  project: Project;
+  isOwner: boolean;
+  onChanged: () => void;
+}) {
+  const action = useAction();
+  return (
+    <div className="nested-incus">
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={project.nestedIncus}
+          disabled={!isOwner || action.busy}
+          onChange={(event) => {
+            const nestedIncus = event.target.checked;
+            action.run(async () => {
+              await api.patch(
+                `/api/projects/${encodeURIComponent(project.id)}`,
+                { nestedIncus },
+              );
+              onChanged();
+            });
+          }}
+        />
+        Nested Incus: agents can run VMs in the husk
+      </label>
+      <p className="muted small">
+        {NESTED_INCUS_HELP} A change rebuilds the setup template. Turning it off
+        keeps the husk size.
+        {!isOwner && " Only the project owner can change this setting."}
+      </p>
+      <ErrorText error={action.error} />
+    </div>
+  );
+}
+
 /** A project's secrets, loaded when the user opens the section. */
 function ProjectSecrets({ projectId }: { projectId: string }) {
   const [open, setOpen] = useState(false);
@@ -550,6 +607,7 @@ function NewProject({ onCreated }: { onCreated: () => void }) {
   const [size, setSize] = useState(DEFAULT_SIZE);
   const [identity, setIdentity] =
     useState<Project["githubIdentity"]>("creator");
+  const [nestedIncus, setNestedIncus] = useState(false);
   const action = useAction();
   const notConnected =
     repos.error !== null && repos.data === undefined && !repos.loading;
@@ -563,6 +621,7 @@ function NewProject({ onCreated }: { onCreated: () => void }) {
         ...(baseBranch.trim() ? { baseBranch: baseBranch.trim() } : {}),
         huskSize: size,
         githubIdentity: identity,
+        nestedIncus,
       });
       setRepo("");
       setBaseBranch("");
@@ -637,6 +696,21 @@ function NewProject({ onCreated }: { onCreated: () => void }) {
                 onChange={(event) => number("diskGiB")(event.target.value)}
               />
             </Field>
+          </div>
+          <div>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={nestedIncus}
+                onChange={(event) => {
+                  setNestedIncus(event.target.checked);
+                  // Turning it off keeps the size, as on the server.
+                  if (event.target.checked) setSize(nestedSize(size));
+                }}
+              />
+              Nested Incus: agents can run VMs in the husk
+            </label>
+            <p className="muted small">{NESTED_INCUS_HELP}</p>
           </div>
           <fieldset className="radios">
             <legend>Push to GitHub as</legend>
